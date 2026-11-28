@@ -175,7 +175,7 @@ describe('Phase 4: Security & Network De-Nesting', () => {
     expect(html).toContain('Trust All Initial Baseline');
   });
 
-  it('ThreatIntelView renders persistent 4-card Context Ribbon & Related Surfaces without embedded UniFi or LAN Baseline panels', () => {
+  it('ThreatIntelView renders slim header & 3-card Live Posture strip without embedded UniFi or LAN Baseline panels', () => {
     const html = renderToStaticMarkup(
       <ThreatIntelView
         latestDetail={null}
@@ -195,15 +195,15 @@ describe('Phase 4: Security & Network De-Nesting', () => {
       />
     );
 
-    expect(html).toContain('360° Threat &amp; Zero Trust SOC');
-    expect(html).toContain('Cloudflare Edge');
-    expect(html).toContain('Zero Trust &amp; Tunnel');
-    expect(html).toContain('Internal UniFi &amp; WSH');
+    expect(html).toContain('Threat &amp; Zero Trust');
+    expect(html).toContain('Private Perimeter');
+    expect(html).toContain('Zero Trust &amp; Identity');
+    expect(html).toContain('Internal LAN &amp; WSH');
     expect(html).toContain('9/9 PASS');
-    expect(html).toContain('Triage &amp; AI Brief');
-    expect(html).toContain('External Perimeter (CF)');
-    expect(html).toContain('Internal Events (UniFi &amp; WSH)');
-    expect(html).toContain('Related Security &amp; Network Surfaces');
+    expect(html).toContain('Triage &amp; Brief');
+    expect(html).toContain('External (CF)');
+    expect(html).toContain('Internal (LAN &amp; WSH)');
+    expect(html).not.toContain('Related Security &amp; Network Surfaces');
     expect(html).not.toContain('UniFi VLANs &amp; Zone-Based Firewall Segmentation');
     expect(html).not.toContain('What does trusting a device mean?');
   });

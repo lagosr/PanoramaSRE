@@ -170,9 +170,10 @@ describe('Recommended action snooze and permanent dismissal', () => {
       />
     );
 
-    expect(html).toContain('Recommended Actions by Surface (2)');
+    expect(html).toContain('Recommended AI Actions (1)');
+    expect(html).toContain('Deploy one consolidated dotfile block rule on parakith.com.');
     expect(html).toContain('Snooze 7d');
     expect(html).toContain('Dismiss');
-    expect(html).toContain('Confirm hostname AIVI2-B 33:17');
+    expect(html).toContain('Low-Priority Advisories &amp; Snoozed Actions (1)');
   });
 });

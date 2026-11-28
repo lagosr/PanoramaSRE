@@ -1,15 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import {
-  SegmentedControl,
-  StatusBadge,
-} from '@lagosr/panorama-ui-kit';
+import { StatusBadge } from '@lagosr/panorama-ui-kit';
 import {
   ShieldAlert,
   ShieldCheck,
   RefreshCw,
-  BrainCircuit,
   Copy,
   Check,
   ExternalLink,
@@ -19,17 +15,10 @@ import {
   Trash2,
   Wifi,
   Globe,
-  Lock,
   Mail,
-  Server,
   AlertTriangle,
   Sliders,
-  Terminal,
-  Clock,
   Save,
-  ArrowRight,
-  ArrowLeftRight,
-  Filter,
   Shield,
   Waypoints,
   X,
@@ -38,8 +27,18 @@ import { CustomSelect } from '../ui/CustomSelect';
 import { CopyableAddressText, CopyableValue } from '../ui/CopyableValue';
 import { SnoozeSplitButton } from './SnoozeSplitButton';
 import { OttoIcon } from '../agent/OttoAvatar';
+import { ThreatCommandHeader } from './ThreatCommandHeader';
+import { ThreatAttentionInbox } from './ThreatAttentionInbox';
+import { ThreatTriageBriefTab } from './ThreatTriageBriefTab';
+import {
+  PolicyGrantProvenanceChips,
+  extractFindingActorEmail,
+  parsePolicyGrants,
+  type ThreatAuditProgressUiState,
+  type ThreatSubViewTab,
+} from './ThreatSharedHelpers';
 import type { UnifiZbfPanelTab } from './UnifiVlanZbfPanel';
-import { formatLocalDateTime, formatRelativeTime, parseUtcDate } from '../../lib/formatters';
+import { formatLocalDateTime, formatRelativeTime } from '../../lib/formatters';
 import {
   buildActorCountryOptions,
   buildActorVectorOptions,
@@ -62,7 +61,6 @@ import {
   normalizeHostname,
   safeParseJson,
   severityToBadgeVariant,
-  verdictToBadgeVariant,
 } from '../../lib/threat-utils';
 import {
   computeActionableSecuritySummary,
@@ -86,7 +84,6 @@ import {
   type RecommendedActionDispositionMap,
 } from '../../lib/recommended-action-triage';
 import type {
-  CfAccessPolicyGrantDto,
   CfAttachedAccessPolicyDto,
   CfAccessPolicySyncResultDto,
   CfWafRuleDto,
@@ -111,79 +108,8 @@ import type {
   ZeroTrustSummary,
 } from '../../lib/types';
 
-export type ThreatSubViewTab = 'overview' | 'external' | 'internal' | 'public_edge' | 'allowlist';
+export type { ThreatSubViewTab, ThreatAuditProgressUiState };
 type SubViewTab = ThreatSubViewTab;
-
-function parsePolicyGrants(grantsJson: string): CfAccessPolicyGrantDto[] {
-  const parsed = safeParseJson<CfAccessPolicyGrantDto[]>(grantsJson, []);
-  return Array.isArray(parsed) ? parsed : [];
-}
-
-function extractFindingActorEmail(f: ThreatFindingRow): string | null {
-  const parsed = safeParseJson<{
-    matchedAccessEmails?: string[];
-    email?: string;
-    actorEmail?: string;
-  }>(f.evidenceJson, {});
-  const candidate =
-    parsed.matchedAccessEmails?.[0]?.trim() ||
-    parsed.email?.trim() ||
-    parsed.actorEmail?.trim() ||
-    '';
-  return candidate || null;
-}
-
-function PolicyGrantProvenanceChips({ grants }: { grants: CfAccessPolicyGrantDto[] }) {
-  if (grants.length === 0) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-      {grants.map((g, idx) => (
-        <span
-          key={`${g.policyId || idx}-${g.viaGroupId || 'direct'}`}
-          className="inline-flex flex-wrap items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
-        >
-          <span className="font-semibold text-slate-900 dark:text-slate-100">
-            {g.policyName || 'Unnamed Policy'}
-          </span>
-          <span className="text-slate-500">#{g.precedence}</span>
-          <span className="px-1 py-0.2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-            {g.reusable ? 'Reusable' : 'App-Local'}
-          </span>
-          {g.sessionDuration && <span>{g.sessionDuration}</span>}
-          {g.viaGroupName && (
-            <span className="text-amber-700 dark:text-amber-300">Group: {g.viaGroupName}</span>
-          )}
-          {g.policyCreatedAt && (
-            <span className="text-slate-500">Created {g.policyCreatedAt.slice(0, 10)}</span>
-          )}
-          {g.policyUpdatedAt && (
-            <span className="text-slate-500">Updated {g.policyUpdatedAt.slice(0, 10)}</span>
-          )}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function formatRunDuration(startedAt: string, completedAt?: string | null): string | null {
-  const s = parseUtcDate(startedAt);
-  const c = parseUtcDate(completedAt);
-  if (!s || !c) return null;
-  const secs = Math.max(0, Math.round((c.getTime() - s.getTime()) / 1000));
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${mins}m ${rem}s`;
-}
-
-export interface ThreatAuditProgressUiState {
-  runId: string;
-  stage: string;
-  label: string;
-  message: string;
-  level: string;
-  startedAtMs: number;
-}
 
 interface ThreatIntelViewProps {
   latestDetail: ThreatRunDetailDto | null;
@@ -246,36 +172,6 @@ const EMPTY_INTERNAL_SUMMARY: InternalNetworkSummary = {
   unifiCefSecurityAlerts: 0,
 };
 
-const AUDIT_PIPELINE_STEPS = [
-  { key: 'collect', label: '1. Collect (CF / UniFi / WSH)' },
-  { key: 'stage0', label: '2. Stage 0 Triage' },
-  { key: 'stage1', label: '3. Gemini Base (Hydrogen)' },
-  { key: 'stage2', label: '4. Deep AI & Save' },
-];
-
-function tier2ModelShortLabel(model?: string | null): string {
-  const m = (model || '').trim().toLowerCase();
-  if (m === 'gemini-4-carbon') return 'Carbon';
-  if (m === 'gemini-4-hydrogen') return 'Hydrogen';
-  return 'Neon';
-}
-
-function stageToStepIndex(stage: string | undefined): number {
-  switch ((stage || '').toLowerCase()) {
-    case 'stage0':
-      return 1;
-    case 'stage1':
-      return 2;
-    case 'forensics':
-    case 'stage2':
-    case 'persist':
-    case 'done':
-      return 3;
-    default:
-      return 0;
-  }
-}
-
 export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
   latestDetail,
   runs,
@@ -288,7 +184,6 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
   onRefreshAll,
   onNavigateToSettings,
   onNavigateToSiemRelease,
-  onNavigateToHardening,
   onNavigateToUnifiZbf,
   hardeningPassingCount = 0,
   hardeningTotalCount = 0,
@@ -586,12 +481,10 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
   );
 
   const panoramaZone = useMemo(
-    () => zonesSummary.find((z) => z.name.toLowerCase().includes('panoramadr.com')) ?? zonesSummary[0] ?? null,
-    [zonesSummary]
-  );
-
-  const parakithZone = useMemo(
-    () => zonesSummary.find((z) => z.name.toLowerCase().includes('parakith.com')) ?? null,
+    () =>
+      zonesSummary.find((z) => z.name.toLowerCase().includes('panoramadr.com')) ??
+      zonesSummary.find((z) => !z.name.toLowerCase().includes('parakith')) ??
+      null,
     [zonesSummary]
   );
 
@@ -603,34 +496,6 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
     }
     return Array.from(zoneSet);
   }, [zonesSummary]);
-
-  const activeQuickZoneFilter = useMemo(() => {
-    if (
-      campaignDomainFilter !== 'ALL' &&
-      campaignDomainFilter === findingDomainFilter &&
-      findingDomainFilter === actorDomainFilter
-    ) {
-      return campaignDomainFilter;
-    }
-    return '';
-  }, [campaignDomainFilter, findingDomainFilter, actorDomainFilter]);
-
-  const handleToggleExternalZoneFilter = useCallback(
-    (zoneName: string) => {
-      const cleanZone = normalizeHostname(zoneName);
-      if (!cleanZone) return;
-      const targetVal = `zone:${cleanZone}`;
-      const isAlreadySelected =
-        campaignDomainFilter === targetVal &&
-        findingDomainFilter === targetVal &&
-        actorDomainFilter === targetVal;
-      const next = isAlreadySelected ? 'ALL' : targetVal;
-      setCampaignDomainFilter(next);
-      setFindingDomainFilter(next);
-      setActorDomainFilter(next);
-    },
-    [campaignDomainFilter, findingDomainFilter, actorDomainFilter]
-  );
 
   const externalFindings = useMemo(
     () => activeFindings.filter((f) => classifyFindingSurface(f.sourceLayer) === 'external'),
@@ -991,10 +856,19 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
     [panoramaZone, zonesSummary]
   );
 
-  const totalWafHits = useMemo(
-    () => zonesSummary.reduce((acc, z) => acc + (z.firewallEventsCount || 0), 0),
+  const privateWafHits = useMemo(
+    () =>
+      zonesSummary
+        .filter((z) => !z.name.toLowerCase().includes('parakith'))
+        .reduce((acc, z) => acc + (z.firewallEventsCount || 0), 0),
     [zonesSummary]
   );
+
+  const siemStateLabel = siemContainer
+    ? siemContainer.State?.toLowerCase() === 'running'
+      ? 'Running'
+      : siemContainer.State || 'Unknown'
+    : 'Not Deployed';
 
   const handleSetDisposition = async (actorId: string, disposition: string) => {
     try {
@@ -1268,12 +1142,8 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
     document.getElementById('cf-waf-rules-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const windowHrsNum = Number.parseInt(lookbackHours, 10) || 6;
-  const dailyCarbonCap = settings?.preferences.dailyCarbonCap ?? 6;
-  const carbonUsed24h = settings?.carbonUsedLast24h ?? 0;
   const cfAccountId = settings?.cfAccountId || '';
   const unifiBaseUrl = settings?.preferences.unifiBaseUrl || 'https://ui.panoramadr.com';
-  const activeStepIdx = stageToStepIndex(auditProgress?.stage);
 
   const deepLinkZoneForAction = (surface: string): string => {
     const s = surface.toUpperCase();
@@ -1844,1289 +1714,81 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
 
   return (
     <div className="p-6 space-y-6 w-full min-w-0 max-w-[1920px] mx-auto">
-      {/* Top 360° Command Header Card */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
-        <div className="flex flex-col 2xl:flex-row 2xl:items-center 2xl:justify-between gap-4">
-          <div className="space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[var(--color-brand-subtle)] text-[var(--color-brand-text)] border border-[var(--color-brand-ring)] flex items-center justify-center shrink-0">
-                <ShieldAlert className="w-5 h-5" />
-              </div>
-              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-                360° Threat &amp; Zero Trust SOC
-              </h1>
-              {activeRun ? (
-                <>
-                  <StatusBadge
-                    label={`Posture: ${activeRun.overallSeverity}`}
-                    variant={severityToBadgeVariant(activeRun.overallSeverity)}
-                    pulse={
-                      actionableSummary.totalActionable > 0 &&
-                      (activeRun.overallSeverity === 'HIGH' ||
-                        activeRun.overallSeverity === 'CRITICAL')
-                    }
-                  />
-                  <StatusBadge
-                    label={
-                      actionableSummary.totalActionable > 0
-                        ? `Action Required: ${actionableSummary.totalActionable}`
-                        : '0 Actionable Threats'
-                    }
-                    variant={actionableSummary.totalActionable > 0 ? 'danger' : 'success'}
-                  />
-                  <StatusBadge
-                    label={activeRun.intrusionVerdict.replace(/_/g, ' ')}
-                    variant={verdictToBadgeVariant(activeRun.intrusionVerdict)}
-                  />
-                  {activeRun.escalatedToTier2 && (
-                    <StatusBadge
-                      label={`Tier 2: ${activeRun.tier2Model || 'gemini-4-neon'}`}
-                      variant="accent"
-                      icon={BrainCircuit}
-                    />
-                  )}
-                </>
-              ) : (
-                <StatusBadge label="No Audit Run Yet" variant="neutral" />
-              )}
-            </div>
+      {/* Slim Shared Command Header & 5-Tab Switcher */}
+      <ThreatCommandHeader
+        activeRun={activeRun}
+        runs={runs}
+        settings={settings}
+        collectorStatuses={collectorStatuses}
+        identityTelemetryHealth={identityTelemetryHealth}
+        publicEdgeSummary={publicEdgeSummary}
+        actionableSummary={actionableSummary}
+        pendingQuarantinedCount={pendingQuarantined.length}
+        allowlistCount={allowlist.length}
+        subView={subView}
+        onChangeSubView={setSubView}
+        lookbackHours={lookbackHours}
+        onChangeLookbackHours={setLookbackHours}
+        isRunningAudit={isRunningAudit}
+        auditElapsedSec={auditElapsedSec}
+        auditProgress={auditProgress}
+        onRunAuditNow={onRunAuditNow}
+        onEscalateRunToCarbon={onEscalateRunToCarbon}
+        onSelectRunId={onSelectRunId}
+        onNavigateToSettings={onNavigateToSettings}
+        onScrollToSecurityStream={scrollToSecurityStream}
+      />
 
-            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-              <StatusBadge
-                label={`Cloudflare: ${collectorStatuses.cloudflare}`}
-                variant={collectorStatusToBadgeVariant(collectorStatuses.cloudflare)}
-                icon={Globe}
-              />
-              <StatusBadge
-                label={`UniFi CloudKey: ${collectorStatuses.unifi}`}
-                variant={collectorStatusToBadgeVariant(collectorStatuses.unifi)}
-                icon={Wifi}
-              />
-              <StatusBadge
-                label={`WSH / Auth: ${collectorStatuses.wshAuth}`}
-                variant={collectorStatusToBadgeVariant(collectorStatuses.wshAuth)}
-                icon={Server}
-              />
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 tabular-nums">
-                Deep Escalations (24h): {carbonUsed24h} / {dailyCarbonCap === 0 ? '∞' : dailyCarbonCap}
-              </span>
-            </div>
-          </div>
-
-          {/* Primary Actions Bar */}
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <div className="w-40">
-              <CustomSelect
-                value={lookbackHours}
-                onChange={setLookbackHours}
-                options={[
-                  { value: '6', label: 'Last 6 hours' },
-                  { value: '24', label: 'Last 24 hours' },
-                  { value: '168', label: 'Last 7 days' },
-                ]}
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void onRunAuditNow(windowHrsNum, false)}
-              disabled={isRunningAudit}
-              className="btn-primary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRunningAudit ? 'animate-spin' : ''}`} />
-              <span>{isRunningAudit ? `Auditing (${auditElapsedSec}s)...` : 'Run Audit Now'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                activeRun
-                  ? void onEscalateRunToCarbon(activeRun.id)
-                  : void onRunAuditNow(windowHrsNum, true)
-              }
-              disabled={isRunningAudit}
-              className="btn-accent text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-              title={`Run full 72h forensic fetch and escalate directly to Gemini 4 ${tier2ModelShortLabel(settings?.preferences.tier2Model)} (bypasses daily auto cap)`}
-            >
-              <BrainCircuit className="w-3.5 h-3.5" />
-              <span>Deep Investigate ({tier2ModelShortLabel(settings?.preferences.tier2Model)})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onNavigateToSettings}
-              className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-              title="Configure & test Cloudflare, Gemini 4, UniFi, and WSH connections"
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <span>Settings</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Prominent Last Audit Run Strip */}
-        {activeRun && (() => {
-          const runDur = formatRunDuration(activeRun.startedAt, activeRun.completedAt);
-          const triggerLabel =
-            activeRun.triggerSource.charAt(0).toUpperCase() +
-            activeRun.triggerSource.slice(1).toLowerCase();
-          return (
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 tabular-nums">
-              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-center shrink-0">
-                  <Clock className="w-4 h-4 text-[var(--color-brand-text)]" />
-                </div>
-                <div className="space-y-0.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Last Run:
-                    </span>
-                    <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                      {formatRelativeTime(activeRun.completedAt || activeRun.startedAt)}
-                    </span>
-                    <span className="text-xs font-mono font-semibold text-slate-700 dark:text-slate-300">
-                      {formatLocalDateTime(activeRun.completedAt || activeRun.startedAt)}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                    <StatusBadge
-                      label={activeRun.status}
-                      variant={
-                        activeRun.status === 'COMPLETED'
-                          ? 'success'
-                          : activeRun.status === 'DEGRADED'
-                          ? 'warning'
-                          : 'danger'
-                      }
-                    />
-                    <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      {triggerLabel}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      {activeRun.windowHours}h lookback
-                    </span>
-                    {runDur && (
-                      <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                        Duration: {runDur}
-                      </span>
-                    )}
-                    {activeRun.escalatedToTier2 && (
-                      <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[var(--color-accent-text)]">
-                        Tier 2: {activeRun.tier2Model || 'gemini-4-neon'}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {runs.length > 0 && (
-                <div className="w-full lg:w-80 shrink-0">
-                  <CustomSelect
-                    value={activeRun.id}
-                    onChange={(runId) => {
-                      if (runId) void onSelectRunId(runId);
-                    }}
-                    options={runs.map((r) => ({
-                      value: r.id,
-                      label: `${formatLocalDateTime(r.completedAt || r.startedAt)} • ${r.overallSeverity}${r.escalatedToTier2 ? ` (${tier2ModelShortLabel(r.tier2Model)})` : ''}`,
-                      description: `${r.triggerSource} (${r.windowHours}h) • ${r.status} — ${r.intrusionVerdict}`,
-                    }))}
-                  />
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* Live Audit Progress Feedback Banner */}
-        {isRunningAudit && (
-          <div className="rounded-xl border border-[var(--color-brand-ring)] bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                <RefreshCw className="w-4 h-4 animate-spin text-[var(--color-brand-text)] shrink-0" />
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  {auditProgress?.label || 'Running 360° Security Audit'}
-                </span>
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
-                  Elapsed: {auditElapsedSec}s
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={scrollToSecurityStream}
-                className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-              >
-                <Terminal className="w-3.5 h-3.5" />
-                <span>Watch Raw Stream ▴</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-              {AUDIT_PIPELINE_STEPS.map((step, idx) => {
-                const isDone = idx < activeStepIdx;
-                const isCurrent = idx === activeStepIdx;
-                return (
-                  <div
-                    key={step.key}
-                    className={`px-3 py-1.5 rounded-lg border text-[11px] font-mono flex items-center justify-between gap-1.5 ${
-                      isDone
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
-                        : isCurrent
-                        ? 'bg-white dark:bg-slate-900 border-[var(--color-brand)] text-slate-900 dark:text-slate-100 font-semibold'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500'
-                    }`}
-                  >
-                    <span className="truncate">{step.label}</span>
-                    {isDone && <Check className="w-3 h-3 shrink-0" />}
-                    {isCurrent && <RefreshCw className="w-3 h-3 animate-spin shrink-0" />}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="text-xs font-mono text-slate-700 dark:text-slate-300 break-words">
-              {auditProgress?.message ||
-                'Collecting Cloudflare Perimeter, UniFi CloudKey, and WSH SSH telemetry...'}
-            </div>
-          </div>
-        )}
-
-        {/* Degraded / Missing Keys Notice */}
-        {activeRun?.errorMessage && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-semibold">
-                  {actionableSummary.isAiOnlyDegraded
-                    ? 'Stage 2 AI Timed Out — Deterministic Stage 0 & Collectors Intact (No Red Alert Raised)'
-                    : `Degraded Mode (${activeRun.status}) — Deterministic Stage 0 Findings Preserved`}
-                </div>
-                <div className="font-mono text-[11px] break-words">{activeRun.errorMessage}</div>
-              </div>
-            </div>
-            {actionableSummary.isAiOnlyDegraded && (
-              <button
-                type="button"
-                onClick={() => void onEscalateRunToCarbon(activeRun.id)}
-                disabled={isRunningAudit}
-                className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRunningAudit ? 'animate-spin' : ''}`} />
-                <span>Retry {tier2ModelShortLabel(settings?.preferences.tier2Model)}</span>
-              </button>
-            )}
-          </div>
-        )}
-
-        {(!settings?.cfConfigured || !settings?.geminiConfigured) && !activeRun && (
-          <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
-            <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
-              <Lock className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
-              <span>
-                Verify your Cloudflare, Gemini 4, UniFi, and WSH connections in Settings to begin autonomous 6-hour 360° audits.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={onNavigateToSettings}
-              className="btn-tonal text-xs whitespace-nowrap flex-shrink-0"
-            >
-              Open Settings &amp; Test Connections
-            </button>
-          </div>
-        )}
-
-        {/* High / Critical Active Threat Spotlight — Pinned Above the Fold Across All Sub-Views */}
-        {actionableSummary.totalActionable > 0 && (
-          <div
-            data-testid="threat-action-required-spotlight"
-            className="bg-white dark:bg-slate-900 border-2 border-rose-500/60 rounded-2xl p-4 sm:p-5 shadow-md space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="w-5 h-5 text-rose-500 shrink-0" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                  Action Required ({actionableSummary.totalActionable} Active Critical/High Issue
-                  {actionableSummary.totalActionable === 1 ? '' : 's'})
-                </h3>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {actionableSummary.externalCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSubView('external')}
-                    className="btn-tonal text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                  >
-                    <span>External Perimeter ({actionableSummary.externalCount})</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                {actionableSummary.internalCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSubView('internal')}
-                    className="btn-tonal text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                  >
-                    <span>Internal Events ({actionableSummary.internalCount})</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              {actionableSummary.collectorOutages.map((o) => (
-                <div
-                  key={o.collector}
-                  className="px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-rose-500/40 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-2">
-                    <StatusBadge label="OUTAGE" variant="danger" />
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">{o.label}</span>
-                  </div>
-                  <span className="font-mono text-rose-600 dark:text-rose-400">{o.status}</span>
-                </div>
-              ))}
-
-              {actionableSummary.actionableFindings.map((f) => {
-                const isExt = classifyFindingSurface(f.sourceLayer) === 'external';
-                const targetDomId = `threat-finding-${f.id}`;
-                const spotlightMatchedEmail =
-                  f.ruleId === 'ORIGIN_BREACH_THROUGH'
-                    ? safeParseJson<{ matchedAccessEmails?: string[] }>(f.evidenceJson, {})
-                        .matchedAccessEmails?.[0]?.trim() || ''
-                    : '';
-                const isSpotlightEmailTrusted = Boolean(
-                  spotlightMatchedEmail &&
-                    allowlist.some(
-                      (r) =>
-                        r.entryType === 'EMAIL' &&
-                        r.value.trim().toLowerCase() === spotlightMatchedEmail.toLowerCase()
-                    )
-                );
-                return (
-                  <div
-                    key={`spotlight-find-${f.id}`}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-rose-500/35 space-y-2"
-                  >
-                    <div className="flex flex-col gap-2 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <StatusBadge label={f.severity} variant={severityToBadgeVariant(f.severity)} />
-                        <StatusBadge label={f.sourceLayer} variant="neutral" />
-                        <span className="text-[11px] font-mono text-slate-500">{f.ruleId}</span>
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">
-                          {f.title}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 w-full min-w-0">
-                        {spotlightMatchedEmail && !isSpotlightEmailTrusted && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAllowlistFindingTarget(
-                                'EMAIL',
-                                spotlightMatchedEmail,
-                                'Trusted Family / Zero Trust Email'
-                              )
-                            }
-                            className="btn-tonal text-xs whitespace-nowrap flex-shrink-0"
-                            title={`Trust Zero Trust email ${spotlightMatchedEmail} across rotating mobile IPs`}
-                          >
-                            Trust Email ({spotlightMatchedEmail})
-                          </button>
-                        )}
-                        {isExt && f.actorIp && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAllowlistFindingTarget(
-                                'IP',
-                                f.actorIp || '',
-                                `${f.ruleId} (${f.host || 'Perimeter'})`
-                              )
-                            }
-                            className="btn-tonal text-xs whitespace-nowrap flex-shrink-0"
-                            title="Add static IP to local allowlist (for mobile cellular IPs, prefer Trust Email in Allowlist)"
-                          >
-                            Allowlist IP
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleSetFindingDisposition(
-                              f.id,
-                              'RESOLVED',
-                              undefined,
-                              'Operator verified & resolved'
-                            )
-                          }
-                          className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                          <span>Mark Resolved</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            jumpToThreatTarget(isExt ? 'external' : 'internal', targetDomId, {
-                              clearFindings: true,
-                            })
-                          }
-                          className="btn-primary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                        >
-                          <span>Jump to Details</span>
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </button>
-                        {onAskOtto && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onAskOtto({
-                                kind: 'threat_finding',
-                                entityId: f.id,
-                                originView: 'security',
-                                title: `${f.severity} Spotlight: ${f.title}`,
-                                severity: f.severity,
-                                summary: f.summary,
-                                metadata: {
-                                  ruleId: f.ruleId,
-                                  sourceLayer: f.sourceLayer,
-                                  host: f.host,
-                                  actorIp: f.actorIp,
-                                },
-                                starterPrompts: [
-                                  `Audit spotlight finding "${f.title}" (${f.ruleId}): is it a detection defect / false positive, safe-to-drop noise, or a material threat?`,
-                                  `Recommend the safest next step for "${f.title}" under PanoramaSRE policy guardrails.`,
-                                ],
-                              })
-                            }
-                            className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                          >
-                            <OttoIcon className="w-3.5 h-3.5" />
-                            <span>Ask Otto</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <p className="text-xs text-slate-700 dark:text-slate-300">
-                      <CopyableAddressText text={f.summary} />
-                    </p>
-
-                    {(f.host || f.actorIp || f.actorAsn || spotlightMatchedEmail) && (
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                        {f.host && <span>Host: {f.host}</span>}
-                        {f.actorIp && (
-                          <span>
-                            IP: <CopyableValue value={f.actorIp} label="threat actor IP" />
-                          </span>
-                        )}
-                        {(() => {
-                          const resolvedEmail =
-                            extractFindingActorEmail(f) ||
-                            (f.actorIp
-                              ? actorEmailByIp.get(f.actorIp.trim().toLowerCase())?.email
-                              : null);
-                          return resolvedEmail ? (
-                            <span className="inline-flex items-center gap-1 text-slate-800 dark:text-slate-200 font-semibold">
-                              <Mail className="w-3 h-3 text-amber-500 shrink-0" />
-                              <span>Email:</span>
-                              <CopyableValue value={resolvedEmail} label="actor email" />
-                            </span>
-                          ) : null;
-                        })()}
-                        {f.actorAsn && <span>ASN: {f.actorAsn}</span>}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {actionableSummary.deduplicatedActionableActors.map((a) => {
-                const actorDomId = `threat-actor-${a.id}`;
-                return (
-                  <div
-                    key={`spotlight-actor-${a.id}`}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-rose-500/35 flex flex-col lg:flex-row lg:items-center justify-between gap-2"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <StatusBadge
-                          label={a.highestSeverity}
-                          variant={severityToBadgeVariant(a.highestSeverity)}
-                        />
-                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          {a.ipAddress ? (
-                            <CopyableValue value={a.ipAddress} label="actor IP" />
-                          ) : (
-                            a.id
-                          )}
-                        </span>
-                        {a.totalOrigin200s > 0 && (
-                          <StatusBadge label={`${a.totalOrigin200s} Origin 200s`} variant="danger" />
-                        )}
-                        {a.latestClassification && (
-                          <StatusBadge label={a.latestClassification} variant="accent" />
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono text-slate-600 dark:text-slate-400 tabular-nums">
-                        {(() => {
-                          const info = a.ipAddress
-                            ? actorEmailByIp.get(a.ipAddress.trim().toLowerCase())
-                            : undefined;
-                          return info ? (
-                            <span className="inline-flex items-center gap-1 text-slate-800 dark:text-slate-200 font-semibold">
-                              <Mail className="w-3 h-3 text-amber-500 shrink-0" />
-                              <CopyableValue value={info.email} label="actor email" />
-                            </span>
-                          ) : null;
-                        })()}
-                        {(a.asn || a.asOrg) && (
-                          <span>
-                            {a.asn ? `AS${a.asn.replace(/^AS/i, '')}` : ''} {a.asOrg || ''}
-                          </span>
-                        )}
-                        <span>{a.totalRequests} requests</span>
-                        {a.country && <span>{a.country}</span>}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      {a.disposition !== 'ALLOWLISTED' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleAllowlistActor(a)}
-                          className="btn-tonal text-xs whitespace-nowrap flex-shrink-0"
-                        >
-                          Allowlist IP
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          jumpToThreatTarget('external', actorDomId, { clearActors: true })
-                        }
-                        className="btn-primary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                      >
-                        <span>Jump to Actor</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                      {onAskOtto && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onAskOtto({
-                              kind: 'threat_actor',
-                              entityId: a.id,
-                              originView: 'security',
-                              title: `Threat Actor ${a.ipAddress || a.id} (${a.highestSeverity})`,
-                              severity: a.highestSeverity,
-                              summary: `${a.totalRequests} requests, ${a.totalOrigin200s} origin 200s (${a.asOrg || a.asn || 'unknown ASN'}, ${a.country || 'unknown country'})`,
-                              metadata: {
-                                ip: a.ipAddress,
-                                asn: a.asn,
-                                asOrg: a.asOrg,
-                                country: a.country,
-                                origin200s: a.totalOrigin200s,
-                                requests: a.totalRequests,
-                              },
-                              starterPrompts: [
-                                `Is actor ${a.ipAddress || a.id} a MATERIAL_THREAT against our Next.js/SQLite/CF-Pages stack or NOISE_SAFE_DROP?`,
-                                `Check whether ${a.ipAddress || a.id} could be a roaming family user or protected IP before proposing any Cloudflare action.`,
-                              ],
-                            })
-                          }
-                          className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                        >
-                          <OttoIcon className="w-3.5 h-3.5" />
-                          <span>Ask Otto</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Above-the-Fold Amber Quarantine Spotlight — Visible Across All Sub-Views Until Reviewed */}
-        {pendingQuarantined.length > 0 && (
-          <div
-            data-testid="threat-quarantine-spotlight"
-            className="bg-white dark:bg-slate-900 border-2 border-amber-500/60 rounded-2xl p-4 sm:p-5 shadow-md space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                  Quarantined Zero Trust Access Emails Pending Approval ({pendingQuarantined.length})
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSubView('allowlist')}
-                className="btn-tonal text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-              >
-                <span>Open Quarantine Queue</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              {pendingQuarantined.map((q) => {
-                const grants = parsePolicyGrants(q.policyGrantsJson);
-                const firstPolicyName = grants[0]?.policyName;
-                return (
-                  <div
-                    key={`spotlight-quar-${q.email}`}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-amber-500/40 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
-                  >
-                    <div className="space-y-1.5 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusBadge label="PENDING QUARANTINE" variant="warning" />
-                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          <CopyableValue value={q.email} label="quarantined email" />
-                        </span>
-                        <span className="text-[11px] font-mono text-slate-500">
-                          First seen {formatLocalDateTime(q.firstSeenAt)}
-                        </span>
-                      </div>
-                      <PolicyGrantProvenanceChips grants={grants} />
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleApproveQuarantinedEmail(
-                            q.email,
-                            firstPolicyName ? `${firstPolicyName} (wsh Access)` : undefined
-                          )
-                        }
-                        className="btn-primary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Approve &amp; Allow</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleRejectQuarantinedEmail(q.email)}
-                        className="btn-danger text-xs whitespace-nowrap flex-shrink-0"
-                      >
-                        Reject
-                      </button>
-                      {onAskOtto && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onAskOtto({
-                              kind: 'quarantined_email',
-                              entityId: q.email,
-                              originView: 'security',
-                              title: `Quarantined Zero Trust Email: ${q.email}`,
-                              severity: 'MEDIUM',
-                              summary: `Discovered in wsh.panoramadr.com Cloudflare Access policies (status: ${q.status}, first seen ${q.firstSeenAt}).`,
-                              metadata: { email: q.email, status: q.status, grants },
-                              starterPrompts: [
-                                `Audit quarantined email ${q.email}: which Cloudflare Access policies granted it access and is there any anomalous login activity?`,
-                                `Should ${q.email} be approved into the Zero Trust allowlist or rejected?`,
-                              ],
-                            })
-                          }
-                          className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                        >
-                          <OttoIcon className="w-3.5 h-3.5" />
-                          <span>Ask Otto</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Persistent Single-Row 4-Card Telemetry Context Ribbon (Eliminates Per-Tab Duplication) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-1 tabular-nums">
-          {/* Card 1: Cloudflare Edge */}
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Cloudflare Edge
-              </span>
-              <StatusBadge label={`WAF ${totalWafHits}`} variant="info" />
-            </div>
-            <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {((panoramaZone?.totalRequests ?? 0) + (parakithZone?.totalRequests ?? 0)).toLocaleString()}{' '}
-              <span className="text-xs font-normal text-slate-500">reqs</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-              <span className={totalOrigin200Breaches > 0 ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
-                Origin 200s: {totalOrigin200Breaches}
-              </span>
-              <span>•</span>
-              <button
-                type="button"
-                onClick={() => {
-                  handleToggleExternalZoneFilter('panoramadr.com');
-                  setSubView('external');
-                }}
-                className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
-                  activeQuickZoneFilter === 'zone:panoramadr.com'
-                    ? 'bg-[var(--color-brand-subtle)] border-[var(--color-brand-ring)] text-[var(--color-brand-text)] font-semibold'
-                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-[var(--color-brand)]'
-                }`}
-                title="Filter External tables to panoramadr.com"
-              >
-                <Filter className="w-2.5 h-2.5 inline mr-1" />
-                panoramadr
-              </button>
-              <button
-                type="button"
-                onClick={() => setSubView('public_edge')}
-                className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
-                  subView === 'public_edge'
-                    ? 'bg-[var(--color-brand-subtle)] border-[var(--color-brand-ring)] text-[var(--color-brand-text)] font-semibold'
-                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-[var(--color-brand)]'
-                }`}
-                title="Open isolated Public Edge (Parakith) hygiene tab (decoupled from Private/Internal Intrusion Posture)"
-              >
-                <Globe className="w-2.5 h-2.5 inline mr-1" />
-                parakith (edge)
-              </button>
-            </div>
-          </div>
-
-          {/* Card 2: Zero Trust & Tunnel */}
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Zero Trust &amp; Tunnel
-              </span>
-              <StatusBadge
-                label={`${healthyTunnelsCount}/${zeroTrustSummary.tunnels.length} Tunnels`}
-                variant={zeroTrustSummary.accessDenied > 0 ? 'warning' : 'success'}
-              />
-            </div>
-            <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {zeroTrustSummary.accessAllowed}
-              <span className="text-xs font-normal text-slate-400"> / </span>
-              <span className={zeroTrustSummary.accessDenied > 0 ? 'text-amber-600 dark:text-amber-400' : ''}>
-                {zeroTrustSummary.accessDenied}
-              </span>{' '}
-              <span className="text-xs font-normal text-slate-500">allow / deny</span>
-            </div>
-            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate">
-              {zeroTrustSummary.accessAppCount} Access app(s) • Mutations: {zeroTrustSummary.auditMutations}
-            </div>
-            {identityTelemetryHealth && (
-              <div
-                className="flex flex-wrap items-center gap-1.5 pt-0.5"
-                title={
-                  identityTelemetryHealth.degradedReasons.length > 0
-                    ? identityTelemetryHealth.degradedReasons.join(' | ')
-                    : `CF Policies: OK · CF Access Logs: ${identityTelemetryHealth.cfAccessLogsOk ? 'OK' : 'Cached'} · PanoramaAuth: OK · 30d Cache: ${identityTelemetryHealth.cachedSessionProofsCount}`
-                }
-              >
-                <StatusBadge
-                  label={
-                    identityTelemetryHealth.status === 'FULL_RAY_PROOF'
-                      ? 'CF-Ray Origin Proof ✓'
-                      : identityTelemetryHealth.status === 'TELEMETRY_PARTIAL'
-                      ? 'Telemetry Partial'
-                      : 'Identity Telemetry OK'
-                  }
-                  variant={
-                    identityTelemetryHealth.status === 'TELEMETRY_PARTIAL' ? 'warning' : 'success'
-                  }
-                />
-                {identityTelemetryHealth.cachedSessionProofsCount > 0 && (
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                    30d cache: {identityTelemetryHealth.cachedSessionProofsCount}
-                  </span>
-                )}
-              </div>
-            )}
-            {(zeroTrustSummary.verifiedFamilySessions?.length ?? 0) > 0 && (
-              <div className="space-y-0.5 pt-0.5">
-                <div
-                  className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 truncate"
-                  title={zeroTrustSummary.verifiedFamilySessions
-                    ?.map((s) => `${s.email} (${s.authSource} • ${s.requests} reqs)`)
-                    .join('\n')}
-                >
-                  {zeroTrustSummary.verifiedFamilySessions!.length} Family Session
-                  {zeroTrustSummary.verifiedFamilySessions!.length === 1 ? '' : 's'} Verified
-                </div>
-                <div className="flex flex-wrap gap-1 text-[10px] font-mono text-emerald-800 dark:text-emerald-300">
-                  {Array.from(
-                    new Set(
-                      zeroTrustSummary.verifiedFamilySessions!.map((s) => s.email).filter(Boolean)
-                    )
-                  ).map((email) => (
-                    <span
-                      key={`zt-fam-${email}`}
-                      className="px-1.5 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/30 truncate max-w-full"
-                    >
-                      {email}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Card 3: Internal UniFi & WSH */}
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                Internal UniFi &amp; WSH
-              </span>
-              <StatusBadge
-                label={`${trustedLanCount}/${lanClients.length} Trusted`}
-                variant={
-                  actionableSummary.actionableInternalFindings.some(
-                    (f) => f.ruleId === 'UNIFI_ROGUE_LAN_CLIENT'
-                  )
-                    ? 'danger'
-                    : trustedLanCount > 0
-                    ? 'success'
-                    : 'neutral'
-                }
-              />
-            </div>
-            <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {internalSummary.unifiSiemCefEvents}{' '}
-              <span className="text-xs font-normal text-slate-500">CEF events</span>
-            </div>
-            <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate">
-              Auth: {internalSummary.panoramaAuthAnomalies} • SSH: {internalSummary.sshAnomalyCount} • SIEM:{' '}
-              {siemContainer
-                ? siemContainer.State?.toLowerCase() === 'running'
-                  ? 'Running'
-                  : siemContainer.State
-                : 'Not Deployed'}
-            </div>
-          </div>
-
-          {/* Card 4: Clickable WSH Hardening Bridge Tile */}
-          <button
-            type="button"
-            onClick={() => onNavigateToHardening?.()}
-            disabled={!onNavigateToHardening}
-            className={`text-left p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border space-y-1.5 transition-colors ${
-              securityViolationCount > 0
-                ? 'border-rose-500/40 hover:border-rose-500'
-                : 'border-slate-200 dark:border-slate-800 hover:border-[var(--color-brand)]'
-            } ${onNavigateToHardening ? 'cursor-pointer' : ''}`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-mono font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 flex items-center gap-1">
-                <Shield className="w-3.5 h-3.5 text-[var(--color-brand-text)]" />
-                WSH Hardening
-              </span>
-              <StatusBadge
-                label={
-                  hardeningTotalCount > 0
-                    ? securityViolationCount > 0
-                      ? `${securityViolationCount} VIOLATIONS`
-                      : `${hardeningPassingCount}/${hardeningTotalCount} PASS`
-                    : 'Standing By'
-                }
-                variant={
-                  hardeningTotalCount > 0
-                    ? securityViolationCount > 0
-                      ? 'danger'
-                      : 'success'
-                    : 'neutral'
-                }
-              />
-            </div>
-            <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              SEC-01..SEC-09
-            </div>
-            <div className="text-[11px] font-mono text-[var(--color-brand-text)] truncate">
-              {onNavigateToHardening
-                ? 'Open WSH Firewall & Container Rules →'
-                : 'Container & iptables containment'}
-            </div>
-          </button>
-        </div>
-
-        {onOpenDefensePlans && (
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-[var(--color-brand-ring)]/60 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              <OttoIcon state="IDLE" className="w-4 h-4 shrink-0" />
-              <span className="text-slate-700 dark:text-slate-300 truncate">
-                <strong className="text-slate-900 dark:text-slate-100">Otto Proactive Defense:</strong>{' '}
-                Zero-SSH fast edge sweep, Stage-0 dropped noise ($0 LLM), and Cloudflare WAF TTL leases with 1-Click Revert.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenDefensePlans}
-              className="btn-tonal text-xs py-1 px-2.5 whitespace-nowrap flex-shrink-0"
-            >
-              Open Defense Plans &amp; Leases →
-            </button>
-          </div>
-        )}
-
-        {/* Domain-Separated Sub-View Switcher */}
-        <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
-          <SegmentedControl<SubViewTab>
-            activeVariant="brand"
-            value={subView}
-            onChange={setSubView}
-            options={[
-              { value: 'overview', label: 'Triage & AI Brief' },
-              {
-                value: 'external',
-                label: 'External Perimeter (CF)',
-                badge:
-                  actionableSummary.externalCount > 0 ? (
-                    <span className="tabular-nums font-mono">{actionableSummary.externalCount}</span>
-                  ) : undefined,
-              },
-              {
-                value: 'internal',
-                label: 'Internal Events (UniFi & WSH)',
-                badge:
-                  actionableSummary.internalCount > 0 ? (
-                    <span className="tabular-nums font-mono">{actionableSummary.internalCount}</span>
-                  ) : undefined,
-              },
-              {
-                value: 'public_edge',
-                label: 'Public Edge (Parakith)',
-                badge:
-                  (publicEdgeSummary?.abuseFlags?.length ?? 0) > 0 ? (
-                    <span className="tabular-nums font-mono text-amber-600 dark:text-amber-300 font-bold">
-                      {publicEdgeSummary!.abuseFlags.length}
-                    </span>
-                  ) : undefined,
-              },
-              {
-                value: 'allowlist',
-                label: 'Allowlist',
-                badge:
-                  pendingQuarantined.length > 0 ? (
-                    <span className="tabular-nums font-mono text-amber-600 dark:text-amber-300 font-bold">
-                      {pendingQuarantined.length}Q
-                    </span>
-                  ) : allowlist.length > 0 ? (
-                    <span className="tabular-nums font-mono">{allowlist.length}</span>
-                  ) : undefined,
-              },
-            ]}
-          />
-        </div>
-      </div>
+      {/* Zone 1: Strictly Deterministic Attention Inbox (All-Clear bar on Triage, urgent spotlight above tabs) */}
+      <ThreatAttentionInbox
+        showAllClearBar={subView === 'overview'}
+        actionableSummary={actionableSummary}
+        pendingQuarantined={pendingQuarantined}
+        allowlist={allowlist}
+        actorEmailByIp={actorEmailByIp}
+        onNavigateTab={setSubView}
+        onInspectBlockedScanners={() => {
+          setActorDispositionFilter('NOISE');
+          setSubView('external');
+        }}
+        onJumpToThreatTarget={jumpToThreatTarget}
+        onAllowlistFindingTarget={handleAllowlistFindingTarget}
+        onSetFindingDisposition={handleSetFindingDisposition}
+        onAllowlistActor={handleAllowlistActor}
+        onApproveQuarantinedEmail={handleApproveQuarantinedEmail}
+        onRejectQuarantinedEmail={handleRejectQuarantinedEmail}
+        onAskOtto={onAskOtto}
+      />
 
       {/* =================================================================== */}
-      {/* SUB-VIEW 1: OVERVIEW & BRIEF                                        */}
+      {/* SUB-VIEW 1: TRIAGE & BRIEF (Zones 2 & 3)                            */}
       {/* =================================================================== */}
       {subView === 'overview' && (
-        <div className="space-y-6">
-          {/* Actionable Triage Status Card (All-Clear state when zero actionable issues; Action Required is pinned above the fold) */}
-          {actionableSummary.totalActionable === 0 && (
-            <div className="bg-white dark:bg-slate-900 border border-emerald-500/40 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0 mt-0.5" />
-                <div className="space-y-0.5">
-                  <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    All Clear — Zero Actionable Security Threats or Infrastructure Outages
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-                    Edge scanner noise, WAF-covered traffic, and isolated-zone mobile devices are suppressed from alerts ({actionableSummary.backgroundNoiseActors.length} background noise actor(s), {actionableSummary.informationalOrResolvedFindings.length} informational/resolved finding(s)).
-                  </p>
-                </div>
-              </div>
-              {actionableSummary.backgroundNoiseActors.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActorDispositionFilter('NOISE');
-                    setSubView('external');
-                  }}
-                  className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                >
-                  <span>Inspect Noise ({actionableSummary.backgroundNoiseActors.length})</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Authoritative Perimeter <-> Internal Cross-Over Bridge Card */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <ArrowLeftRight className="w-4 h-4 text-[var(--color-accent-text)] shrink-0" />
-                <span className="text-xs font-mono font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200">
-                  Perimeter ↔ Internal Cross-Over Boundaries
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                <span>External Findings: {externalFindings.length}</span>
-                <span>•</span>
-                <span>Internal Findings: {internalFindings.length}</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-                <div className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                  1. Cloudflare Tunnel → WSH Lighttpd
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Edge requests cross <code className="font-mono">panorama-tunnel</code> (<code className="font-mono">cf-egress-net</code>) into WSH <code className="font-mono">:443</code>.
-                </p>
-                <div className="text-[11px] font-mono tabular-nums pt-0.5">
-                  Tunnels: {healthyTunnelsCount}/{zeroTrustSummary.tunnels.length} •{' '}
-                  <span className={totalOrigin200Breaches > 0 ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-emerald-700 dark:text-emerald-400'}>
-                    Private Origin 200s: {totalOrigin200Breaches}
-                  </span>
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-                <div className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                  2. Zero Trust Access ↔ PanoramaAuth
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Cloudflare Google OIDC Access gates SSO sessions before reaching internal <code className="font-mono">PanoramaAuth</code>.
-                </p>
-                <div className="text-[11px] font-mono tabular-nums pt-0.5 text-slate-700 dark:text-slate-300">
-                  ZT Denied: {zeroTrustSummary.accessDenied} • Auth Anomalies: {internalSummary.panoramaAuthAnomalies}
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-                <div className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                  3. Edge WAF ↔ UniFi CyberSecure IPS
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Edge WAF filters proxied HTTPS; UniFi Gateway IPS inspects direct WAN/LAN packets to <code className="font-mono">unifi-siem</code>.
-                </p>
-                <div className="text-[11px] font-mono tabular-nums pt-0.5 text-slate-700 dark:text-slate-300">
-                  CF WAF Hits: {totalWafHits} • CEF Alerts: {internalSummary.unifiCefSecurityAlerts}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Gemini 4 Threat Brief */}
-          {geminiBrief && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <BrainCircuit className="w-5 h-5 text-[var(--color-accent-text)]" />
-                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                    Gemini 4 Security Intelligence Brief
-                  </h3>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                  {activeRun?.tier1Model && (
-                    <StatusBadge label={`Tier 1: ${activeRun.tier1Model}`} variant="info" />
-                  )}
-                  {activeRun?.tier2Model && (
-                    <StatusBadge label={`Tier 2: ${activeRun.tier2Model}`} variant="accent" />
-                  )}
-                </div>
-              </div>
-
-              {escalationReasons.length > 0 && (
-                <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono text-slate-700 dark:text-slate-300">
-                  <span className="font-semibold text-slate-900 dark:text-slate-100">Escalation triggers: </span>
-                  {escalationReasons.join(' • ')}
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <p className="text-sm leading-relaxed text-slate-800 dark:text-slate-200">
-                  {geminiBrief.executiveSummary}
-                </p>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                  {geminiBrief.zeroTrustAssessment && (
-                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-                      <div className="flex items-center justify-between gap-2 font-mono font-semibold text-slate-700 dark:text-slate-300">
-                        <span>External: Zero Trust &amp; Access</span>
-                        <StatusBadge label="Cloudflare" variant="info" />
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                        {geminiBrief.zeroTrustAssessment}
-                      </p>
-                    </div>
-                  )}
-                  {geminiBrief.internalNetworkAssessment && (
-                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
-                      <div className="flex items-center justify-between gap-2 font-mono font-semibold text-slate-700 dark:text-slate-300">
-                        <span>Internal: UniFi LAN &amp; WSH Origin</span>
-                        <StatusBadge label="UniFi / WSH" variant="accent" />
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                        {geminiBrief.internalNetworkAssessment}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {(overviewActionsState.visible.length > 0 ||
-                overviewActionsState.hidden.length > 0 ||
-                overviewActionsState.suppressedCount > 0) && (
-                <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
-                      Recommended Actions by Surface ({overviewActionsState.visible.length})
-                    </div>
-                    {overviewActionsState.suppressedCount > 0 && (
-                      <StatusBadge
-                        label={`${overviewActionsState.suppressedCount} covered by WAF`}
-                        variant="success"
-                      />
-                    )}
-                  </div>
-                  {overviewActionsState.visible.length === 0 ? (
-                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-                      {overviewActionsState.hidden.length > 0
-                        ? 'All remaining recommended actions have been snoozed or permanently dismissed.'
-                        : 'All external WAF actions for this run are already mitigated by deployed Cloudflare custom rules.'}
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {overviewActionsState.visible.map((item, idx) =>
-                        renderActionRow(item.action, idx, 'ov-act', item.coverage)
-                      )}
-                    </div>
-                  )}
-                  {overviewActionsState.hidden.length > 0 && (
-                    <div className="space-y-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowHiddenActions((p) => !p)}
-                        className="btn-secondary text-xs whitespace-nowrap flex-shrink-0"
-                      >
-                        {showHiddenActions ? 'Hide' : 'Show'} Snoozed &amp; Permanently Dismissed Actions (
-                        {overviewActionsState.hidden.length})
-                      </button>
-                      {showHiddenActions && (
-                        <div className="space-y-2">
-                          {overviewActionsState.hidden.map((item, idx) =>
-                            renderActionRow(item.action, idx, 'ov-hidden-act', item.coverage, {
-                              disposition: item.disposition,
-                              key: item.key,
-                            })
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Quick Surface Findings Jump Summary */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-xs">
-              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-              <span className="text-slate-700 dark:text-slate-300">
-                {activeRun
-                  ? `Deterministic Stage 0 evaluated ${activeFindings.length} finding(s): ${actionableSummary.externalCount} actionable External, ${actionableSummary.internalCount} actionable Internal.`
-                  : 'Run your first 360° audit to populate External and Internal findings.'}
-              </span>
-            </div>
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setSubView('external')}
-                className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-              >
-                <span>
-                  External ({actionableSummary.externalCount} actionable • {actors.length} tracked)
-                </span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSubView('internal')}
-                className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-              >
-                <span>
-                  Internal ({actionableSummary.internalCount} actionable • {lanClients.length} LAN)
-                </span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Related Security & Network Surfaces (Depth-2 Deep Links) */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-3">
-            <div className="text-xs font-mono font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-              Related Security &amp; Network Surfaces
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <button
-                type="button"
-                onClick={() => onNavigateToHardening?.()}
-                className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 hover:border-[var(--color-brand)] text-left space-y-1 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                  <span className="flex items-center gap-1.5">
-                    <Shield className="w-4 h-4 text-[var(--color-brand-text)]" />
-                    WSH Hardening
-                  </span>
-                  <span className="font-mono text-[var(--color-brand-text)]">→</span>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  SEC-01..SEC-09 container invariants, WSH iptables enforcement, and penetration audits.
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigateToUnifiZbf?.('flow')}
-                className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 hover:border-[var(--color-brand)] text-left space-y-1 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                  <span className="flex items-center gap-1.5">
-                    <Waypoints className="w-4 h-4 text-[var(--color-brand-text)]" />
-                    UniFi Network &amp; ZBF
-                  </span>
-                  <span className="font-mono text-[var(--color-brand-text)]">→</span>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Interactive VLAN Zone Flow Explorer, ZBF policy matrix, and owner-verified LAN MAC baseline.
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={onNavigateToSettings}
-                className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 hover:border-[var(--color-brand)] text-left space-y-1 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                  <span className="flex items-center gap-1.5">
-                    <Sliders className="w-4 h-4 text-[var(--color-brand-text)]" />
-                    Settings &gt; Security &amp; AI
-                  </span>
-                  <span className="font-mono text-[var(--color-brand-text)]">→</span>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Gemini 4 Hydrogen/Neon caps, connector verification, and autonomous audit cadence.
-                </p>
-              </button>
-            </div>
-          </div>
-        </div>
+        <ThreatTriageBriefTab
+          activeRun={activeRun}
+          panoramaZone={panoramaZone}
+          totalOrigin200Breaches={totalOrigin200Breaches}
+          privateWafHits={privateWafHits}
+          trackedActorsCount={actors.length}
+          zeroTrustSummary={zeroTrustSummary}
+          healthyTunnelsCount={healthyTunnelsCount}
+          internalSummary={internalSummary}
+          trustedLanCount={trustedLanCount}
+          totalLanCount={lanClients.length}
+          siemStateLabel={siemStateLabel}
+          hardeningPassingCount={hardeningPassingCount}
+          hardeningTotalCount={hardeningTotalCount}
+          securityViolationCount={securityViolationCount}
+          publicEdgeSummary={publicEdgeSummary}
+          actionableSummary={actionableSummary}
+          geminiBrief={geminiBrief}
+          escalationReasons={escalationReasons}
+          overviewActionsState={overviewActionsState}
+          renderActionRow={renderActionRow}
+          onNavigateTab={setSubView}
+          onOpenDefensePlans={onOpenDefensePlans}
+          onAskOtto={onAskOtto}
+        />
       )}
 
       {/* =================================================================== */}

@@ -130,7 +130,7 @@ describe('High-threat triage visibility and direct HUD drill-down', () => {
     expect(threatInc?.primaryAction.threatFocusId).toBe('threat-finding-f1');
   });
 
-  it('pins Action Required spotlight above the 4-card Context Ribbon with inline triage controls', () => {
+  it('pins Action Required spotlight above the 3-card Live Security Posture strip with inline triage controls', () => {
     const html = renderToStaticMarkup(
       <ThreatIntelView
         latestDetail={makeDetail()}
@@ -146,12 +146,15 @@ describe('High-threat triage visibility and direct HUD drill-down', () => {
     );
 
     const spotlightIdx = html.indexOf('data-testid="threat-action-required-spotlight"');
-    const contextRibbonIdx = html.indexOf('Cloudflare Edge');
+    const postureStripIdx = html.indexOf('data-testid="threat-live-posture-strip"');
 
     expect(spotlightIdx).toBeGreaterThan(-1);
-    expect(contextRibbonIdx).toBeGreaterThan(-1);
-    expect(spotlightIdx).toBeLessThan(contextRibbonIdx);
+    expect(postureStripIdx).toBeGreaterThan(-1);
+    expect(spotlightIdx).toBeLessThan(postureStripIdx);
 
+    expect(html).toContain('Private Perimeter');
+    expect(html).toContain('Zero Trust &amp; Identity');
+    expect(html).toContain('Internal LAN &amp; WSH');
     expect(html).toContain('2607:fb91:7c6:892:ac39:bbf2:83c8:a0d8');
     expect(html).toContain('Trust Email (family@example.com)');
     expect(html).toContain('Email:');
@@ -160,6 +163,175 @@ describe('High-threat triage visibility and direct HUD drill-down', () => {
     expect(html).toContain('Mark Resolved');
     expect(html).toContain('Allowlist IP');
     expect(html).toContain('Jump to Details');
+  });
+
+  it('renders slim 3-layer Triage & Brief on All-Clear runs, keeps Zone 1 strictly deterministic, and isolates Parakith traffic', () => {
+    const cleanRun = makeRun();
+    cleanRun.overallSeverity = 'LOW';
+    cleanRun.intrusionVerdict = 'NO_EVIDENCE';
+    cleanRun.escalatedToTier2 = false;
+    cleanRun.zonesSummaryJson = JSON.stringify([
+      {
+        id: 'zone-pan',
+        name: 'panoramadr.com',
+        totalRequests: 1200,
+        firewallEventsCount: 14,
+        untrustedOrigin200s: 0,
+      },
+      {
+        id: 'zone-pk',
+        name: 'parakith.com',
+        totalRequests: 8500,
+        firewallEventsCount: 220,
+        untrustedOrigin200s: 0,
+      },
+    ]);
+    cleanRun.publicEdgeSummaryJson = JSON.stringify({
+      capturedAt: '2026-11-28T21:00:00Z',
+      overallStatus: 'CLEAN',
+      hostnames: ['www.parakith.com'],
+      totalRequests: 8500,
+      normalPublicRequests: 8280,
+      droppedBotNoiseRequests: 220,
+      droppedBotNoiseActors: 5,
+      optInPostCount: 0,
+      optIn400Count: 0,
+      optIn5xxCount: 0,
+      healthSigned200Count: 40,
+      healthUnauth404Count: 0,
+      injectionAttemptCount: 0,
+      abuseFlags: [],
+      topAbuseActors: [],
+    });
+    cleanRun.geminiBriefJson = JSON.stringify({
+      overallSeverity: 'LOW',
+      intrusionVerdict: 'NO_EVIDENCE',
+      executiveSummary: 'All perimeter and internal controls are nominal.',
+      zeroTrustAssessment: 'Hidden detailed Zero Trust essay on all-clear run.',
+      internalNetworkAssessment: 'Hidden detailed Internal LAN essay on all-clear run.',
+      recommendedActions: [
+        {
+          priority: 'IMMEDIATE',
+          surface: 'INTERNAL_UNIFI',
+          action: 'Review unused guest VLAN rule',
+          rationale: 'Tighten egress hygiene.',
+        },
+        {
+          priority: 'MONITOR',
+          surface: 'CLOUDFLARE_WAF',
+          action: 'Continue monitoring routine bots',
+          rationale: 'Informational background noise.',
+        },
+      ],
+    });
+
+    const overviewHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={{ run: cleanRun, findings: [] }}
+        runs={[cleanRun]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+      />
+    );
+
+    // Zone 1 stays calm emerald All-Clear even when AI emits an IMMEDIATE recommendation
+    expect(overviewHtml).toContain('data-testid="threat-all-clear-bar"');
+    expect(overviewHtml).not.toContain('data-testid="threat-action-required-spotlight"');
+
+    // Removed redundant clutter blocks are absent
+    expect(overviewHtml).not.toContain('Perimeter ↔ Internal Cross-Over Boundaries');
+    expect(overviewHtml).not.toContain('Related Security &amp; Network Surfaces');
+    expect(overviewHtml).not.toContain('Otto Proactive Defense:');
+
+    // Zone 2 Private Perimeter shows strictly panoramadr.com (1,200), NOT 9,700 mixed with parakith.com
+    expect(overviewHtml).toContain('1,200');
+    expect(overviewHtml).not.toContain('9,700');
+    expect(overviewHtml).toContain('data-testid="triage-public-edge-chip"');
+    expect(overviewHtml).toContain('Public Edge (parakith.com):');
+    expect(overviewHtml).toContain('Clean');
+
+    // Zone 3 AI Brief shows Executive Summary + IMMEDIATE action, while domain essays & MONITOR advice start collapsed
+    expect(overviewHtml).toContain('All perimeter and internal controls are nominal.');
+    expect(overviewHtml).toContain('Review unused guest VLAN rule');
+    expect(overviewHtml).toContain('data-testid="toggle-domain-assessments"');
+    expect(overviewHtml).not.toContain('Hidden detailed Zero Trust essay on all-clear run.');
+    expect(overviewHtml).toContain('data-testid="toggle-low-priority-advisories"');
+    expect(overviewHtml).not.toContain('Continue monitoring routine bots');
+
+    // Shared header omits Live Security Posture tiles on secondary tabs (e.g., external)
+    const externalHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={{ run: cleanRun, findings: [] }}
+        runs={[cleanRun]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="external"
+      />
+    );
+    expect(externalHtml).toContain('data-testid="threat-command-header"');
+    expect(externalHtml).not.toContain('data-testid="threat-live-posture-strip"');
+    expect(externalHtml).not.toContain('data-testid="threat-all-clear-bar"');
+
+    // Passive Public Edge chip stays neutral on ADVISORY flags and turns amber strictly on SEVERE_ABUSE
+    const advisoryRun = {
+      ...cleanRun,
+      publicEdgeSummaryJson: JSON.stringify({
+        capturedAt: '2026-11-28T21:00:00Z',
+        overallStatus: 'ADVISORY',
+        hostnames: ['www.parakith.com'],
+        totalRequests: 200,
+        normalPublicRequests: 190,
+        droppedBotNoiseRequests: 10,
+        droppedBotNoiseActors: 1,
+        optInPostCount: 3,
+        optIn400Count: 1,
+        optIn5xxCount: 0,
+        healthSigned200Count: 10,
+        healthUnauth404Count: 2,
+        injectionAttemptCount: 0,
+        abuseFlags: [
+          {
+            code: 'PARAKITH_HEALTH_UNAUTH_PROBE',
+            severity: 'ADVISORY',
+            title: 'Unauthenticated /api/health probe',
+            detail: 'Stealth 404 returned.',
+            actorIp: '203.0.113.10',
+            host: 'www.parakith.com',
+            hitCount: 2,
+            samplePaths: ['/api/health'],
+            sampleRayIds: ['ray-adv-1'],
+          },
+        ],
+        topAbuseActors: [],
+      }),
+    };
+    const advisoryHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={{ run: advisoryRun, findings: [] }}
+        runs={[advisoryRun]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+      />
+    );
+    const advChipMatch = advisoryHtml.match(/<button[^>]*data-testid="triage-public-edge-chip"[^>]*>[\s\S]*?<\/button>/);
+    expect(advChipMatch).not.toBeNull();
+    expect(advChipMatch![0]).toContain('Advisory');
+    expect(advChipMatch![0]).not.toContain('bg-amber-500/10');
   });
 
   it('renders External Perimeter Findings before Cloudflare Custom WAF Rules and highlights focused finding', () => {
