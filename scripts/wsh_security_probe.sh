@@ -124,6 +124,14 @@ if [ -f /var/log/lighttpd/access.log ]; then
   LIGHTTPD_ANOM_RAW=$(tail -n 2000 /var/log/lighttpd/access.log 2>/dev/null | grep -E ' (401|403|404|500|502|503) |/api/admin|/auth/|/\.env|/\.git|wp-login' | tail -n 150 | json_clean_escape)
 fi
 
+# 3b. Spoof-proof Cloudflare Access origin audit log (25-cf-access-audit.conf, cf-egress-net 100.64.250.0/24)
+LIGHTTPD_CF_AUDIT_PRESENT="false"
+LIGHTTPD_CF_AUDIT_RAW=""
+if [ -f /var/log/lighttpd/cf-access-audit.log ]; then
+  LIGHTTPD_CF_AUDIT_PRESENT="true"
+  LIGHTTPD_CF_AUDIT_RAW=$(tail -n 600 /var/log/lighttpd/cf-access-audit.log 2>/dev/null | json_clean_escape)
+fi
+
 # 4. Docker container health summary
 CONTAINERS_JSON=$(docker ps -a --format '{{json .}}' 2>/dev/null | paste -sd "," - || echo "")
 
@@ -149,6 +157,8 @@ cat <<EOF
   "ssh_logs_raw": "${SSH_RAW}",
   "lighttpd_error_raw": "${LIGHTTPD_ERR_RAW}",
   "lighttpd_anomalous_raw": "${LIGHTTPD_ANOM_RAW}",
+  "lighttpd_cf_access_audit_present": ${LIGHTTPD_CF_AUDIT_PRESENT},
+  "lighttpd_cf_access_audit_raw": "${LIGHTTPD_CF_AUDIT_RAW}",
   "containers": [${CONTAINERS_JSON}],
   "iptables_docker_user_raw": "${IPTABLES_DOCKER}",
   "iptables_panorama_input_raw": "${IPTABLES_INPUT}",

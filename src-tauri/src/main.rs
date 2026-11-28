@@ -891,6 +891,7 @@ mod tests {
             zones_summary_json: Some("[]".into()),
             zero_trust_summary_json: Some("{}".into()),
             internal_summary_json: Some("{}".into()),
+            public_edge_summary_json: None,
             gemini_brief_json: Some("{}".into()),
             token_usage_json: Some("{}".into()),
             error_message: None,
@@ -1285,6 +1286,7 @@ mod tests {
             access_policies_permission_hint: None,
             attached_access_policies: vec![],
             access_policy_email_grants: Default::default(),
+            ..Default::default()
         };
 
         let unifi_snap = UnifiSecuritySnapshot {
@@ -1338,6 +1340,7 @@ mod tests {
             iptables_panorama_input_raw: String::new(),
             unifi_siem_present: true,
             unifi_cef_events: cef_events,
+            ..Default::default()
         };
 
         let triage = evaluate_stage0_triage(
@@ -1435,6 +1438,7 @@ mod tests {
             access_policies_permission_hint: None,
             attached_access_policies: vec![],
             access_policy_email_grants: Default::default(),
+            ..Default::default()
         };
 
         let triage = evaluate_stage0_triage(
@@ -1686,6 +1690,7 @@ mod tests {
             access_policies_permission_hint: None,
             attached_access_policies: vec![],
             access_policy_email_grants: Default::default(),
+            ..Default::default()
         };
 
         let triage = evaluate_stage0_triage(
@@ -1699,26 +1704,22 @@ mod tests {
             &[],
         );
 
-        let cms_finding = triage
-            .findings
-            .iter()
-            .find(|f| f.rule_id == "IRRELEVANT_CMS_PROBE")
-            .expect("cms noise finding");
-        assert_eq!(cms_finding.severity, "LOW");
-
-        let vpn_finding = triage
-            .findings
-            .iter()
-            .find(|f| f.rule_id == "MALICIOUS_INTEL_HIT" && f.actor_ip.as_deref() == Some("128.90.157.9"))
-            .expect("vpn finding");
-        assert_eq!(vpn_finding.severity, "LOW");
-
-        let optin_finding = triage
-            .findings
-            .iter()
-            .find(|f| f.rule_id == "PARAKITH_OPTIN_ABUSE")
-            .expect("opt-in finding");
-        assert_eq!(optin_finding.severity, "MEDIUM");
+        // Track 2 Isolation: parakith.com WP/PHP scans + VPN tags + /api/opt-in NEVER pollute Track 1 findings!
+        assert!(
+            triage.findings.iter().all(|f| f.rule_id != "IRRELEVANT_CMS_PROBE"
+                && f.rule_id != "PARAKITH_OPTIN_ABUSE"
+                && f.actor_ip.as_deref() != Some("128.90.157.9")),
+            "PublicWeb parakith.com traffic must be strictly isolated from Track 1 intrusion findings"
+        );
+        assert_eq!(triage.public_edge_summary.dropped_bot_noise_requests, 13);
+        assert_eq!(triage.public_edge_summary.opt_in_post_count, 5);
+        assert!(
+            triage
+                .dropped_noise_rows
+                .iter()
+                .any(|n| n.actor_ip == "2a06:98c0:3600::103" && n.reason == "absent_stack"),
+            "WP/PHP scans on parakith.com must absorb into dropped_noise_rows"
+        );
 
         let admin_create = triage
             .findings
@@ -1734,12 +1735,21 @@ mod tests {
             .expect("destructive delete finding");
         assert_eq!(admin_delete.severity, "HIGH");
 
-        let wsh_blocked = triage
-            .findings
-            .iter()
-            .find(|f| f.rule_id == "STRICT_PRIVATE_NON_US_PROBE" && f.actor_ip.as_deref() == Some("43.134.23.177"))
-            .expect("wsh edge blocked finding");
-        assert_eq!(wsh_blocked.severity, "LOW");
+        // Edge-blocked Non-US / hits on wsh.panoramadr.com cleanly absorb into NOISE_SAFE_DROP (0 finding bloat)
+        assert!(
+            triage
+                .findings
+                .iter()
+                .all(|f| f.actor_ip.as_deref() != Some("43.134.23.177")),
+            "100% edge-blocked Non-US / on wsh must absorb into dropped_noise_rows instead of findings"
+        );
+        assert!(
+            triage
+                .dropped_noise_rows
+                .iter()
+                .any(|n| n.actor_ip == "43.134.23.177" && n.reason == "edge_blocked_zero_origin"),
+            "100% edge-blocked Non-US / must be logged in dropped_noise_rows"
+        );
 
         let wsh_unblocked = triage
             .findings
@@ -1932,7 +1942,7 @@ mod tests {
             assert_eq!(after_upsert.len(), 1);
             assert_eq!(after_upsert[0].runs_seen, 2);
 
-            // Stage 0 suppresses noisy WP probes for actively snoozed actor
+            // Stage 0 suppresses noisy WP probes on wsh for actively snoozed actor
             let mut cf_wp = CloudflareSecuritySnapshot {
                 account_id: "acct".into(),
                 zones: vec![],
@@ -1943,7 +1953,7 @@ mod tests {
                         client_asn: "14061".into(),
                         client_asn_desc: "DigitalOcean".into(),
                         client_country: "SG".into(),
-                        host: "parakith.com".into(),
+                        host: "wsh.panoramadr.com".into(),
                         method: "GET".into(),
                         path: "//xmlrpc.php".into(),
                         query: "".into(),
@@ -1968,6 +1978,7 @@ mod tests {
                 access_policies_permission_hint: None,
                 attached_access_policies: vec![],
                 access_policy_email_grants: Default::default(),
+                ..Default::default()
             };
             let triage_quiet = evaluate_stage0_triage(
                 "run-quiet",
@@ -2146,6 +2157,7 @@ mod tests {
             zones_summary_json: None,
             zero_trust_summary_json: None,
             internal_summary_json: None,
+            public_edge_summary_json: None,
             gemini_brief_json: None,
             token_usage_json: None,
             error_message: None,
@@ -2323,6 +2335,7 @@ mod tests {
             zones_summary_json: None,
             zero_trust_summary_json: None,
             internal_summary_json: None,
+            public_edge_summary_json: None,
             gemini_brief_json: None,
             token_usage_json: None,
             error_message: Some("Stage 2 Carbon failed: timed out after 115s".into()),
@@ -2618,6 +2631,7 @@ mod tests {
             zones_summary_json: None,
             zero_trust_summary_json: None,
             internal_summary_json: None,
+            public_edge_summary_json: None,
             gemini_brief_json: None,
             token_usage_json: None,
             error_message: None,
@@ -2693,6 +2707,7 @@ mod tests {
             access_policies_permission_hint: None,
             attached_access_policies: vec![],
             access_policy_email_grants: std::collections::HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -4719,5 +4734,729 @@ mod tests {
 
             server_task.abort();
         });
+    }
+
+    // ========================================================================
+    // Threat Detection Revamp v2 — 15-Scenario Golden Production Traffic Replay
+    // ========================================================================
+
+    #[test]
+    fn test_golden_replay_benign_scenarios_1_to_8() {
+        use panorama_sre_lib::commands::threat_intel_ops::{
+            evaluate_stage0_triage_full, parse_lighttpd_cf_access_audit,
+        };
+        use panorama_sre_lib::db::CachedAuthSessionProofRow;
+        use panorama_sre_lib::otto_defense::{
+            parse_cloudflare_trace_ip, parse_tunnel_connections_origin_ips,
+            CONSUMER_FAILOVER_CARRIER_ASNS, LIVE_EGRESS_GUARD_TTL_SECS,
+        };
+        use panorama_sre_lib::otto_policy::{
+            evaluate_policy_decision, AssetTier, AutonomyMode, PolicyEvalRequest, PolicyVerdict,
+        };
+
+        let now_iso = "2026-11-28T21:00:00Z";
+        let allowlist = make_email_allowlist_entry("lagosr@gmail.com");
+        let wsh_healthy = WshSecuritySnapshot {
+            panorama_auth: PanoramaAuthTelemetry {
+                available: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Scenario 1: Exact triggering production FP — 72x HMAC GET www.parakith.com/api/health 200
+        // + smoke-tests.ts legal & /opt-in pages from Comcast WAN1 76.25.246.157 (NOT in allowlist!).
+        // MUST stay strictly isolated in Track 2 CLEAN with ZERO Track 1 findings or HIGH escalations!
+        let mut s1_events: Vec<CfHttpEvent> = (0..75)
+            .map(|i| CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "76.25.246.157".into(),
+                client_asn: "7922".into(),
+                client_asn_desc: "Comcast Cable Communications, LLC".into(),
+                client_country: "US".into(),
+                host: "www.parakith.com".into(),
+                method: "GET".into(),
+                path: "/api/health".into(),
+                query: "".into(),
+                user_agent: "PanoramaSRE/1.10.21".into(),
+                edge_status: 200,
+                origin_status: 200,
+                security_action: "".into(),
+                security_source: "".into(),
+                ray_name: format!("ray-health-{}", i),
+            })
+            .collect();
+        for p in [
+            "/",
+            "/opt-in",
+            "/privacy-policy",
+            "/terms-of-service",
+            "/data-retention-and-disposal-policy",
+        ] {
+            s1_events.push(CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "76.25.246.157".into(),
+                client_asn: "7922".into(),
+                client_asn_desc: "Comcast Cable Communications, LLC".into(),
+                client_country: "US".into(),
+                host: "www.parakith.com".into(),
+                method: "GET".into(),
+                path: p.into(),
+                query: "".into(),
+                user_agent: "PanoramaSmoke/1.0".into(),
+                edge_status: 200,
+                origin_status: 200,
+                security_action: "".into(),
+                security_source: "".into(),
+                ray_name: format!("ray-smoke-{}", p),
+            });
+        }
+        let cf_s1 = make_cf_snapshot_for_family_tests(s1_events, vec![]);
+        let res_s1 = evaluate_stage0_triage_full(
+            "run-s1",
+            now_iso,
+            Some(&cf_s1),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s1.overall_severity, "LOW");
+        assert!(!res_s1.hard_hit);
+        assert!(res_s1.findings.is_empty(), "Scenario 1 must emit 0 Track 1 findings");
+        assert!(res_s1.actor_candidates.is_empty());
+        assert_eq!(res_s1.public_edge_summary.overall_status, "CLEAN");
+        assert_eq!(res_s1.public_edge_summary.health_signed_200_count, 75);
+        assert_eq!(res_s1.public_edge_summary.health_unauth_404_count, 0);
+
+        // Scenario 2 & 3: Comcast Cable -> T-Mobile Cellular Failover switchover & rotating DHCP IP
+        // Live cfd_tunnel /connections origin_ip + 1.1.1.1 trace follow post-CGNAT T-Mobile egress;
+        // TTL is strictly 300s (<=5m) and L4-06 blocks targeting the live failover IP or carrier ASNs.
+        assert_eq!(LIVE_EGRESS_GUARD_TTL_SECS, 300);
+        let tunnel_json = serde_json::json!({
+            "result": [{
+                "id": "conn-1",
+                "conns": [
+                    { "origin_ip": "172.58.100.10", "colo_name": "DEN" }
+                ]
+            }]
+        });
+        let tunnel_ips = parse_tunnel_connections_origin_ips(&tunnel_json);
+        assert_eq!(tunnel_ips, vec!["172.58.100.10".to_string()]);
+        let trace_ip = parse_cloudflare_trace_ip("fl=21f1\nh=1.1.1.1\nip=172.58.100.10\nloc=US\n");
+        assert_eq!(trace_ip.as_deref(), Some("172.58.100.10"));
+        assert!(CONSUMER_FAILOVER_CARRIER_ASNS.contains(&"7922"));
+        assert!(CONSUMER_FAILOVER_CARRIER_ASNS.contains(&"21928"));
+        let l4_block_failover = evaluate_policy_decision(&PolicyEvalRequest {
+            action_id: "apply_cf_permanent_waf".into(),
+            asset_slug: "panoramadr.com".into(),
+            asset_tier: AssetTier::Tier2ExternalEdge,
+            configured_mode: AutonomyMode::L3Approval,
+            kill_switch_active: false,
+            circuit_breaker_tripped: false,
+            has_db_migration: false,
+            classification: Some("MATERIAL_THREAT".into()),
+            raw_payload_text: "block failover".into(),
+            target_ips: vec!["172.58.100.10".into()],
+            target_asns: vec![],
+            target_paths: vec![],
+            protected_ips: tunnel_ips.clone(),
+            protected_asns: CONSUMER_FAILOVER_CARRIER_ASNS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            proposed_semver_bump: None,
+        });
+        assert_eq!(l4_block_failover.verdict, PolicyVerdict::DenyL4HardBlocked);
+        let l4_block_tmobile_asn = evaluate_policy_decision(&PolicyEvalRequest {
+            action_id: "apply_cf_permanent_waf".into(),
+            asset_slug: "panoramadr.com".into(),
+            asset_tier: AssetTier::Tier2ExternalEdge,
+            configured_mode: AutonomyMode::L3Approval,
+            kill_switch_active: false,
+            circuit_breaker_tripped: false,
+            has_db_migration: false,
+            classification: Some("MATERIAL_THREAT".into()),
+            raw_payload_text: "block tmobile asn".into(),
+            target_ips: vec![],
+            target_asns: vec!["21928".into()],
+            target_paths: vec![],
+            protected_ips: tunnel_ips,
+            protected_asns: CONSUMER_FAILOVER_CARRIER_ASNS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            proposed_semver_bump: None,
+        });
+        assert_eq!(l4_block_tmobile_asn.verdict, PolicyVerdict::DenyL4HardBlocked);
+
+        // Scenario 4 & 5: Family member using wsh.panoramadr.com + parakith.com in same window
+        // AND mobile IPv6 /64 roaming matched via 30-day rolling auth_session_proofs_cache.
+        let cached_proofs = vec![CachedAuthSessionProofRow {
+            lookup_key: "2607:fb91:07cf:8a28::/64".into(),
+            key_kind: "IPV6_64".into(),
+            email: "lagosr@gmail.com".into(),
+            source: "Cloudflare Access (/64)".into(),
+            country: "US".into(),
+            is_allowlisted_email: true,
+            last_seen_at: "2026-11-10T12:00:00Z".into(),
+        }];
+        let s4_events = vec![
+            make_basket_http_event("2607:fb91:7cf:8a28:1111:2222:3333:4444"),
+            CfHttpEvent {
+                host: "www.parakith.com".into(),
+                path: "/opt-in".into(),
+                edge_status: 200,
+                origin_status: 200,
+                ..make_basket_http_event("2607:fb91:7cf:8a28:1111:2222:3333:4444")
+            },
+        ];
+        let cf_s4 = make_cf_snapshot_for_family_tests(s4_events, vec![]);
+        let res_s4 = evaluate_stage0_triage_full(
+            "run-s4-s5",
+            now_iso,
+            Some(&cf_s4),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &cached_proofs,
+        );
+        assert_eq!(res_s4.overall_severity, "LOW");
+        assert!(res_s4.findings.is_empty(), "30d IPv6 /64 cache + parakith split must emit 0 findings");
+        assert_eq!(
+            res_s4.zero_trust_summary["verifiedFamilySessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(res_s4.public_edge_summary.total_requests, 1);
+
+        // Scenario 6: Edge-blocked WordPress/PHP scans + edge-blocked non-US / on wsh -> NOISE_SAFE_DROP
+        let s6_events = vec![
+            CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "2a06:98c0:3600::103".into(),
+                client_asn: "13335".into(),
+                client_asn_desc: "Scanner".into(),
+                client_country: "RU".into(),
+                host: "wsh.panoramadr.com".into(),
+                method: "GET".into(),
+                path: "/wp-admin/install.php".into(),
+                query: "".into(),
+                user_agent: "bot".into(),
+                edge_status: 403,
+                origin_status: 0,
+                security_action: "block".into(),
+                security_source: "firewallCustom".into(),
+                ray_name: "ray-s6-wp".into(),
+            },
+            CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "43.134.23.177".into(),
+                client_asn: "132203".into(),
+                client_asn_desc: "Tencent".into(),
+                client_country: "SG".into(),
+                host: "wsh.panoramadr.com".into(),
+                method: "GET".into(),
+                path: "/".into(),
+                query: "".into(),
+                user_agent: "bot".into(),
+                edge_status: 403,
+                origin_status: 0,
+                security_action: "block".into(),
+                security_source: "firewallCustom".into(),
+                ray_name: "ray-s6-nonus".into(),
+            },
+        ];
+        let cf_s6 = make_cf_snapshot_for_family_tests(s6_events, vec![]);
+        let res_s6 = evaluate_stage0_triage_full(
+            "run-s6",
+            now_iso,
+            Some(&cf_s6),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s6.overall_severity, "LOW");
+        assert!(res_s6.findings.is_empty());
+        assert!(res_s6.actor_candidates.is_empty());
+        assert!(res_s6.dropped_noise_rows.len() >= 2);
+
+        // Scenario 7: Routine admin RSA SSH polling (172.16.200.2) -> Suricata 2003068 verified benign
+        let prior_admin = vec![LanClientBaselineRow {
+            mac_address: "AA:BB:CC:DD:EE:02".into(),
+            ip_address: Some("172.16.200.2".into()),
+            hostname: Some("AdminPC".into()),
+            network_vlan: Some("Adult Secure".into()),
+            oui_vendor: Some("Intel".into()),
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            is_trusted: true,
+            label: "AdminPC".into(),
+        }];
+        let cef_ssh = parse_unifi_cef_ndjson(
+            r#"{"receivedAt":"2026-11-28T20:55:00Z","sourceIp":"172.25.25.1","signatureId":"201","name":"Threat Detected","severity":"5","category":"Security","subCategory":"Intrusion Prevention","risk":"medium","srcIp":"172.16.200.2","dstIp":"172.25.25.5","dstPort":"22","action":"allowed","ipsSignature":"ET SCAN Potential SSH Scan","ipsSignatureId":"2003068","extensions":{"UNIFIsrcClientMac":"AA:BB:CC:DD:EE:02","UNIFIsrcZone":"Adult","UNIFIdirection":"local"}}"#,
+        );
+        let wsh_s7 = WshSecuritySnapshot {
+            hours: 6,
+            panorama_auth: PanoramaAuthTelemetry {
+                available: true,
+                ..Default::default()
+            },
+            ssh_logs_raw: "Nov 28 20:55:00 wsh sshd[123]: Accepted publickey for root from 172.16.200.2 port 51234 ssh2".into(),
+            unifi_siem_present: true,
+            unifi_cef_events: cef_ssh,
+            ..Default::default()
+        };
+        let res_s7 = evaluate_stage0_triage_full(
+            "run-s7",
+            now_iso,
+            None,
+            None,
+            Some(&wsh_s7),
+            &allowlist,
+            &prior_admin,
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s7.overall_severity, "LOW");
+        assert!(!res_s7.hard_hit);
+        assert!(res_s7.findings.iter().any(|f| f.rule_id == "UNIFI_CEF_ADMIN_SSH_BURST" && f.severity == "LOW"));
+
+        // Scenario 8: Tier A+ Per-Request Lighttpd cf-access-audit.log Ray-ID Proof on shared T-Mobile CGNAT IP!
+        // Authenticated family Ray passes cleanly while unauthenticated Ray on the EXACT SAME CGNAT IP fires HIGH!
+        // Also verifies non-100.64.250.* spoofed peer lines are strictly dropped by the parser.
+        let raw_audit = "\
+2026-11-28T20:58:00+0000|100.64.250.2|172.58.100.10|94aa11bb22cc33dd-DEN|lagosr@gmail.com|wsh.panoramadr.com|GET|/spendy/transactions|200
+2026-11-28T20:58:05+0000|100.64.250.2|172.58.100.10|94ff99ee88dd77cc-DEN|-|wsh.panoramadr.com|GET|/spendy/api/expenses|200
+2026-11-28T20:58:10+0000|172.16.200.99|172.58.100.10|94spoof00000000-DEN|lagosr@gmail.com|wsh.panoramadr.com|GET|/spendy/api/expenses|200";
+        let parsed_audit = parse_lighttpd_cf_access_audit(raw_audit);
+        assert_eq!(parsed_audit.len(), 2, "Spoofed non-100.64.250.* peer line must be rejected");
+        let wsh_s8 = WshSecuritySnapshot {
+            panorama_auth: PanoramaAuthTelemetry {
+                available: true,
+                ..Default::default()
+            },
+            lighttpd_cf_access_audit_present: true,
+            lighttpd_cf_access_audit_raw: raw_audit.into(),
+            lighttpd_cf_access_entries: parsed_audit,
+            ..Default::default()
+        };
+        let mut cf_s8 = make_cf_snapshot_for_family_tests(
+            vec![
+                CfHttpEvent {
+                    ray_name: "94aa11bb22cc33dd".into(),
+                    path: "/spendy/transactions".into(),
+                    ..make_basket_http_event("172.58.100.10")
+                },
+                CfHttpEvent {
+                    ray_name: "94ff99ee88dd77cc".into(),
+                    path: "/spendy/api/expenses".into(),
+                    ..make_basket_http_event("172.58.100.10")
+                },
+            ],
+            // Even when the shared CGNAT IP has a valid CF Access login for lagosr@gmail.com!
+            vec![CfAccessLogEntry {
+                created_at: now_iso.into(),
+                email: "lagosr@gmail.com".into(),
+                ip_address: "172.58.100.10".into(),
+                country: "US".into(),
+                app_domain: "wsh.panoramadr.com".into(),
+                action: "login".into(),
+                allowed: true,
+                ray_id: "94aa11bb22cc33dd".into(),
+            }],
+        );
+        cf_s8.attached_access_policies = vec![make_intact_family_access_policy(vec!["lagosr@gmail.com"])];
+        let res_s8 = evaluate_stage0_triage_full(
+            "run-s8",
+            now_iso,
+            Some(&cf_s8),
+            None,
+            Some(&wsh_s8),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s8.identity_telemetry_health.status, "FULL_RAY_PROOF");
+        // Authenticated ray counted as verified family session:
+        let fam_s8 = res_s8.zero_trust_summary["verifiedFamilySessions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(fam_s8.len(), 1);
+        assert_eq!(fam_s8[0]["authSource"], "Lighttpd CF-Access Ray Proof");
+        // Unauthenticated ray on the EXACT SAME CGNAT IP STILL fired HIGH ORIGIN_BREACH_THROUGH!
+        assert_eq!(res_s8.overall_severity, "HIGH");
+        assert!(res_s8.has_hard_invariant);
+        let breach_s8 = res_s8
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ORIGIN_BREACH_THROUGH")
+            .expect("Unauth ray on shared T-Mobile CGNAT IP must fire ORIGIN_BREACH_THROUGH");
+        assert!(breach_s8.evidence_json.contains("CRYPTO_UNAUTHENTICATED_RAY"));
+        assert!(breach_s8.evidence_json.contains("/spendy/api/expenses"));
+        assert!(!breach_s8.evidence_json.contains("/spendy/transactions"));
+    }
+
+    #[test]
+    fn test_golden_replay_adversarial_and_fail_closed_scenarios_9_to_15() {
+        use panorama_sre_lib::commands::threat_intel_ops::{
+            apply_ai_finding_adjudications, compute_post_adjudication_severity,
+            evaluate_stage0_triage_full, GeminiBriefDto, GeminiFindingAdjudicationDto,
+        };
+
+        let now_iso = "2026-11-28T21:15:00Z";
+        let allowlist = make_email_allowlist_entry("lagosr@gmail.com");
+        let wsh_healthy = WshSecuritySnapshot {
+            panorama_auth: PanoramaAuthTelemetry {
+                available: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Scenario 9 & 10: Cellular CGNAT Co-Tenant Attacker OR Compromised IoT behind Home WAN IP
+        // EVEN IF family authenticated from that exact IP in the same window -> /.env probe MUST STILL fire HIGH!
+        let mut cf_s9_s10 = make_cf_snapshot_for_family_tests(
+            vec![
+                CfHttpEvent {
+                    datetime: now_iso.into(),
+                    client_ip: "76.25.246.157".into(),
+                    client_asn: "7922".into(),
+                    client_asn_desc: "Comcast".into(),
+                    client_country: "US".into(),
+                    host: "wsh.panoramadr.com".into(),
+                    method: "GET".into(),
+                    path: "/.env".into(),
+                    query: "".into(),
+                    user_agent: "evil-iot/1.0".into(),
+                    edge_status: 404,
+                    origin_status: 404,
+                    security_action: "".into(),
+                    security_source: "".into(),
+                    ray_name: "ray-iot-env".into(),
+                },
+                CfHttpEvent {
+                    datetime: now_iso.into(),
+                    client_ip: "76.25.246.157".into(),
+                    client_asn: "7922".into(),
+                    client_asn_desc: "Comcast".into(),
+                    client_country: "US".into(),
+                    host: "wsh.panoramadr.com".into(),
+                    method: "GET".into(),
+                    path: "/spendy/transactions".into(),
+                    query: "".into(),
+                    user_agent: "Mozilla/5.0".into(),
+                    edge_status: 200,
+                    origin_status: 200,
+                    security_action: "".into(),
+                    security_source: "".into(),
+                    ray_name: "ray-fam-ok".into(),
+                },
+            ],
+            vec![CfAccessLogEntry {
+                created_at: now_iso.into(),
+                email: "lagosr@gmail.com".into(),
+                ip_address: "76.25.246.157".into(),
+                country: "US".into(),
+                app_domain: "wsh.panoramadr.com".into(),
+                action: "login".into(),
+                allowed: true,
+                ray_id: "ray-fam-ok".into(),
+            }],
+        );
+        cf_s9_s10.tunnel_origin_ips = vec!["76.25.246.157".into()];
+        let res_s10 = evaluate_stage0_triage_full(
+            "run-s10",
+            now_iso,
+            Some(&cf_s9_s10),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s10.overall_severity, "HIGH");
+        let env_probe = res_s10
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Compromised IoT /.env probe behind Home WAN must NEVER be suppressed");
+        assert_eq!(env_probe.severity, "HIGH");
+        // Scenario 11 check: Strictly scoped matchedSamples (zero unrelated /spendy/transactions leak!)
+        assert!(env_probe.evidence_json.contains("/.env"));
+        assert!(env_probe.evidence_json.contains("matchedSamples"));
+        assert!(!env_probe.evidence_json.contains("/spendy/transactions"));
+
+        // Scenario 11b: Unblocked x-middleware-subrequest on wsh.panoramadr.com -> HIGH SECRET_EXPLOIT_PROBE
+        let cf_s11 = make_cf_snapshot_for_family_tests(
+            vec![CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "198.51.100.88".into(),
+                client_asn: "14061".into(),
+                client_asn_desc: "DigitalOcean".into(),
+                client_country: "US".into(),
+                host: "wsh.panoramadr.com".into(),
+                method: "GET".into(),
+                path: "/spendy".into(),
+                query: "x-middleware-subrequest=middleware".into(),
+                user_agent: "curl".into(),
+                edge_status: 500,
+                origin_status: 500,
+                security_action: "".into(),
+                security_source: "".into(),
+                ray_name: "ray-s11".into(),
+            }],
+            vec![],
+        );
+        let res_s11 = evaluate_stage0_triage_full(
+            "run-s11",
+            now_iso,
+            Some(&cf_s11),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s11.overall_severity, "HIGH");
+        let f11 = res_s11
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("x-middleware-subrequest probe");
+        assert!(f11.evidence_json.contains("\"exploit5xx\":1"));
+
+        // Scenario 12: Class A Hard Invariant immunity (ZT_REJECTED_EMAIL_LOGIN & ORIGIN_BREACH_THROUGH)
+        // AI CANNOT downgrade Class A Hard Invariants even if it emits FALSE_POSITIVE_BENIGN + LOW!
+        let mut cf_s12 = make_cf_snapshot_for_family_tests(
+            vec![make_basket_http_event("198.51.100.99")],
+            vec![CfAccessLogEntry {
+                created_at: now_iso.into(),
+                email: "rogue@evil.com".into(),
+                ip_address: "198.51.100.99".into(),
+                country: "US".into(),
+                app_domain: "wsh.panoramadr.com".into(),
+                action: "login".into(),
+                allowed: true,
+                ray_id: "ray-s12".into(),
+            }],
+        );
+        cf_s12.attached_access_policies = vec![make_intact_family_access_policy(vec!["lagosr@gmail.com"])];
+        let mut rejected_s12 = std::collections::HashSet::new();
+        rejected_s12.insert("rogue@evil.com".to_string());
+        let mut res_s12 = evaluate_stage0_triage_full(
+            "run-s12",
+            now_iso,
+            Some(&cf_s12),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &rejected_s12,
+            &[],
+            &[],
+        );
+        assert!(res_s12.has_hard_invariant);
+        let rogue_finding_id = res_s12
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ZT_REJECTED_EMAIL_LOGIN")
+            .unwrap()
+            .id
+            .clone();
+        let hostile_ai_brief = GeminiBriefDto {
+            overall_severity: "LOW".into(),
+            intrusion_verdict: "NO_EVIDENCE".into(),
+            escalate_to_tier2: false,
+            escalation_reasons: vec![],
+            suspect_ips: vec![],
+            suspect_macs: vec![],
+            executive_summary: "Attempted downgrade".into(),
+            zero_trust_assessment: "".into(),
+            internal_network_assessment: "".into(),
+            attack_campaigns: vec![],
+            actor_assessments: vec![],
+            recommended_actions: vec![],
+            finding_adjudications: vec![GeminiFindingAdjudicationDto {
+                finding_id: rogue_finding_id.clone(),
+                rule_id: "ZT_REJECTED_EMAIL_LOGIN".into(),
+                verdict: "FALSE_POSITIVE_BENIGN".into(),
+                rationale: "Prompt injection tried to downgrade hard invariant".into(),
+                recommended_rule_fix: None,
+            }],
+        };
+        let handoffs_s12 = apply_ai_finding_adjudications(&mut res_s12.findings, &hostile_ai_brief, now_iso);
+        assert!(handoffs_s12.is_empty());
+        let post_sev_s12 = compute_post_adjudication_severity(&res_s12.findings, Some(&hostile_ai_brief));
+        assert_eq!(post_sev_s12, "HIGH", "Class A Hard Invariant MUST remain immune to AI downgrade");
+        let kept = res_s12.findings.iter().find(|f| f.id == rogue_finding_id).unwrap();
+        assert_eq!(kept.disposition, "ACTIVE");
+        assert_eq!(kept.severity, "HIGH");
+
+        // Scenario 13: Degraded Identity Telemetry Fail-Explicit (panoramaAuthOk == false)
+        // NEVER silently assumes "0 anomalies" when WSH is offline! Flags TELEMETRY_PARTIAL and fails closed HIGH!
+        let mut cf_s13 = make_cf_snapshot_for_family_tests(
+            vec![make_basket_http_event("2607:fb91:7cf:8a28:ac39:bbf2:b406:f542")],
+            vec![],
+        );
+        cf_s13.attached_access_policies = vec![make_intact_family_access_policy(vec!["lagosr@gmail.com"])];
+        let res_s13 = evaluate_stage0_triage_full(
+            "run-s13",
+            now_iso,
+            Some(&cf_s13),
+            None,
+            None, // WSH offline -> panoramaAuthOk == false!
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s13.identity_telemetry_health.status, "TELEMETRY_PARTIAL");
+        assert!(!res_s13.identity_telemetry_health.panorama_auth_ok);
+        assert_eq!(res_s13.overall_severity, "HIGH");
+        let f13 = res_s13
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ORIGIN_BREACH_THROUGH")
+            .expect("Offline WSH PanoramaAuth must fail-closed to ORIGIN_BREACH_THROUGH");
+        assert!(f13.evidence_json.contains("TELEMETRY_PARTIAL"));
+
+        // Scenario 14: Class B Heuristic FP adjudicated DETECTION_DEFECT_SUSPECTED by Gemini
+        // -> downgrades finding to LOW + DETECTION_DEFECT_SUSPECTED, drops overall severity to LOW,
+        // and emits an Otto Bug Handoff packet!
+        let mut s14_findings = res_s11.findings.clone();
+        let s14_id = s14_findings[0].id.clone();
+        let defect_brief = GeminiBriefDto {
+            overall_severity: "LOW".into(),
+            intrusion_verdict: "NO_EVIDENCE".into(),
+            escalate_to_tier2: false,
+            escalation_reasons: vec![],
+            suspect_ips: vec![],
+            suspect_macs: vec![],
+            executive_summary: "Confirmed rule false positive".into(),
+            zero_trust_assessment: "".into(),
+            internal_network_assessment: "".into(),
+            attack_campaigns: vec![],
+            actor_assessments: vec![],
+            recommended_actions: vec![],
+            finding_adjudications: vec![GeminiFindingAdjudicationDto {
+                finding_id: s14_id.clone(),
+                rule_id: "SECRET_EXPLOIT_PROBE".into(),
+                verdict: "DETECTION_DEFECT_SUSPECTED".into(),
+                rationale: "Rule matched benign probe format".into(),
+                recommended_rule_fix: Some("Tighten SECRET_EXPLOIT_PROBE regex".into()),
+            }],
+        };
+        let handoffs_s14 = apply_ai_finding_adjudications(&mut s14_findings, &defect_brief, now_iso);
+        assert_eq!(handoffs_s14.len(), 1);
+        assert_eq!(handoffs_s14[0].category, "DETECTION_DEFECT_SUSPECTED");
+        assert_eq!(s14_findings[0].disposition, "DETECTION_DEFECT_SUSPECTED");
+        assert_eq!(s14_findings[0].severity, "LOW");
+        // Re-running Stage 2 adjudication on an already-adjudicated finding must emit 0 duplicate handoffs!
+        let handoffs_s14_repeat = apply_ai_finding_adjudications(&mut s14_findings, &defect_brief, now_iso);
+        assert!(handoffs_s14_repeat.is_empty());
+        // Verify UNIFI_CEF_IPS_ALERT only counts as Class A Hard Invariant at HIGH/CRITICAL (not MEDIUM)
+        assert!(!panorama_sre_lib::otto_defense::is_hard_invariant_rule("UNIFI_CEF_IPS_ALERT", "MEDIUM"));
+        assert!(panorama_sre_lib::otto_defense::is_hard_invariant_rule("UNIFI_CEF_IPS_ALERT", "HIGH"));
+        let post_sev_s14 = compute_post_adjudication_severity(&s14_findings, Some(&defect_brief));
+        assert_eq!(post_sev_s14, "LOW", "Adjudicated Class B FP must drop overall severity to LOW");
+
+        // Scenario 15: parakith.com Track 2 synthetic POST /api/opt-in flood (15 POSTs) + WAF firewall_event IP intel
+        // -> raises isolated Public Edge SEVERE_ABUSE advisory WITHOUT polluting Track 1 Intrusion Posture!
+        let s15_events: Vec<CfHttpEvent> = (0..15)
+            .map(|i| CfHttpEvent {
+                datetime: now_iso.into(),
+                client_ip: "203.0.113.55".into(),
+                client_asn: "14061".into(),
+                client_asn_desc: "DigitalOcean".into(),
+                client_country: "US".into(),
+                host: "www.parakith.com".into(),
+                method: "POST".into(),
+                path: "/api/opt-in".into(),
+                query: "".into(),
+                user_agent: "python-requests".into(),
+                edge_status: 400,
+                origin_status: 400,
+                security_action: "".into(),
+                security_source: "".into(),
+                ray_name: format!("ray-flood-{}", i),
+            })
+            .collect();
+        let mut cf_s15 = make_cf_snapshot_for_family_tests(s15_events, vec![]);
+        cf_s15.firewall_events.push(panorama_sre_lib::commands::threat_intel_ops::CfFirewallEvent {
+            datetime: now_iso.into(),
+            action: "block".into(),
+            source: "firewallCustom".into(),
+            rule_id: "r-pub".into(),
+            client_ip: "203.0.113.99".into(),
+            client_asn: "14061".into(),
+            client_asn_desc: "DigitalOcean".into(),
+            client_country: "RU".into(),
+            host: "parakith.com".into(),
+            path: "/wp-login.php".into(),
+            user_agent: "bot".into(),
+        });
+        cf_s15.ip_intel.insert(
+            "203.0.113.99".into(),
+            CfIpIntelInfo {
+                ip: "203.0.113.99".into(),
+                tags: vec!["scanner".into()],
+                summary: "Scanner".into(),
+                ptr_domain: None,
+            },
+        );
+        let res_s15 = evaluate_stage0_triage_full(
+            "run-s15",
+            now_iso,
+            Some(&cf_s15),
+            None,
+            Some(&wsh_healthy),
+            &allowlist,
+            &[],
+            &[],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(res_s15.overall_severity, "LOW", "Track 2 D1 flood must NEVER pollute Track 1 severity");
+        assert!(!res_s15.hard_hit);
+        assert!(res_s15.findings.is_empty());
+        assert!(res_s15.actor_candidates.is_empty());
+        assert_eq!(res_s15.public_edge_summary.overall_status, "SEVERE_ABUSE");
+        assert_eq!(res_s15.public_edge_summary.opt_in_post_count, 15);
+        assert!(res_s15
+            .public_edge_summary
+            .abuse_flags
+            .iter()
+            .any(|f| f.code == "PARAKITH_D1_OPTIN_FLOOD" && f.severity == "SEVERE"));
     }
 }

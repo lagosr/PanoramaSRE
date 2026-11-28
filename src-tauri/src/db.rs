@@ -114,6 +114,20 @@ pub struct ThreatAuditRunRow {
     pub gemini_brief_json: Option<String>,
     pub token_usage_json: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub public_edge_summary_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedAuthSessionProofRow {
+    pub lookup_key: String,
+    pub key_kind: String, // "IP" | "IPV6_64"
+    pub email: String,
+    pub source: String,
+    pub country: String,
+    pub is_allowlisted_email: bool,
+    pub last_seen_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +431,7 @@ impl SreDatabase {
                 gemini_brief_json TEXT,
                 token_usage_json TEXT,
                 error_message TEXT,
+                public_edge_summary_json TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -518,8 +533,30 @@ impl SreDatabase {
                 reviewed_at TEXT,
                 removed_at TEXT,
                 review_note TEXT
-            );"
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_session_proofs_cache (
+                lookup_key TEXT PRIMARY KEY,
+                key_kind TEXT NOT NULL,
+                email TEXT NOT NULL,
+                source TEXT NOT NULL,
+                country TEXT NOT NULL DEFAULT '',
+                is_allowlisted_email INTEGER NOT NULL DEFAULT 0,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_auth_session_proofs_seen
+                ON auth_session_proofs_cache (last_seen_at DESC);"
         )?;
+
+        // Idempotent column migration for threat_audit_runs isolated Public Edge summary
+        let run_cols = self.get_table_columns("threat_audit_runs")?;
+        if !run_cols.iter().any(|c| c == "public_edge_summary_json") {
+            self.conn.execute(
+                "ALTER TABLE threat_audit_runs ADD COLUMN public_edge_summary_json TEXT",
+                [],
+            )?;
+        }
 
         // Idempotent column migration for existing console_sessions tables
         let existing_cols = self.get_table_columns("console_sessions")?;
@@ -1203,13 +1240,15 @@ impl SreDatabase {
                 trigger_source, status, overall_severity, intrusion_verdict,
                 tier1_model, tier2_model, escalated_to_tier2, escalation_reasons_json,
                 collector_statuses_json, zones_summary_json, zero_trust_summary_json,
-                internal_summary_json, gemini_brief_json, token_usage_json, error_message
+                internal_summary_json, gemini_brief_json, token_usage_json, error_message,
+                public_edge_summary_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14,
                 ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21
+                ?18, ?19, ?20, ?21,
+                ?22
             )
             ON CONFLICT(id) DO UPDATE SET
                 completed_at = excluded.completed_at,
@@ -1226,7 +1265,8 @@ impl SreDatabase {
                 internal_summary_json = excluded.internal_summary_json,
                 gemini_brief_json = excluded.gemini_brief_json,
                 token_usage_json = excluded.token_usage_json,
-                error_message = excluded.error_message",
+                error_message = excluded.error_message,
+                public_edge_summary_json = excluded.public_edge_summary_json",
             params![
                 run.id,
                 run.started_at,
@@ -1249,6 +1289,7 @@ impl SreDatabase {
                 run.gemini_brief_json,
                 run.token_usage_json,
                 run.error_message,
+                run.public_edge_summary_json,
             ],
         )?;
         Ok(())
@@ -1279,6 +1320,7 @@ impl SreDatabase {
             gemini_brief_json: row.get(18)?,
             token_usage_json: row.get(19)?,
             error_message: row.get(20)?,
+            public_edge_summary_json: row.get(21)?,
         })
     }
 
@@ -1289,7 +1331,8 @@ impl SreDatabase {
                 trigger_source, status, overall_severity, intrusion_verdict,
                 tier1_model, tier2_model, escalated_to_tier2, escalation_reasons_json,
                 collector_statuses_json, zones_summary_json, zero_trust_summary_json,
-                internal_summary_json, gemini_brief_json, token_usage_json, error_message
+                internal_summary_json, gemini_brief_json, token_usage_json, error_message,
+                public_edge_summary_json
              FROM threat_audit_runs
              ORDER BY datetime(started_at) DESC, started_at DESC
              LIMIT ?1",
@@ -1309,7 +1352,8 @@ impl SreDatabase {
                 trigger_source, status, overall_severity, intrusion_verdict,
                 tier1_model, tier2_model, escalated_to_tier2, escalation_reasons_json,
                 collector_statuses_json, zones_summary_json, zero_trust_summary_json,
-                internal_summary_json, gemini_brief_json, token_usage_json, error_message
+                internal_summary_json, gemini_brief_json, token_usage_json, error_message,
+                public_edge_summary_json
              FROM threat_audit_runs
              WHERE id = ?1",
         )?;
@@ -1550,6 +1594,8 @@ impl SreDatabase {
             "RESOLVED" => "RESOLVED",
             "SNOOZED" => "SNOOZED",
             "DISMISSED" => "DISMISSED",
+            "AUTO_SUPPRESSED_FP" => "AUTO_SUPPRESSED_FP",
+            "DETECTION_DEFECT_SUSPECTED" => "DETECTION_DEFECT_SUSPECTED",
             _ => "ACTIVE",
         };
         let clean_note = note
@@ -1932,12 +1978,156 @@ impl SreDatabase {
         Ok(updated)
     }
 
+    pub fn resolve_legacy_parakith_fp_findings(&self) -> Result<usize> {
+        let resolved_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let updated = self.conn.execute(
+            "UPDATE threat_findings
+             SET disposition = 'RESOLVED',
+                 severity = 'LOW',
+                 snoozed_until = NULL,
+                 resolved_at = ?1,
+                 resolution_note = ?2
+             WHERE rule_id = 'SECRET_EXPLOIT_PROBE'
+               AND UPPER(COALESCE(disposition, 'ACTIVE')) = 'ACTIVE'
+               AND LOWER(COALESCE(host, '')) LIKE '%parakith.com%'",
+            params![
+                resolved_ts,
+                "Auto-resolved legacy ParakithSite SECRET_EXPLOIT_PROBE false positive (migrated to isolated Public Edge Hygiene)"
+            ],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn upsert_auth_session_proofs(
+        &self,
+        rows: &[CachedAuthSessionProofRow],
+        now_iso: &str,
+        max_age_days: i64,
+    ) -> Result<usize> {
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_iso.trim())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let cutoff = now_dt - chrono::Duration::days(max_age_days.max(1));
+
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<usize> {
+            let mut stmt = self.conn.prepare(
+                "INSERT INTO auth_session_proofs_cache (
+                    lookup_key, key_kind, email, source, country, is_allowlisted_email, last_seen_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(lookup_key) DO UPDATE SET
+                    key_kind = excluded.key_kind,
+                    email = excluded.email,
+                    source = excluded.source,
+                    country = CASE WHEN excluded.country != '' THEN excluded.country ELSE auth_session_proofs_cache.country END,
+                    is_allowlisted_email = excluded.is_allowlisted_email,
+                    last_seen_at = excluded.last_seen_at",
+            )?;
+            let mut count = 0usize;
+            for r in rows {
+                if r.lookup_key.trim().is_empty() || r.email.trim().is_empty() {
+                    continue;
+                }
+                count += stmt.execute(params![
+                    r.lookup_key.trim().to_ascii_lowercase(),
+                    r.key_kind.trim().to_ascii_uppercase(),
+                    r.email.trim(),
+                    r.source.trim(),
+                    r.country.trim().to_ascii_uppercase(),
+                    if r.is_allowlisted_email { 1 } else { 0 },
+                    if r.last_seen_at.trim().is_empty() {
+                        now_iso
+                    } else {
+                        r.last_seen_at.trim()
+                    },
+                ])?;
+            }
+            drop(stmt);
+
+            // Prune entries older than max_age_days (30d matching 730h CF Access cookie)
+            let mut sel = self
+                .conn
+                .prepare("SELECT lookup_key, last_seen_at FROM auth_session_proofs_cache")?;
+            let expired: Vec<String> = sel
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .filter(|(_, seen)| {
+                    chrono::DateTime::parse_from_rfc3339(seen.trim())
+                        .map(|dt| dt.with_timezone(&chrono::Utc) < cutoff)
+                        .unwrap_or(true)
+                })
+                .map(|(k, _)| k)
+                .collect();
+            drop(sel);
+            for key in expired {
+                let _ = self.conn.execute(
+                    "DELETE FROM auth_session_proofs_cache WHERE lookup_key = ?1",
+                    params![key],
+                );
+            }
+            Ok(count)
+        })();
+
+        match res {
+            Ok(n) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(n)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_recent_auth_session_proofs(
+        &self,
+        now_iso: &str,
+        max_age_days: i64,
+    ) -> Result<Vec<CachedAuthSessionProofRow>> {
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now_iso.trim())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let cutoff = now_dt - chrono::Duration::days(max_age_days.max(1));
+
+        let mut stmt = self.conn.prepare(
+            "SELECT lookup_key, key_kind, email, source, country, is_allowlisted_email, last_seen_at
+             FROM auth_session_proofs_cache
+             ORDER BY last_seen_at DESC
+             LIMIT 500",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let allow_int: i32 = row.get(5)?;
+            Ok(CachedAuthSessionProofRow {
+                lookup_key: row.get(0)?,
+                key_kind: row.get(1)?,
+                email: row.get(2)?,
+                source: row.get(3)?,
+                country: row.get(4)?,
+                is_allowlisted_email: allow_int != 0,
+                last_seen_at: row.get(6)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let item = r?;
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(item.last_seen_at.trim()) {
+                if dt.with_timezone(&chrono::Utc) >= cutoff {
+                    out.push(item);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn run_threat_hygiene_pass(&self, now_iso: &str) -> Result<(usize, usize, usize)> {
         let benign_deleted = self.delete_benign_crawler_actors().unwrap_or(0);
         let expired_actors = self.expire_stale_noise_actors(now_iso, 7).unwrap_or(0);
         let downgraded = self.downgrade_isolated_zone_rogue_findings().unwrap_or(0);
         let _ = self.auto_resolve_already_trusted_rogue_findings();
         let _ = self.resolve_legacy_unparsed_admin_ssh_cef_findings();
+        let _ = self.resolve_legacy_parakith_fp_findings();
         let _ = self.expire_due_snoozed_actors(now_iso);
         let _ = self.expire_due_snoozed_findings(now_iso);
         Ok((benign_deleted, expired_actors, downgraded))

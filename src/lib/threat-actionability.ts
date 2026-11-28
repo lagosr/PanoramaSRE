@@ -38,10 +38,18 @@ export interface ActionableSecuritySummary {
 
 /**
  * Returns normalized disposition for a ThreatFindingRow (defaults legacy rows to 'ACTIVE').
+ * Includes AI-adjudicated dispositions (`AUTO_SUPPRESSED_FP`, `DETECTION_DEFECT_SUSPECTED`)
+ * so adjudicated false positives & detection bugs NEVER inflate red intrusion badges.
  */
 export function getFindingDisposition(finding: ThreatFindingRow): string {
   const raw = (finding.disposition || 'ACTIVE').trim().toUpperCase();
-  if (raw === 'RESOLVED' || raw === 'SNOOZED' || raw === 'DISMISSED') {
+  if (
+    raw === 'RESOLVED' ||
+    raw === 'SNOOZED' ||
+    raw === 'DISMISSED' ||
+    raw === 'AUTO_SUPPRESSED_FP' ||
+    raw === 'DETECTION_DEFECT_SUSPECTED'
+  ) {
     return raw;
   }
   return 'ACTIVE';

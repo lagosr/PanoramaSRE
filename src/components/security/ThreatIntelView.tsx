@@ -98,6 +98,7 @@ import type {
   InternalNetworkSummary,
   LanClientBaselineRow,
   OttoContextSeed,
+  PublicEdgeHygieneSummaryDto,
   QuarantinedAccessEmailRow,
   TerminalTab,
   ThreatActorRow,
@@ -110,7 +111,7 @@ import type {
   ZeroTrustSummary,
 } from '../../lib/types';
 
-export type ThreatSubViewTab = 'overview' | 'external' | 'internal' | 'allowlist';
+export type ThreatSubViewTab = 'overview' | 'external' | 'internal' | 'public_edge' | 'allowlist';
 type SubViewTab = ThreatSubViewTab;
 
 function parsePolicyGrants(grantsJson: string): CfAccessPolicyGrantDto[] {
@@ -566,6 +567,13 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
     () => safeParseJson<InternalNetworkSummary>(activeRun?.internalSummaryJson, EMPTY_INTERNAL_SUMMARY),
     [activeRun?.internalSummaryJson]
   );
+
+  const publicEdgeSummary = useMemo(
+    () => safeParseJson<PublicEdgeHygieneSummaryDto | null>(activeRun?.publicEdgeSummaryJson, null),
+    [activeRun?.publicEdgeSummaryJson]
+  );
+
+  const identityTelemetryHealth = zeroTrustSummary.identityTelemetryHealth ?? null;
 
   const geminiBrief = useMemo(
     () => safeParseJson<GeminiBriefDto | null>(activeRun?.geminiBriefJson, null),
@@ -1381,6 +1389,16 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
             />
             {findingDisp === 'RESOLVED' && <StatusBadge label="Resolved" variant="success" />}
             {findingDisp === 'DISMISSED' && <StatusBadge label="Dismissed" variant="neutral" />}
+            {findingDisp === 'AUTO_SUPPRESSED_FP' && (
+              <span title={f.resolutionNote || 'AI Stage 1/2 adjudicated benign false positive'}>
+                <StatusBadge label="Auto-Suppressed FP" variant="success" />
+              </span>
+            )}
+            {findingDisp === 'DETECTION_DEFECT_SUSPECTED' && (
+              <span title={f.resolutionNote || 'Suspected detection rule defect — Otto bug handoff filed'}>
+                <StatusBadge label="Suspected Detection Bug" variant="warning" />
+              </span>
+            )}
             {isFindingSnoozed && (
               <span title={f.snoozedUntil ? `Snoozed until ${formatLocalDateTime(f.snoozedUntil)}` : undefined}>
                 <StatusBadge
@@ -2570,19 +2588,16 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  handleToggleExternalZoneFilter('parakith.com');
-                  setSubView('external');
-                }}
+                onClick={() => setSubView('public_edge')}
                 className={`px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
-                  activeQuickZoneFilter === 'zone:parakith.com'
+                  subView === 'public_edge'
                     ? 'bg-[var(--color-brand-subtle)] border-[var(--color-brand-ring)] text-[var(--color-brand-text)] font-semibold'
                     : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-[var(--color-brand)]'
                 }`}
-                title="Filter External tables to parakith.com"
+                title="Open isolated Public Edge (Parakith) hygiene tab (decoupled from Private/Internal Intrusion Posture)"
               >
-                <Filter className="w-2.5 h-2.5 inline mr-1" />
-                parakith
+                <Globe className="w-2.5 h-2.5 inline mr-1" />
+                parakith (edge)
               </button>
             </div>
           </div>
@@ -2609,6 +2624,34 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
             <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate">
               {zeroTrustSummary.accessAppCount} Access app(s) • Mutations: {zeroTrustSummary.auditMutations}
             </div>
+            {identityTelemetryHealth && (
+              <div
+                className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                title={
+                  identityTelemetryHealth.degradedReasons.length > 0
+                    ? identityTelemetryHealth.degradedReasons.join(' | ')
+                    : `CF Policies: OK · CF Access Logs: ${identityTelemetryHealth.cfAccessLogsOk ? 'OK' : 'Cached'} · PanoramaAuth: OK · 30d Cache: ${identityTelemetryHealth.cachedSessionProofsCount}`
+                }
+              >
+                <StatusBadge
+                  label={
+                    identityTelemetryHealth.status === 'FULL_RAY_PROOF'
+                      ? 'CF-Ray Origin Proof ✓'
+                      : identityTelemetryHealth.status === 'TELEMETRY_PARTIAL'
+                      ? 'Telemetry Partial'
+                      : 'Identity Telemetry OK'
+                  }
+                  variant={
+                    identityTelemetryHealth.status === 'TELEMETRY_PARTIAL' ? 'warning' : 'success'
+                  }
+                />
+                {identityTelemetryHealth.cachedSessionProofsCount > 0 && (
+                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                    30d cache: {identityTelemetryHealth.cachedSessionProofsCount}
+                  </span>
+                )}
+              </div>
+            )}
             {(zeroTrustSummary.verifiedFamilySessions?.length ?? 0) > 0 && (
               <div className="space-y-0.5 pt-0.5">
                 <div
@@ -2756,6 +2799,16 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                 badge:
                   actionableSummary.internalCount > 0 ? (
                     <span className="tabular-nums font-mono">{actionableSummary.internalCount}</span>
+                  ) : undefined,
+              },
+              {
+                value: 'public_edge',
+                label: 'Public Edge (Parakith)',
+                badge:
+                  (publicEdgeSummary?.abuseFlags?.length ?? 0) > 0 ? (
+                    <span className="tabular-nums font-mono text-amber-600 dark:text-amber-300 font-bold">
+                      {publicEdgeSummary!.abuseFlags.length}
+                    </span>
                   ) : undefined,
               },
               {
@@ -4381,7 +4434,274 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* SUB-VIEW 4: ALLOWLIST & CONTROLS                                    */}
+      {/* SUB-VIEW 4: PUBLIC EDGE HYGIENE (PARAKITH.COM — ISOLATED TRACK 2)   */}
+      {/* =================================================================== */}
+      {subView === 'public_edge' && (
+        <div className="space-y-5">
+          {/* Architectural Surface Isolation Banner */}
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Globe className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Public Edge Hygiene — parakith.com (Cloudflare Pages + D1)
+                  </h2>
+                  <StatusBadge
+                    label={
+                      !publicEdgeSummary
+                        ? 'Awaiting Next Audit'
+                        : publicEdgeSummary.overallStatus === 'SEVERE_ABUSE'
+                        ? 'SEVERE EDGE ABUSE'
+                        : publicEdgeSummary.overallStatus === 'ADVISORY'
+                        ? 'EDGE ADVISORY'
+                        : 'CLEAN'
+                    }
+                    variant={
+                      !publicEdgeSummary
+                        ? 'neutral'
+                        : publicEdgeSummary.overallStatus === 'SEVERE_ABUSE'
+                        ? 'warning'
+                        : publicEdgeSummary.overallStatus === 'ADVISORY'
+                        ? 'info'
+                        : 'success'
+                    }
+                  />
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                    Track 2 · $0 LLM · Isolated From Core Intrusion Posture
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  <strong className="text-slate-800 dark:text-slate-200">Zero path to WSH Pi 5 or Home LAN:</strong>{' '}
+                  <code>parakith.com</code> runs 100% on Cloudflare Pages + D1 serverless infrastructure.
+                  Static pages, legal disclosures, and signed HMAC <code>/api/health</code> 200 checks never raise alarms;
+                  absent-stack WP/PHP bot scans absorb cleanly into Dropped Noise. Severe D1 write floods or API injections
+                  surface exclusively here (plus Priority-0 non-intrusion Pushover) with Cloudflare WAF mitigation actions.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleOpenExternal(buildCloudflareSecurityEventsUrl(cfAccountId, 'parakith.com', null))
+                  }
+                  className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Cloudflare Events</span>
+                </button>
+              </div>
+            </div>
+
+            {publicEdgeSummary ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 tabular-nums">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
+                    Public Edge Traffic
+                  </div>
+                  <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {publicEdgeSummary.totalRequests.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-slate-500">reqs</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    Normal / Static: {publicEdgeSummary.normalPublicRequests.toLocaleString()}
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
+                    Signed /api/health (HMAC)
+                  </div>
+                  <div className="text-lg font-bold text-emerald-700 dark:text-emerald-400">
+                    {publicEdgeSummary.healthSigned200Count.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-slate-500">HTTP 200 OK</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    Unauth Stealth 404s: {publicEdgeSummary.healthUnauth404Count.toLocaleString()}
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
+                    Dropped Bot Noise ($0 LLM)
+                  </div>
+                  <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {publicEdgeSummary.droppedBotNoiseRequests.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-slate-500">reqs</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    {publicEdgeSummary.droppedBotNoiseActors} absent-stack CMS/PHP scanner(s)
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500">
+                    D1 /api/opt-in Writes
+                  </div>
+                  <div className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {publicEdgeSummary.optInPostCount.toLocaleString()}{' '}
+                    <span className="text-xs font-normal text-slate-500">POSTs</span>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500">
+                    400s: {publicEdgeSummary.optIn400Count} • 5xx:{' '}
+                    <span className={publicEdgeSummary.optIn5xxCount > 0 ? 'text-amber-600 dark:text-amber-400 font-bold' : ''}>
+                      {publicEdgeSummary.optIn5xxCount}
+                    </span>{' '}
+                    • Injections: {publicEdgeSummary.injectionAttemptCount}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                Run a fresh 360° Threat Audit to populate isolated Track-2 Public Edge telemetry for <code>parakith.com</code>.
+              </div>
+            )}
+          </div>
+
+          {/* Public Edge Abuse Advisories (Cloudflare WAF Mitigation Only) */}
+          {publicEdgeSummary && (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Public Edge Abuse Advisories ({publicEdgeSummary.abuseFlags.length})
+                </h3>
+                <span className="text-[11px] font-mono text-slate-500">
+                  Remediation strictly scoped to Cloudflare Edge WAF
+                </span>
+              </div>
+
+              {publicEdgeSummary.abuseFlags.length === 0 ? (
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-3 text-xs text-emerald-800 dark:text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    No D1 write floods, 5xx spikes, or API injection payloads detected on{' '}
+                    <code>parakith.com</code> during this window. Signed <code>/api/health</code> checks and
+                    absent-stack CMS scanners were cleanly separated from Core Private Intrusion Posture.
+                  </span>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {publicEdgeSummary.abuseFlags.map((flag, idx) => (
+                    <div
+                      key={`${flag.code}-${flag.actorIp || 'none'}-${idx}`}
+                      className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <StatusBadge
+                            label={flag.severity}
+                            variant={flag.severity === 'SEVERE' ? 'warning' : 'info'}
+                          />
+                          <span className="text-[11px] font-mono text-slate-500">{flag.code}</span>
+                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {flag.title}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {onStageWafDefense && flag.actorIp && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onStageWafDefense({
+                                    title: `Parakith Edge Challenge: ${flag.actorIp} (${flag.code})`,
+                                    targetZone: 'parakith.com',
+                                    targetHost: flag.host,
+                                    actionType: 'managed_challenge',
+                                    targetIps: [flag.actorIp!],
+                                    targetAsns: [],
+                                    rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
+                                  })
+                                }
+                                className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5 text-[var(--color-brand-text)]" />
+                                <span>Stage WAF Challenge (60m)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onStageWafDefense({
+                                    title: `Parakith Edge Block: ${flag.actorIp} (${flag.code})`,
+                                    targetZone: 'parakith.com',
+                                    targetHost: flag.host,
+                                    actionType: 'block',
+                                    targetIps: [flag.actorIp!],
+                                    targetAsns: [],
+                                    rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
+                                  })
+                                }
+                                className="btn-danger text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                              >
+                                <Shield className="w-3.5 h-3.5" />
+                                <span>Stage WAF Block</span>
+                              </button>
+                            </>
+                          )}
+                          {onAskOtto && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAskOtto({
+                                  kind: 'threat_finding',
+                                  entityId: `public-edge-${flag.code}-${flag.actorIp || idx}`,
+                                  originView: 'security',
+                                  title: `Public Edge Advisory: ${flag.title}`,
+                                  severity: flag.severity,
+                                  summary: flag.detail,
+                                  metadata: {
+                                    track: 'PUBLIC_EDGE_PARAKITH',
+                                    code: flag.code,
+                                    host: flag.host,
+                                    actorIp: flag.actorIp,
+                                    actorAsn: flag.actorAsn,
+                                    hitCount: flag.hitCount,
+                                    samplePaths: flag.samplePaths,
+                                  },
+                                  starterPrompts: [
+                                    `Review this isolated parakith.com Public Edge advisory (${flag.code} from ${flag.actorIp || 'actor'}) and recommend the minimal Cloudflare WAF/Rate-Limit rule.`,
+                                  ],
+                                })
+                              }
+                              className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                            >
+                              <OttoIcon className="w-3.5 h-3.5" />
+                              <span>Ask Otto</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {flag.detail}
+                      </p>
+                      {(flag.samplePaths.length > 0 || flag.sampleRayIds.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500">
+                          {flag.samplePaths.slice(0, 4).map((p) => (
+                            <span
+                              key={p}
+                              className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                            >
+                              {p}
+                            </span>
+                          ))}
+                          {flag.sampleRayIds.slice(0, 2).map((rid) => (
+                            <span key={rid} className="text-slate-400">
+                              ray:{rid}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* SUB-VIEW 5: ALLOWLIST & CONTROLS                                    */}
       {/* =================================================================== */}
       {subView === 'allowlist' && (
         <div className="space-y-6">

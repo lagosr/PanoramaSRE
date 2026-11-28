@@ -261,11 +261,31 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
                 <Radar className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
                 <span>Dual-Perimeter Proactive Defense &amp; Stack Materiality Engine</span>
               </h2>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/35">
+              <span
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/35"
+                title="Live L4-06 anti-self-lockout guard (<=5m TTL, zero stale 24h cache) protects active Comcast WAN1 & T-Mobile WAN2 cellular failover egress IPs + carrier ASNs strictly at WAF staging/execution time — NEVER used to suppress security alerts."
+              >
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 <span>Home WAN &amp; Family Access Protected ✓</span>
               </span>
             </div>
+            {overview?.liveEgressGuard && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                  L4-06 Live Egress ({overview.liveEgressGuard.ttlSeconds}s TTL · WAN1 Comcast + Port 2 WAN2 T-Mobile Failover):{' '}
+                  <strong className="text-slate-900 dark:text-slate-100 tabular-nums">
+                    {overview.liveEgressGuard.activeIps.length > 0
+                      ? overview.liveEgressGuard.activeIps.join(', ')
+                      : 'Resolving via Tunnel / 1.1.1.1'}
+                  </strong>
+                </span>
+                {overview.liveEgressGuard.protectedCarrierAsns.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 tabular-nums">
+                    Carrier ASN Guard: {overview.liveEgressGuard.protectedCarrierAsns.map((a) => `AS${a}`).join(', ')}
+                  </span>
+                )}
+              </div>
+            )}
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Zero-SSH Cloudflare burst triage (0 SSH SYNs). Drops absent-stack noise (WP/PHP/Spring/OS-on-Pages) at Stage 0 for $0 LLM, flags inside-perimeter correlation bugs as Detection Defects, and gates live Cloudflare WAF leases with prior ruleset snapshots &amp; 1-Click Revert.
             </p>

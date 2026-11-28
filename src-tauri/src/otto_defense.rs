@@ -1,6 +1,9 @@
-use crate::commands::threat_intel_ops::{build_waf_rule_expression, classify_host_sensitivity, DomainProfile};
+use crate::commands::threat_intel_ops::{
+    build_waf_rule_expression, classify_host_sensitivity, is_edge_blocked,
+    is_public_wsh_non_breach_path, CfHttpEvent, DomainProfile,
+};
 use crate::db::SreDatabase;
-use crate::otto_db::OttoWafLeaseRow;
+use crate::otto_db::{OttoDroppedNoiseRow, OttoWafLeaseRow};
 use crate::otto_policy::{
     evaluate_policy_decision, is_protected_asn, is_protected_ip, AssetTier, AutonomyMode,
     PolicyDecision, PolicyEvalRequest, PolicyVerdict,
@@ -9,16 +12,21 @@ use crate::scrubber::scrub_secrets;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const CLOUDFLARE_API_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
 pub const IMPOSSIBLE_STACK_SCORE_CAP: u32 = 15;
 pub const MATERIAL_THREAT_MIN_SCORE: u32 = 60;
 pub const WATCH_LOW_MIN_SCORE: u32 = 25;
 pub const DEFAULT_TEMP_CHALLENGE_TTL_MINS: i64 = 60;
+pub const LIVE_EGRESS_GUARD_TTL_SECS: u64 = 300; // Strict <= 5 min TTL (zero stale 24h cache)
+/// Consumer & cellular failover carrier ASNs guarded against blanket ASN WAF blocks
+/// (Comcast Cable WAN1 AS7922, T-Mobile USA WAN2 Failover AS21928).
+pub const CONSUMER_FAILOVER_CARRIER_ASNS: &[&str] = &["7922", "21928"];
 
 // ============================================================================
 // 1. Dynamic SuiteExposureProfile & Surface-Aware Stack Ground Truth
@@ -293,20 +301,489 @@ pub fn is_stack_relevant_probe_for_surface(
             })
         }
         ExposureSurface::PublicWeb => {
-            // PublicWeb (parakith.com) only runs Cloudflare Pages Functions: /api/opt-in & HMAC /api/health
+            // PublicWeb (parakith.com) legitimate routes (/api/health, /api/opt-in, legal pages)
+            // are NEVER secret/exploit probes on their own — only explicit injection payloads count.
             const PUBLIC_API_INJECTION: &[&str] = &[
                 "<script",
+                "%3cscript",
                 "union+select",
                 "union%20select",
-                "x-parakith-probe-sig",
+                "javascript:",
+                "' or 1=1",
+                "%27%20or%201%3d1",
             ];
-            let hits_live_function = p.starts_with("/api/opt-in") || p.starts_with("/api/health");
-            hits_live_function || PUBLIC_API_INJECTION.iter().any(|pat| p.contains(pat))
+            PUBLIC_API_INJECTION.iter().any(|pat| p.contains(pat))
         }
         ExposureSurface::ApexMonitor => {
             // Apex monitor has no backend stack; only injection/admin targeting matters if origin responds
             p.starts_with("/api/admin") || p.contains("union+select") || p.contains("union%20select")
         }
+    }
+}
+
+/// Declarative intent classification separating known-good routes from actual exploit/abuse signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RequestIntent {
+    KnownGoodPublicRoute,
+    PublicHealthSignedOk,
+    PublicHealthStealth404,
+    PublicOptInWrite,
+    AbsentStackNoise,
+    ExploitOrSecretProbe,
+    ProtectedAppOriginHit,
+    Other,
+}
+
+pub fn is_known_good_parakith_public_route(raw_path: &str) -> bool {
+    let base = raw_path
+        .split('?')
+        .next()
+        .unwrap_or(raw_path)
+        .trim()
+        .to_ascii_lowercase();
+    let norm = base.trim_end_matches('/');
+    if norm.is_empty()
+        || matches!(
+            norm,
+            "/opt-in"
+                | "/privacy-policy"
+                | "/terms-of-service"
+                | "/data-retention-and-disposal-policy"
+                | "/robots.txt"
+                | "/sitemap.xml"
+                | "/favicon.ico"
+                | "/icon.svg"
+        )
+    {
+        return true;
+    }
+    base.starts_with("/_next/static/") || base.starts_with("/cdn-cgi/")
+}
+
+pub fn classify_http_event_intent(
+    method: &str,
+    path: &str,
+    query: &str,
+    edge_status: u16,
+    origin_status: u16,
+    surface: ExposureSurface,
+    active_base_paths: &[String],
+) -> RequestIntent {
+    let p_low = path.trim().to_ascii_lowercase();
+    let q_low = query.trim().to_ascii_lowercase();
+
+    // 1. Explicit exploit / secret probes always take precedence over generic routes
+    if is_stack_relevant_probe_for_surface(&p_low, surface, active_base_paths)
+        || (!q_low.is_empty()
+            && is_stack_relevant_probe_for_surface(&q_low, surface, active_base_paths))
+    {
+        return RequestIntent::ExploitOrSecretProbe;
+    }
+
+    // 2. Absent-stack internet noise (.php, wp-*, /actuator, /.aws, plus OS/Next paths on static Pages)
+    if is_absent_stack_probe(&p_low, surface)
+        || (!q_low.is_empty() && is_absent_stack_probe(&q_low, surface))
+    {
+        return RequestIntent::AbsentStackNoise;
+    }
+
+    match surface {
+        ExposureSurface::PublicWeb => {
+            let effective_status = if edge_status > 0 { edge_status } else { origin_status };
+            if p_low == "/api/health" || p_low.starts_with("/api/health/") {
+                return if effective_status == 200 {
+                    RequestIntent::PublicHealthSignedOk
+                } else {
+                    RequestIntent::PublicHealthStealth404
+                };
+            }
+            if p_low == "/api/opt-in" || p_low.starts_with("/api/opt-in/") {
+                if method.eq_ignore_ascii_case("POST") {
+                    return RequestIntent::PublicOptInWrite;
+                }
+                return RequestIntent::Other;
+            }
+            if is_known_good_parakith_public_route(&p_low) {
+                return RequestIntent::KnownGoodPublicRoute;
+            }
+            RequestIntent::Other
+        }
+        ExposureSurface::StrictPrivate => {
+            if origin_status == 200
+                && !is_public_wsh_non_breach_path(&p_low)
+                && (p_low.starts_with("/api/admin")
+                    || active_base_paths.iter().any(|bp| {
+                        let b = bp.trim().trim_end_matches('/').to_ascii_lowercase();
+                        !b.is_empty() && p_low.starts_with(&b)
+                    }))
+            {
+                return RequestIntent::ProtectedAppOriginHit;
+            }
+            RequestIntent::Other
+        }
+        ExposureSurface::ApexMonitor => RequestIntent::Other,
+    }
+}
+
+/// Class A Hard Invariants: cryptographic, Zero-Trust, or confirmed internal-compromise rules
+/// that AI Stage 1/2 adjudication is NEVER permitted to downgrade below HIGH.
+pub fn is_hard_invariant_rule(rule_id: &str, severity: &str) -> bool {
+    let r = rule_id.trim().to_ascii_uppercase();
+    let sev = severity.trim().to_ascii_uppercase();
+    match r.as_str() {
+        "ZT_REJECTED_EMAIL_LOGIN"
+        | "ZT_OVERLY_BROAD_POLICY"
+        | "ORIGIN_BREACH_THROUGH"
+        | "PANORAMA_AUTH_ANOMALY" => true,
+        "UNIFI_CEF_IPS_ALERT" | "UNIFI_ROGUE_LAN_CLIENT" | "WSH_UNEXPECTED_SSH" => {
+            matches!(sev.as_str(), "HIGH" | "CRITICAL")
+        }
+        _ => false,
+    }
+}
+
+// ============================================================================
+// 1B. Track 2: Isolated Public Edge Hygiene Engine (parakith.com, $0 LLM)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicEdgeAbuseFlag {
+    pub code: String,
+    pub severity: String, // "ADVISORY" | "SEVERE"
+    pub title: String,
+    pub detail: String,
+    pub actor_ip: Option<String>,
+    pub actor_asn: Option<String>,
+    pub host: String,
+    pub hit_count: u64,
+    pub sample_paths: Vec<String>,
+    pub sample_ray_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicEdgeActorSummary {
+    pub ip_address: String,
+    pub asn: String,
+    pub as_org: String,
+    pub country: String,
+    pub host: String,
+    pub total_requests: u64,
+    pub opt_in_posts: u64,
+    pub opt_in_5xx: u64,
+    pub health_unauth_404s: u64,
+    pub injection_hits: u64,
+    pub edge_blocked_hits: u64,
+    pub severity: String, // "ADVISORY" | "SEVERE"
+    pub sample_paths: Vec<String>,
+    pub sample_ray_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicEdgeHygieneSummary {
+    pub captured_at: String,
+    pub overall_status: String, // "CLEAN" | "ADVISORY" | "SEVERE_ABUSE"
+    pub hostnames: Vec<String>,
+    pub total_requests: u64,
+    pub normal_public_requests: u64,
+    pub dropped_bot_noise_requests: u64,
+    pub dropped_bot_noise_actors: usize,
+    pub opt_in_post_count: u64,
+    pub opt_in_400_count: u64,
+    pub opt_in_5xx_count: u64,
+    pub health_signed_200_count: u64,
+    pub health_unauth_404_count: u64,
+    pub injection_attempt_count: u64,
+    pub abuse_flags: Vec<PublicEdgeAbuseFlag>,
+    pub top_abuse_actors: Vec<PublicEdgeActorSummary>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PublicEdgeHygieneEvaluation {
+    pub summary: PublicEdgeHygieneSummary,
+    pub dropped_noise_rows: Vec<OttoDroppedNoiseRow>,
+}
+
+/// Evaluates ONLY `PublicWeb` (`parakith.com` / `www.parakith.com`) Cloudflare traffic in
+/// strict isolation from Core Private/Internal Penetration Analysis (Track 1).
+/// 100% deterministic Stage 0 ($0 LLM). Static routes and signed HMAC `/api/health` 200s
+/// never trigger alerts; WP/PHP/CMS scans absorb cleanly into `dropped_noise_rows`.
+pub fn evaluate_parakith_public_edge_hygiene(
+    http_events: &[CfHttpEvent],
+    now_iso: &str,
+) -> PublicEdgeHygieneEvaluation {
+    #[derive(Default)]
+    struct PubRollup {
+        asn: String,
+        as_org: String,
+        country: String,
+        total_requests: u64,
+        opt_in_posts: u64,
+        opt_in_5xx: u64,
+        health_404s: u64,
+        injection_hits: u64,
+        edge_blocked: u64,
+        absent_stack_hits: u64,
+        absent_stack_paths: BTreeSet<String>,
+        abuse_paths: BTreeSet<String>,
+        abuse_rays: BTreeSet<String>,
+    }
+
+    let mut summary = PublicEdgeHygieneSummary {
+        captured_at: now_iso.to_string(),
+        overall_status: "CLEAN".to_string(),
+        ..Default::default()
+    };
+    let mut hosts_seen: BTreeSet<String> = BTreeSet::new();
+    let mut per_actor: BTreeMap<(String, String), PubRollup> = BTreeMap::new();
+
+    for ev in http_events {
+        if classify_host_sensitivity(&ev.host) != DomainProfile::PublicWeb {
+            continue;
+        }
+        let host_low = ev.host.trim().to_ascii_lowercase();
+        hosts_seen.insert(host_low.clone());
+        summary.total_requests += 1;
+
+        let intent = classify_http_event_intent(
+            &ev.method,
+            &ev.path,
+            &ev.query,
+            ev.edge_status,
+            ev.origin_status,
+            ExposureSurface::PublicWeb,
+            &[],
+        );
+        let blocked = is_edge_blocked(ev);
+        let eff_status = if ev.edge_status > 0 {
+            ev.edge_status
+        } else {
+            ev.origin_status
+        };
+
+        let entry = per_actor
+            .entry((ev.client_ip.clone(), host_low))
+            .or_default();
+        entry.asn = ev.client_asn.clone();
+        entry.as_org = ev.client_asn_desc.clone();
+        entry.country = ev.client_country.clone();
+        entry.total_requests += 1;
+        if blocked {
+            entry.edge_blocked += 1;
+        }
+
+        match intent {
+            RequestIntent::KnownGoodPublicRoute => {
+                summary.normal_public_requests += 1;
+            }
+            RequestIntent::PublicHealthSignedOk => {
+                summary.health_signed_200_count += 1;
+                summary.normal_public_requests += 1;
+            }
+            RequestIntent::PublicHealthStealth404 => {
+                summary.health_unauth_404_count += 1;
+                entry.health_404s += 1;
+                if entry.abuse_paths.len() < 8 {
+                    entry.abuse_paths.insert(ev.path.clone());
+                }
+                if !ev.ray_name.is_empty() && entry.abuse_rays.len() < 8 {
+                    entry.abuse_rays.insert(ev.ray_name.clone());
+                }
+            }
+            RequestIntent::PublicOptInWrite => {
+                summary.opt_in_post_count += 1;
+                entry.opt_in_posts += 1;
+                if eff_status == 400 {
+                    summary.opt_in_400_count += 1;
+                }
+                if ev.edge_status >= 500 || ev.origin_status >= 500 {
+                    summary.opt_in_5xx_count += 1;
+                    entry.opt_in_5xx += 1;
+                }
+                if entry.abuse_paths.len() < 8 {
+                    entry.abuse_paths.insert(format!("POST {}", ev.path));
+                }
+                if !ev.ray_name.is_empty() && entry.abuse_rays.len() < 8 {
+                    entry.abuse_rays.insert(ev.ray_name.clone());
+                }
+            }
+            RequestIntent::AbsentStackNoise => {
+                summary.dropped_bot_noise_requests += 1;
+                entry.absent_stack_hits += 1;
+                if entry.absent_stack_paths.len() < 5 {
+                    entry.absent_stack_paths.insert(ev.path.clone());
+                }
+            }
+            RequestIntent::ExploitOrSecretProbe => {
+                summary.injection_attempt_count += 1;
+                entry.injection_hits += 1;
+                if entry.abuse_paths.len() < 8 {
+                    let target = if ev.query.trim().is_empty() {
+                        ev.path.clone()
+                    } else {
+                        format!("{}?{}", ev.path, ev.query)
+                    };
+                    entry.abuse_paths.insert(target);
+                }
+                if !ev.ray_name.is_empty() && entry.abuse_rays.len() < 8 {
+                    entry.abuse_rays.insert(ev.ray_name.clone());
+                }
+            }
+            _ => {
+                summary.normal_public_requests += 1;
+            }
+        }
+    }
+
+    let mut dropped_noise_rows: Vec<OttoDroppedNoiseRow> = Vec::new();
+    let mut has_severe = false;
+    let mut has_advisory = false;
+
+    for ((ip, host), r) in per_actor {
+        // Record absent-stack CMS/PHP/Linux scanner noise cleanly in Dropped Noise (24h)
+        if r.absent_stack_hits > 0 && r.injection_hits == 0 && r.opt_in_posts < 5 {
+            summary.dropped_bot_noise_actors += 1;
+            dropped_noise_rows.push(OttoDroppedNoiseRow {
+                id: format!("drop-pub-{}", uuid::Uuid::new_v4()),
+                actor_ip: ip.clone(),
+                actor_asn: r.asn.clone(),
+                country: r.country.clone(),
+                host: host.clone(),
+                surface: ExposureSurface::PublicWeb.as_str().to_string(),
+                reason: "absent_stack".to_string(),
+                score: 8,
+                request_count: r.absent_stack_hits as i64,
+                sample_paths_json: serde_json::to_string(
+                    &r.absent_stack_paths.iter().cloned().collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| "[]".to_string()),
+                created_at: now_iso.to_string(),
+            });
+        }
+
+        let mut actor_sev: Option<&'static str> = None;
+
+        if r.opt_in_posts >= 10 || r.opt_in_5xx >= 3 {
+            let sev = if r.opt_in_posts >= 15 || r.opt_in_5xx >= 3 {
+                has_severe = true;
+                "SEVERE"
+            } else {
+                has_advisory = true;
+                "ADVISORY"
+            };
+            actor_sev = Some(sev);
+            summary.abuse_flags.push(PublicEdgeAbuseFlag {
+                code: "PARAKITH_D1_OPTIN_FLOOD".to_string(),
+                severity: sev.to_string(),
+                title: format!(
+                    "Parakith D1 Opt-In Write Flood ({} POSTs, {} 5xx)",
+                    r.opt_in_posts, r.opt_in_5xx
+                ),
+                detail: format!(
+                    "IP {} (AS{} {}, {}) sent {} POST requests to /api/opt-in on {} ({} 5xx, {} edge-blocked). Mitigate solely at Cloudflare WAF/Rate-Limit.",
+                    ip, r.asn, r.as_org, r.country, r.opt_in_posts, host, r.opt_in_5xx, r.edge_blocked
+                ),
+                actor_ip: Some(ip.clone()),
+                actor_asn: Some(r.asn.clone()),
+                host: host.clone(),
+                hit_count: r.opt_in_posts,
+                sample_paths: r.abuse_paths.iter().cloned().collect(),
+                sample_ray_ids: r.abuse_rays.iter().cloned().collect(),
+            });
+        }
+
+        if r.injection_hits > 0 && r.edge_blocked < r.injection_hits {
+            let unblocked_inj = r.injection_hits.saturating_sub(r.edge_blocked);
+            let sev = if unblocked_inj >= 3 {
+                has_severe = true;
+                "SEVERE"
+            } else {
+                has_advisory = true;
+                "ADVISORY"
+            };
+            if actor_sev != Some("SEVERE") {
+                actor_sev = Some(sev);
+            }
+            summary.abuse_flags.push(PublicEdgeAbuseFlag {
+                code: "PARAKITH_API_INJECTION".to_string(),
+                severity: sev.to_string(),
+                title: format!(
+                    "Public API Injection Probe on {} ({} hits)",
+                    host, r.injection_hits
+                ),
+                detail: format!(
+                    "IP {} (AS{} {}, {}) sent {} SQLi/XSS payload(s) toward {} (blocked={}). Mitigate at Cloudflare WAF.",
+                    ip, r.asn, r.as_org, r.country, r.injection_hits, host, r.edge_blocked
+                ),
+                actor_ip: Some(ip.clone()),
+                actor_asn: Some(r.asn.clone()),
+                host: host.clone(),
+                hit_count: r.injection_hits,
+                sample_paths: r.abuse_paths.iter().cloned().collect(),
+                sample_ray_ids: r.abuse_rays.iter().cloned().collect(),
+            });
+        }
+
+        if r.health_404s >= 15 {
+            has_advisory = true;
+            if actor_sev.is_none() {
+                actor_sev = Some("ADVISORY");
+            }
+            summary.abuse_flags.push(PublicEdgeAbuseFlag {
+                code: "PARAKITH_STEALTH_HEALTH_SCAN".to_string(),
+                severity: "ADVISORY".to_string(),
+                title: format!(
+                    "Stealth /api/health Unauthenticated Recon ({} 404s)",
+                    r.health_404s
+                ),
+                detail: format!(
+                    "IP {} (AS{} {}, {}) repeatedly probed stealth /api/health on {} ({} HTTP 404 rejects). Stealth gate held.",
+                    ip, r.asn, r.as_org, r.country, host, r.health_404s
+                ),
+                actor_ip: Some(ip.clone()),
+                actor_asn: Some(r.asn.clone()),
+                host: host.clone(),
+                hit_count: r.health_404s,
+                sample_paths: r.abuse_paths.iter().cloned().collect(),
+                sample_ray_ids: r.abuse_rays.iter().cloned().collect(),
+            });
+        }
+
+        if let Some(sev) = actor_sev {
+            summary.top_abuse_actors.push(PublicEdgeActorSummary {
+                ip_address: ip,
+                asn: r.asn,
+                as_org: r.as_org,
+                country: r.country,
+                host,
+                total_requests: r.total_requests,
+                opt_in_posts: r.opt_in_posts,
+                opt_in_5xx: r.opt_in_5xx,
+                health_unauth_404s: r.health_404s,
+                injection_hits: r.injection_hits,
+                edge_blocked_hits: r.edge_blocked,
+                severity: sev.to_string(),
+                sample_paths: r.abuse_paths.iter().cloned().collect(),
+                sample_ray_ids: r.abuse_rays.iter().cloned().collect(),
+            });
+        }
+    }
+
+    summary.hostnames = hosts_seen.into_iter().collect();
+    summary.overall_status = if has_severe {
+        "SEVERE_ABUSE".to_string()
+    } else if has_advisory {
+        "ADVISORY".to_string()
+    } else {
+        "CLEAN".to_string()
+    };
+
+    PublicEdgeHygieneEvaluation {
+        summary,
+        dropped_noise_rows,
     }
 }
 
@@ -1612,4 +2089,261 @@ pub async fn reconcile_expired_waf_leases_with_base(
     }
 
     Ok(report)
+}
+
+// ============================================================================
+// 8. Live Cellular-Failover-Safe Egress Guard (L4-06 Anti-Self-Lockout ONLY!)
+// ============================================================================
+// SECURITY INVARIANT:
+// These live egress IPs are used EXCLUSIVELY as an L4-06 anti-self-lockout
+// guard when staging/executing Cloudflare WAF rules (never to suppress or
+// whitelist threat alerts — immune to T-Mobile CGNAT co-tenants, Comcast DHCP
+// reassignment, and compromised IoT behind home NAT).
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEgressSource {
+    pub ip: String,
+    pub source: String,
+    pub uplink_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEgressGuardSnapshot {
+    pub active_ips: Vec<String>,
+    pub protected_carrier_asns: Vec<String>,
+    pub sources: Vec<LiveEgressSource>,
+    pub captured_at: String,
+    pub ttl_seconds: u64,
+    pub cellular_failover_aware: bool,
+}
+
+fn live_egress_cache() -> &'static Mutex<Option<(Instant, LiveEgressGuardSnapshot)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, LiveEgressGuardSnapshot)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Parses `GET /accounts/{account_id}/cfd_tunnel/{tunnel_id}/connections` JSON to extract
+/// live `conns[].origin_ip` values (reflecting whichever WAN uplink — Comcast Port 3 WAN1
+/// or T-Mobile USA Port 2 WAN2 CGNAT Failover — `cloudflared` is actively dialing out on).
+pub fn parse_tunnel_connections_origin_ips(payload: &Value) -> Vec<String> {
+    let mut ips: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = payload.get("result").and_then(|v| v.as_array()) {
+        for connector in arr {
+            if let Some(conns) = connector.get("conns").and_then(|v| v.as_array()) {
+                for c in conns {
+                    if let Some(ip) = c.get("origin_ip").and_then(|v| v.as_str()) {
+                        let clean = ip.trim();
+                        if clean.parse::<IpAddr>().is_ok() {
+                            ips.insert(clean.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(ip) = connector.get("origin_ip").and_then(|v| v.as_str()) {
+                let clean = ip.trim();
+                if clean.parse::<IpAddr>().is_ok() {
+                    ips.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    ips.into_iter().collect()
+}
+
+/// Extracts `ip=<addr>` from Cloudflare's `https://1.1.1.1/cdn-cgi/trace` response body.
+pub fn parse_cloudflare_trace_ip(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(rest) = line.trim().strip_prefix("ip=") {
+            let clean = rest.trim();
+            if clean.parse::<IpAddr>().is_ok() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts online UniFi Gateway public WAN1 IPv4/IPv6 from cached `unifi_topology_cache_v1`.
+pub fn extract_unifi_gateway_wan1_ip(db: &SreDatabase) -> Option<String> {
+    let raw = db.get_setting("unifi_topology_cache_v1").ok().flatten()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let devs = val.get("devices")?.as_array()?;
+    for d in devs {
+        let name = d
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let model = d
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let state = d
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if (name.contains("gateway") || model.contains("gateway") || model.contains("uxg") || model.contains("udm"))
+            && matches!(state.as_str(), "ONLINE" | "CONNECTED" | "1")
+        {
+            if let Some(ip_str) = d.get("ipAddress").and_then(|v| v.as_str()) {
+                let clean = ip_str.trim();
+                if let Ok(IpAddr::V4(v4)) = clean.parse::<IpAddr>() {
+                    if !v4.is_private() && !v4.is_loopback() && !v4.is_link_local() {
+                        return Some(clean.to_string());
+                    }
+                } else if let Ok(IpAddr::V6(v6)) = clean.parse::<IpAddr>() {
+                    if !v6.is_loopback() && !v6.is_unspecified() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fetches live active egress IPs strictly for `L4-06` anti-self-lockout (<= 5 min TTL,
+/// zero stale 24h disk cache). Follows Comcast WAN1 (Gateway Pro Port 3) AND T-Mobile USA
+/// WAN2 Cellular Failover (Gateway Pro Port 2 post-CGNAT egress) via Cloudflare Tunnel
+/// `/cfd_tunnel/{id}/connections` + `1.1.1.1/cdn-cgi/trace`.
+pub async fn resolve_live_home_egress_ips(
+    client: &reqwest::Client,
+    cf_token_opt: Option<&str>,
+    cf_account_id_opt: Option<&str>,
+    unifi_wan1_ip_opt: Option<String>,
+    force_refresh: bool,
+) -> LiveEgressGuardSnapshot {
+    if !force_refresh {
+        if let Ok(guard) = live_egress_cache().lock() {
+            if let Some((captured, snap)) = guard.as_ref() {
+                if captured.elapsed() < Duration::from_secs(LIVE_EGRESS_GUARD_TTL_SECS) {
+                    return snap.clone();
+                }
+            }
+        }
+    }
+
+    let mut seen_ips: BTreeSet<String> = BTreeSet::new();
+    let mut sources: Vec<LiveEgressSource> = Vec::new();
+
+    // 1. Cloudflare Tunnel live /connections origin_ip (follows BOTH WAN1 Comcast & WAN2 T-Mobile Failover!)
+    if let (Some(tok), Some(acct)) = (
+        cf_token_opt.map(str::trim).filter(|s| !s.is_empty()),
+        cf_account_id_opt.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let list_url = format!("{}/accounts/{}/cfd_tunnel?is_deleted=false", CLOUDFLARE_API_BASE_URL, acct);
+        if let Ok(resp) = client
+            .get(&list_url)
+            .bearer_auth(tok)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(list_val) = resp.json::<Value>().await {
+                    if let Some(tunnels) = list_val.get("result").and_then(|v| v.as_array()) {
+                        for t in tunnels.iter().take(4) {
+                            let Some(tid) = t.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+                                continue;
+                            };
+                            let conn_url = format!(
+                                "{}/accounts/{}/cfd_tunnel/{}/connections",
+                                CLOUDFLARE_API_BASE_URL, acct, tid
+                            );
+                            if let Ok(c_resp) = client
+                                .get(&conn_url)
+                                .bearer_auth(tok)
+                                .timeout(Duration::from_secs(4))
+                                .send()
+                                .await
+                            {
+                                if c_resp.status().is_success() {
+                                    if let Ok(c_val) = c_resp.json::<Value>().await {
+                                        for ip in parse_tunnel_connections_origin_ips(&c_val) {
+                                            if seen_ips.insert(ip.clone()) {
+                                                sources.push(LiveEgressSource {
+                                                    ip,
+                                                    source: "Cloudflare Tunnel /connections".to_string(),
+                                                    uplink_label: "WSH Active Tunnel Uplink (WAN1 Comcast / Port 2 WAN2 T-Mobile Failover)".to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Workstation live Cloudflare edge trace (2s timeout, catches active post-CGNAT WAN even if WSH is rebooting)
+    if let Ok(resp) = client
+        .get("https://1.1.1.1/cdn-cgi/trace")
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Some(ip) = parse_cloudflare_trace_ip(&body) {
+                    if seen_ips.insert(ip.clone()) {
+                        sources.push(LiveEgressSource {
+                            ip,
+                            source: "Cloudflare Edge Trace (1.1.1.1)".to_string(),
+                            uplink_label: "Workstation Active Public Egress".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Online UniFi Gateway Pro WAN1 IPv4 (Port 3 Comcast primary)
+    if let Some(wan1) = unifi_wan1_ip_opt {
+        let clean = wan1.trim().to_string();
+        if !clean.is_empty() && seen_ips.insert(clean.clone()) {
+            sources.push(LiveEgressSource {
+                ip: clean,
+                source: "UniFi Gateway Pro (Port 3)".to_string(),
+                uplink_label: "Comcast Cable WAN1".to_string(),
+            });
+        }
+    }
+
+    let snap = LiveEgressGuardSnapshot {
+        active_ips: seen_ips.into_iter().collect(),
+        protected_carrier_asns: CONSUMER_FAILOVER_CARRIER_ASNS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        sources,
+        captured_at: Utc::now().to_rfc3339(),
+        ttl_seconds: LIVE_EGRESS_GUARD_TTL_SECS,
+        cellular_failover_aware: true,
+    };
+
+    if let Ok(mut guard) = live_egress_cache().lock() {
+        *guard = Some((Instant::now(), snap.clone()));
+    }
+
+    snap
+}
+
+/// Synchronously reads currently cached (<= 5 min) live egress IPs for non-async callers
+/// such as `stage_otto_waf_defense_proposal` (zero network latency, zero stale >5m IPs).
+pub fn get_cached_live_egress_ips() -> Vec<String> {
+    if let Ok(guard) = live_egress_cache().lock() {
+        if let Some((captured, snap)) = guard.as_ref() {
+            if captured.elapsed() < Duration::from_secs(LIVE_EGRESS_GUARD_TTL_SECS) {
+                return snap.active_ips.clone();
+            }
+        }
+    }
+    Vec::new()
 }

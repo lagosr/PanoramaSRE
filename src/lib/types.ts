@@ -1178,6 +1178,7 @@ export interface ThreatAuditRunRow {
   zonesSummaryJson?: string | null;
   zeroTrustSummaryJson?: string | null;
   internalSummaryJson?: string | null;
+  publicEdgeSummaryJson?: string | null;
   geminiBriefJson?: string | null;
   tokenUsageJson?: string | null;
   errorMessage?: string | null;
@@ -1341,6 +1342,66 @@ export interface VerifiedFamilySessionDto {
   hosts: string[];
 }
 
+export interface IdentityTelemetryHealthDto {
+  status: 'FULL_RAY_PROOF' | 'HEALTHY' | 'TELEMETRY_PARTIAL' | string;
+  cfAccessPoliciesOk: boolean;
+  cfAccessLogsOk: boolean;
+  cfAccessLogsErrorHint?: string | null;
+  panoramaAuthOk: boolean;
+  lighttpdCfAccessAuditPresent: boolean;
+  lighttpdCfAccessEntriesCount: number;
+  cachedSessionProofsCount: number;
+  degradedReasons: string[];
+}
+
+export interface PublicEdgeAbuseFlagDto {
+  code: string;
+  severity: 'ADVISORY' | 'SEVERE' | string;
+  title: string;
+  detail: string;
+  actorIp?: string | null;
+  actorAsn?: string | null;
+  host: string;
+  hitCount: number;
+  samplePaths: string[];
+  sampleRayIds: string[];
+}
+
+export interface PublicEdgeActorSummaryDto {
+  ipAddress: string;
+  asn: string;
+  asOrg: string;
+  country: string;
+  host: string;
+  totalRequests: number;
+  optInPosts: number;
+  optIn5xx: number;
+  healthUnauth404s: number;
+  injectionHits: number;
+  edgeBlockedHits: number;
+  severity: 'ADVISORY' | 'SEVERE' | string;
+  samplePaths: string[];
+  sampleRayIds: string[];
+}
+
+export interface PublicEdgeHygieneSummaryDto {
+  capturedAt: string;
+  overallStatus: 'CLEAN' | 'ADVISORY' | 'SEVERE_ABUSE' | string;
+  hostnames: string[];
+  totalRequests: number;
+  normalPublicRequests: number;
+  droppedBotNoiseRequests: number;
+  droppedBotNoiseActors: number;
+  optInPostCount: number;
+  optIn400Count: number;
+  optIn5xxCount: number;
+  healthSigned200Count: number;
+  healthUnauth404Count: number;
+  injectionAttemptCount: number;
+  abuseFlags: PublicEdgeAbuseFlagDto[];
+  topAbuseActors: PublicEdgeActorSummaryDto[];
+}
+
 export interface ZeroTrustSummary {
   accessAppCount: number;
   accessAllowed: number;
@@ -1351,6 +1412,8 @@ export interface ZeroTrustSummary {
   attachedAccessPolicies?: CfAttachedAccessPolicyDto[];
   accessPoliciesSyncOk?: boolean;
   accessPoliciesPermissionHint?: string | null;
+  identityTelemetryHealth?: IdentityTelemetryHealthDto;
+  droppedNoiseCount?: number;
 }
 
 export interface InternalNetworkSummary {
@@ -1393,6 +1456,14 @@ export interface GeminiActionDto {
   wafRuleSnippet?: string | null;
 }
 
+export interface GeminiFindingAdjudicationDto {
+  findingId: string;
+  ruleId: string;
+  verdict: 'CONFIRMED_THREAT' | 'FALSE_POSITIVE_BENIGN' | 'DETECTION_DEFECT_SUSPECTED' | string;
+  rationale: string;
+  recommendedRuleFix?: string | null;
+}
+
 export interface GeminiBriefDto {
   overallSeverity: ThreatSeverity;
   intrusionVerdict: IntrusionVerdict;
@@ -1406,6 +1477,7 @@ export interface GeminiBriefDto {
   attackCampaigns: GeminiCampaignDto[];
   actorAssessments: GeminiActorAssessmentDto[];
   recommendedActions: GeminiActionDto[];
+  findingAdjudications?: GeminiFindingAdjudicationDto[];
 }
 
 export interface UnifiSiemEnvConfigDto {
@@ -1898,6 +1970,21 @@ export interface DroppedNoiseBreakdownDto {
   wanDefaultDeny: number;
 }
 
+export interface LiveEgressSourceDto {
+  ip: string;
+  source: string;
+  uplinkLabel: string;
+}
+
+export interface LiveEgressGuardSnapshotDto {
+  activeIps: string[];
+  protectedCarrierAsns: string[];
+  sources: LiveEgressSourceDto[];
+  capturedAt: string;
+  ttlSeconds: number;
+  cellularFailoverAware: boolean;
+}
+
 export interface OttoDefenseOverviewDto {
   exposureProfile: SuiteExposureProfileDto;
   activeLeases: OttoWafLeaseRow[];
@@ -1907,6 +1994,7 @@ export interface OttoDefenseOverviewDto {
   defenseProposals: OttoProposalRow[];
   cfConfigured: boolean;
   lastSweepTrace?: OttoTraceRunRow | null;
+  liveEgressGuard?: LiveEgressGuardSnapshotDto;
 }
 
 export interface FastEdgeSweepResultDto {

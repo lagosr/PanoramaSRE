@@ -8,8 +8,9 @@ use crate::db::SreDatabase;
 use crate::job_manager::{JobManager, JobStatus, ResourceLock};
 use crate::otto_db::{OttoHandoffPacketRow, OttoWafLeaseRow};
 use crate::otto_defense::{
-    apply_cloudflare_waf_lease_via_api, build_compiled_waf_expression, CLOUDFLARE_API_BASE_URL,
-    DEFAULT_TEMP_CHALLENGE_TTL_MINS,
+    apply_cloudflare_waf_lease_via_api, build_compiled_waf_expression,
+    extract_unifi_gateway_wan1_ip, resolve_live_home_egress_ips, CLOUDFLARE_API_BASE_URL,
+    CONSUMER_FAILOVER_CARRIER_ASNS, DEFAULT_TEMP_CHALLENGE_TTL_MINS,
 };
 use crate::otto_policy::{
     evaluate_policy_decision, AssetTier, AutonomyMode, PolicyEvalRequest, PolicyVerdict,
@@ -732,8 +733,11 @@ pub async fn execute_compiled_otto_action(
         hourly_l2_executions,
         suite_root,
         base_step_idx,
-        protected_ips,
-        protected_asns,
+        mut protected_ips,
+        mut protected_asns,
+        cf_token_for_egress,
+        cf_acct_for_egress,
+        unifi_wan1_for_egress,
     ) = {
         let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let state = guard
@@ -765,6 +769,9 @@ pub async fn execute_compiled_otto_action(
             .filter(|a| a.entry_type.eq_ignore_ascii_case("ASN"))
             .map(|a| a.value.clone())
             .collect();
+        let cf_token_for_egress = resolve_cf_api_token(&guard).map(|s| s.value);
+        let cf_acct_for_egress = guard.get_setting("cf_account_id").ok().flatten();
+        let unifi_wan1_for_egress = extract_unifi_gateway_wan1_ip(&guard);
 
         let (tid, next_idx) = if let Some(existing) = existing_trace_run_id {
             let count = guard
@@ -803,8 +810,37 @@ pub async fn execute_compiled_otto_action(
             next_idx,
             protected_ips,
             protected_asns,
+            cf_token_for_egress,
+            cf_acct_for_egress,
+            unifi_wan1_for_egress,
         )
     };
+
+    // L4-06 LIVE ANTI-SELF-LOCKOUT GUARD (strictly at WAF execution time, <=5m TTL, zero 24h cache!):
+    // Follows BOTH Comcast WAN1 (Gateway Pro Port 3) AND T-Mobile USA WAN2 Failover (Port 2 post-CGNAT)
+    // via live Cloudflare Tunnel /connections + 1.1.1.1 trace, and blocks blanket carrier ASN rules.
+    if action_id.starts_with("apply_cf_") {
+        if let Some(client) = shared_cf_http_client() {
+            let live_egress = resolve_live_home_egress_ips(
+                client,
+                cf_token_for_egress.as_deref(),
+                cf_acct_for_egress.as_deref(),
+                unifi_wan1_for_egress,
+                false,
+            )
+            .await;
+            for ip in live_egress.active_ips {
+                if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&ip)) {
+                    protected_ips.push(ip);
+                }
+            }
+        }
+        for asn in CONSUMER_FAILOVER_CARRIER_ASNS {
+            if !protected_asns.iter().any(|a| a.trim_start_matches("AS").eq_ignore_ascii_case(asn)) {
+                protected_asns.push(asn.to_string());
+            }
+        }
+    }
 
     let has_db_migration = params_val
         .get("hasDbMigration")

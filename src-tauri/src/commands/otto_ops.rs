@@ -14,11 +14,14 @@ use crate::otto_db::{
 };
 use crate::otto_defense::{
     build_compiled_waf_expression, build_suite_exposure_profile, classify_exposure_surface,
-    evaluate_external_actor_materiality, evaluate_inside_perimeter_signal,
-    frame_untrusted_telemetry_block, reconcile_expired_waf_leases_with_base,
+    classify_http_event_intent, evaluate_external_actor_materiality,
+    evaluate_inside_perimeter_signal, extract_unifi_gateway_wan1_ip,
+    frame_untrusted_telemetry_block, get_cached_live_egress_ips,
+    reconcile_expired_waf_leases_with_base, resolve_live_home_egress_ips,
     revert_cloudflare_waf_lease_via_api, verify_defense_plan_against_stage0, DefensePlanDto,
     ExposureSurface, ExternalActorTelemetry, InsidePerimeterSignal, InsidePerimeterVerdict,
-    MaterialityDisposition, SuiteExposureProfile, WafLeaseReconcileReport, CLOUDFLARE_API_BASE_URL,
+    LiveEgressGuardSnapshot, MaterialityDisposition, RequestIntent, SuiteExposureProfile,
+    WafLeaseReconcileReport, CLOUDFLARE_API_BASE_URL, CONSUMER_FAILOVER_CARRIER_ASNS,
     DEFAULT_TEMP_CHALLENGE_TTL_MINS,
 };
 use crate::otto_policy::{
@@ -471,16 +474,34 @@ fn gather_otto_readonly_context(
     let quarantined_emails = db.list_quarantined_access_emails().unwrap_or_default();
     let allowlist = db.list_threat_allowlist().unwrap_or_default();
 
-    let protected_ips: Vec<String> = allowlist
+    let mut protected_ips: Vec<String> = allowlist
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("IP"))
         .map(|a| a.value.clone())
         .collect();
-    let protected_asns: Vec<String> = allowlist
+    for live_ip in get_cached_live_egress_ips() {
+        if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&live_ip)) {
+            protected_ips.push(live_ip);
+        }
+    }
+    if let Some(wan1) = extract_unifi_gateway_wan1_ip(db) {
+        if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&wan1)) {
+            protected_ips.push(wan1);
+        }
+    }
+    let mut protected_asns: Vec<String> = allowlist
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("ASN"))
         .map(|a| a.value.clone())
         .collect();
+    for carrier_asn in CONSUMER_FAILOVER_CARRIER_ASNS {
+        if !protected_asns
+            .iter()
+            .any(|a| a.trim_start_matches("AS").eq_ignore_ascii_case(carrier_asn))
+        {
+            protected_asns.push(carrier_asn.to_string());
+        }
+    }
 
     let findings_compact: Vec<Value> = latest_findings
         .iter()
@@ -678,10 +699,11 @@ fn otto_system_prompt() -> &'static str {
    - Runs 6 containerized Next.js 16+ (App Router, Node 22 Alpine, SQLite WAL) apps bound strictly to `127.0.0.1:3000-3005` behind host Lighttpd `:443` and an isolated Cloudflare Tunnel (`cloudflared` on `cf-egress-net` `100.64.250.0/24`):
      - **Tier-0 Critical:** `PanoramaAuth` (`/auth`, `:3000`, Central RS256 JWKS + FIDO2 Passkey IdP), `unifi-siem` (syslog receiver), `Lighttpd`, `cloudflared`, WSH kernel firewall (`PANORAMA-INPUT`, `DOCKER-USER`).
      - **Tier-1 Child Apps:** `SpendyLedger` (`/spendy`, `:3001`), `BiomedMaven` (`/biomed`, `:3002`), `WaterAnalyzer` (`/water`, `:3003`), `TastyBasket` (`/basket`, `:3004`), `EnergyAnalyzer` (`/energy`, `:3005`).
-   - Protected by **Cloudflare Zero Trust Access** at the edge (strict-host scoping + 72h SessionAuthIndex + Email Quarantine). Publicly reachable routes without Access cookie are ONLY `/api/health` and `/auth/api/auth/jwks` (plus public auth manifest/callback paths).
+   - Protected by **Cloudflare Zero Trust Access** at the edge (strict-host scoping + Tier A+ Lighttpd `25-cf-access-audit.conf` CF-Ray cryptographic attribution + 30-day rolling `auth_session_proofs_cache` + Email Quarantine). Publicly reachable routes without Access cookie are ONLY `/api/health` and `/auth/api/auth/jwks` (plus public auth manifest/callback paths).
+   - Zero IP-based alert suppression! Home WAN (`Gateway Pro Port 3` Comcast `WAN1` + `Port 2` T-Mobile USA `WAN2` Cellular Failover CGNAT) is resolved live (`<=5m` TTL via `cfd_tunnel/{id}/connections` `origin_ip` + `1.1.1.1/cdn-cgi/trace`) strictly for `L4-06` WAF anti-self-lockout — NEVER to excuse alerts.
    - Zero PHP, zero WordPress, zero Apache/Nginx/Tomcat/Spring/Laravel/JNDI, zero exposed public SSH (`:22` is LAN/UniFi-only; Suricata IDS rule `2003068` fires if >4 SSH SYNs occur in 120s — Otto is capped at 2 SYNs/120s via dedicated `sre-agent-wsh` forced-command key).
-2. **ParakithSite (`parakith.com`, Tier-2 External Edge):**
-   - Static **Cloudflare Pages** + **Cloudflare Pages Functions** + **Cloudflare D1** SQLite. Zero origin server, zero container runtime, zero PHP/CMS.
+2. **ParakithSite (`parakith.com`, Tier-2 Isolated Public Edge — Track 2):**
+   - Static **Cloudflare Pages** + **Cloudflare Pages Functions** + **Cloudflare D1** SQLite. Zero origin server, zero container runtime, zero PHP/CMS, zero network path to WSH or internal LAN. Monitored strictly in its own **Public Edge (Parakith)** track (never mixed into Private/Internal Intrusion Posture); remediate solely via Cloudflare WAF/Rate-Limit rules.
 3. **UniFi Network Appliances (Tier-2 External Edge):**
    - `ui.panoramadr.com` / `protect.panoramadr.com` — isolated VLANs (`Trusted`, `Guest`, `IoT`, `Kids`).
 
@@ -3140,6 +3162,7 @@ pub struct OttoDefenseOverviewDto {
     pub defense_proposals: Vec<OttoProposalRow>,
     pub cf_configured: bool,
     pub last_sweep_trace: Option<OttoTraceRunRow>,
+    pub live_egress_guard: LiveEgressGuardSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3294,39 +3317,90 @@ Prefer temporary 60-minute "managed_challenge" for volumetric/automated bursts; 
 }
 
 #[tauri::command]
-pub fn get_otto_defense_overview(
+pub async fn get_otto_defense_overview(
     db: State<'_, Arc<Mutex<SreDatabase>>>,
 ) -> Result<OttoDefenseOverviewDto, String> {
-    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    let configured_ws = guard.get_setting("workspace_root").ok().flatten();
-    let suite_root = resolve_suite_workspace_root(configured_ws.as_deref());
-    let exposure_profile = build_suite_exposure_profile(&suite_root);
-    let all_leases = guard.list_otto_waf_leases(None, 80).unwrap_or_default();
-    let active_leases: Vec<OttoWafLeaseRow> = all_leases
-        .iter()
-        .filter(|l| l.status == "ACTIVE")
-        .cloned()
-        .collect();
-    let lease_history: Vec<OttoWafLeaseRow> = all_leases
-        .into_iter()
-        .filter(|l| l.status != "ACTIVE")
-        .collect();
-    let dropped_noise_24h = guard
-        .get_dropped_noise_breakdown_24h()
-        .unwrap_or_default();
-    let recent_dropped_noise = guard.list_dropped_noise_events(24, 60).unwrap_or_default();
-    let defense_proposals: Vec<OttoProposalRow> = guard
-        .list_otto_proposals(80)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| p.domain == "DEFENSE" || p.domain == "BUG_DIAGNOSTIC")
-        .collect();
-    let cf_configured = resolve_cf_api_token(&guard).is_some();
-    let last_sweep_trace = guard
-        .list_otto_trace_runs(40)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|t| t.trigger_kind == "BURST" && t.domain == "DEFENSE");
+    let (
+        exposure_profile,
+        active_leases,
+        lease_history,
+        dropped_noise_24h,
+        recent_dropped_noise,
+        defense_proposals,
+        cf_token_opt,
+        cf_acct_opt,
+        unifi_wan1_opt,
+        last_sweep_trace,
+    ) = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let configured_ws = guard.get_setting("workspace_root").ok().flatten();
+        let suite_root = resolve_suite_workspace_root(configured_ws.as_deref());
+        let exposure_profile = build_suite_exposure_profile(&suite_root);
+        let all_leases = guard.list_otto_waf_leases(None, 80).unwrap_or_default();
+        let active_leases: Vec<OttoWafLeaseRow> = all_leases
+            .iter()
+            .filter(|l| l.status == "ACTIVE")
+            .cloned()
+            .collect();
+        let lease_history: Vec<OttoWafLeaseRow> = all_leases
+            .into_iter()
+            .filter(|l| l.status != "ACTIVE")
+            .collect();
+        let dropped_noise_24h = guard
+            .get_dropped_noise_breakdown_24h()
+            .unwrap_or_default();
+        let recent_dropped_noise = guard.list_dropped_noise_events(24, 60).unwrap_or_default();
+        let defense_proposals: Vec<OttoProposalRow> = guard
+            .list_otto_proposals(80)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.domain == "DEFENSE" || p.domain == "BUG_DIAGNOSTIC")
+            .collect();
+        let cf_token_opt = resolve_cf_api_token(&guard).map(|s| s.value);
+        let cf_acct_opt = guard.get_setting("cf_account_id").ok().flatten();
+        let unifi_wan1_opt = extract_unifi_gateway_wan1_ip(&guard);
+        let last_sweep_trace = guard
+            .list_otto_trace_runs(40)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|t| t.trigger_kind == "BURST" && t.domain == "DEFENSE");
+        (
+            exposure_profile,
+            active_leases,
+            lease_history,
+            dropped_noise_24h,
+            recent_dropped_noise,
+            defense_proposals,
+            cf_token_opt,
+            cf_acct_opt,
+            unifi_wan1_opt,
+            last_sweep_trace,
+        )
+    };
+
+    let cf_configured = cf_token_opt.is_some();
+    let live_egress_guard = if let Some(client) = shared_cf_http_client() {
+        resolve_live_home_egress_ips(
+            client,
+            cf_token_opt.as_deref(),
+            cf_acct_opt.as_deref(),
+            unifi_wan1_opt,
+            false,
+        )
+        .await
+    } else {
+        LiveEgressGuardSnapshot {
+            active_ips: get_cached_live_egress_ips(),
+            protected_carrier_asns: CONSUMER_FAILOVER_CARRIER_ASNS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            sources: vec![],
+            captured_at: Utc::now().to_rfc3339(),
+            ttl_seconds: 300,
+            cellular_failover_aware: true,
+        }
+    };
 
     Ok(OttoDefenseOverviewDto {
         exposure_profile,
@@ -3337,6 +3411,7 @@ pub fn get_otto_defense_overview(
         defense_proposals,
         cf_configured,
         last_sweep_trace,
+        live_egress_guard,
     })
 }
 
@@ -3489,16 +3564,34 @@ pub fn stage_otto_waf_defense_proposal(
         .get_otto_state()
         .map_err(|e| format!("Failed reading Otto state: {}", e))?;
     let allowlist_rows = guard.list_threat_allowlist().unwrap_or_default();
-    let protected_ips: Vec<String> = allowlist_rows
+    let mut protected_ips: Vec<String> = allowlist_rows
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("IP"))
         .map(|a| a.value.clone())
         .collect();
-    let protected_asns: Vec<String> = allowlist_rows
+    for live_ip in get_cached_live_egress_ips() {
+        if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&live_ip)) {
+            protected_ips.push(live_ip);
+        }
+    }
+    if let Some(wan1) = extract_unifi_gateway_wan1_ip(&guard) {
+        if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&wan1)) {
+            protected_ips.push(wan1);
+        }
+    }
+    let mut protected_asns: Vec<String> = allowlist_rows
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("ASN"))
         .map(|a| a.value.clone())
         .collect();
+    for carrier_asn in CONSUMER_FAILOVER_CARRIER_ASNS {
+        if !protected_asns
+            .iter()
+            .any(|a| a.trim_start_matches("AS").eq_ignore_ascii_case(carrier_asn))
+        {
+            protected_asns.push(carrier_asn.to_string());
+        }
+    }
 
     let classification = input
         .classification
@@ -3819,19 +3912,64 @@ pub async fn run_otto_fast_edge_sweep(
         false,
     );
 
-    // 3. Re-use shipped 4-layer gate & SessionAuthIndex for inside-perimeter attribution
+    // 3. Re-use shipped 4-layer gate, 30-day cached SessionAuthIndex (Zero-SSH!), and live L4-06 egress guard
+    let now_for_cache = Utc::now().to_rfc3339();
+    let (cached_session_proofs, unifi_wan1_opt) = {
+        let Ok(guard) = db.lock() else {
+            return Err("DB lock poisoned".to_string());
+        };
+        (
+            guard
+                .list_recent_auth_session_proofs(&now_for_cache, 30)
+                .unwrap_or_default(),
+            extract_unifi_gateway_wan1_ip(&guard),
+        )
+    };
     let access_gate_intact = is_strict_private_access_gate_verified(&cf_snap, &allowlist);
-    let session_auth = SessionAuthIndex::build(Some(&cf_snap), None, &allowlist);
-    let protected_ips: Vec<String> = allowlist
+    let session_auth = SessionAuthIndex::build_with_cache(
+        Some(&cf_snap),
+        None,
+        &allowlist,
+        &cached_session_proofs,
+    );
+    let mut protected_ips: Vec<String> = allowlist
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("IP"))
         .map(|a| a.value.clone())
         .collect();
-    let protected_asns: Vec<String> = allowlist
+    for tip in &cf_snap.tunnel_origin_ips {
+        if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(tip)) {
+            protected_ips.push(tip.clone());
+        }
+    }
+    if let Some(client) = shared_cf_http_client() {
+        let live_egress = resolve_live_home_egress_ips(
+            client,
+            Some(&cf_token),
+            Some(&cf_snap.account_id),
+            unifi_wan1_opt,
+            false,
+        )
+        .await;
+        for lip in live_egress.active_ips {
+            if !protected_ips.iter().any(|p| p.eq_ignore_ascii_case(&lip)) {
+                protected_ips.push(lip);
+            }
+        }
+    }
+    let mut protected_asns: Vec<String> = allowlist
         .iter()
         .filter(|a| a.entry_type.eq_ignore_ascii_case("ASN"))
         .map(|a| a.value.clone())
         .collect();
+    for carrier_asn in CONSUMER_FAILOVER_CARRIER_ASNS {
+        if !protected_asns
+            .iter()
+            .any(|a| a.trim_start_matches("AS").eq_ignore_ascii_case(carrier_asn))
+        {
+            protected_asns.push(carrier_asn.to_string());
+        }
+    }
 
     // Aggregate per-(IP, host) telemetry cleanly (zero cross-host contamination!)
     let mut per_actor: std::collections::BTreeMap<(String, String), ExternalActorTelemetry> =
@@ -3849,14 +3987,33 @@ pub async fn run_otto_fast_edge_sweep(
         }
         let profile = classify_host_sensitivity(&ev.host);
         if profile == DomainProfile::StrictPrivate {
-            if let Some(proof) = session_auth.lookup(&ev.client_ip) {
+            if let Some(proof) = session_auth.lookup_ray_or_ip(&ev.ray_name, &ev.client_ip) {
                 if proof.is_allowlisted_email {
-                    continue; // Verified allowlisted family session
+                    continue; // Verified allowlisted family session (live or 30d cache)
                 }
             }
         }
 
         let surface = classify_exposure_surface(&ev.host, Some(&exposure_profile));
+        let intent = classify_http_event_intent(
+            &ev.method,
+            &ev.path,
+            &ev.query,
+            ev.edge_status,
+            ev.origin_status,
+            surface,
+            &exposure_profile.active_base_paths,
+        );
+        // Never treat legitimate PublicWeb static routes or signed HMAC /api/health 200s as attack signals
+        if surface == ExposureSurface::PublicWeb
+            && matches!(
+                intent,
+                RequestIntent::KnownGoodPublicRoute | RequestIntent::PublicHealthSignedOk
+            )
+        {
+            continue;
+        }
+
         let key = (ev.client_ip.clone(), ev.host.to_ascii_lowercase());
         let entry = per_actor.entry(key).or_insert_with(|| ExternalActorTelemetry {
             actor_ip: ev.client_ip.clone(),
@@ -3896,7 +4053,8 @@ pub async fn run_otto_fast_edge_sweep(
                 entry.optin_5xx += 1;
             }
         }
-        if surface == ExposureSurface::PublicWeb && pl.starts_with("/api/health") {
+        // Only count UNAUTHENTICATED 404 probes against stealth /api/health — NEVER signed HMAC 200s!
+        if intent == RequestIntent::PublicHealthStealth404 {
             entry.stealth_health_probe_hits += 1;
         }
         if surface == ExposureSurface::StrictPrivate
