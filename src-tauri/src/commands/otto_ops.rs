@@ -10,7 +10,8 @@ use crate::job_manager::JobManager;
 use crate::otto_db::{
     DroppedNoiseBreakdown, OttoAgentStateRow, OttoChatMessageRow, OttoChatThreadRow,
     OttoDroppedNoiseRow, OttoHandoffPacketRow, OttoPolicyRow, OttoProposalRow, OttoSavedPromptRow,
-    OttoSoakSessionRow, OttoTraceDetailDto, OttoTraceRunRow, OttoWafLeaseRow,
+    OttoSoakSessionRow, OttoTraceDetailDto, OttoTraceRunRow, OttoUpgradeRadarItemRow,
+    OttoWafLeaseRow,
 };
 use crate::otto_defense::{
     build_compiled_waf_expression, build_suite_exposure_profile, classify_exposure_surface,
@@ -1161,13 +1162,23 @@ pub async fn decide_otto_proposal(
                 &existing.id,
                 &outcome.final_status,
                 Some(&outcome.verification_json),
+                Some(&outcome.trace_run_id),
             )
             .map_err(|e| format!("Failed updating approved proposal status: {}", e))?;
+        let resolved_handoffs = guard.resolve_stale_handoff_packets().unwrap_or(0);
         let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
-        return guard
+        let reloaded = guard
             .get_otto_proposal_by_id(&existing.id)
             .map_err(|e| format!("Failed to reload proposal: {}", e))?
-            .ok_or_else(|| "Proposal disappeared after execution".to_string());
+            .ok_or_else(|| "Proposal disappeared after execution".to_string())?;
+        drop(guard);
+        if resolved_handoffs > 0 {
+            let _ = app.emit(
+                "sre://agent-handoffs-updated",
+                json!({ "proposalId": existing.id, "resolvedCount": resolved_handoffs }),
+            );
+        }
+        return Ok(reloaded);
     }
 
     let (new_status, snoozed_until, verification_json) = match norm_decision.as_str() {
@@ -1218,6 +1229,7 @@ pub async fn decide_otto_proposal(
             verification_json.as_deref(),
         )
         .map_err(|e| format!("Failed to update proposal status: {}", e))?;
+    let resolved_handoffs = guard.resolve_stale_handoff_packets().unwrap_or(0);
 
     let _ = guard.append_otto_audit(
         "PROPOSAL_DECISION",
@@ -1230,10 +1242,18 @@ pub async fn decide_otto_proposal(
 
     let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
 
-    guard
+    let reloaded = guard
         .get_otto_proposal_by_id(&existing.id)
         .map_err(|e| format!("Failed to reload proposal: {}", e))?
-        .ok_or_else(|| "Proposal disappeared after decision".to_string())
+        .ok_or_else(|| "Proposal disappeared after decision".to_string())?;
+    drop(guard);
+    if resolved_handoffs > 0 {
+        let _ = app.emit(
+            "sre://agent-handoffs-updated",
+            json!({ "proposalId": existing.id, "resolvedCount": resolved_handoffs }),
+        );
+    }
+    Ok(reloaded)
 }
 
 // ============================================================================
@@ -2220,7 +2240,22 @@ pub fn start_otto_soak_session(
     );
 
     let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+    drop(guard);
     let _ = app.emit("sre://agent-soaks-updated", &row);
+
+    let app_bg = app.clone();
+    let db_bg = Arc::clone(db.inner());
+    let slug_bg = slug.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::otto_upgrade::refresh_upgrade_radar_for_app(
+            &app_bg,
+            &db_bg,
+            &slug_bg,
+            "soak_started",
+        )
+        .await;
+    });
+
     Ok(row)
 }
 
@@ -2310,6 +2345,7 @@ pub async fn evaluate_otto_soak_tick(
     let mut pending_l2_execs: Vec<(String, String, String, String, Option<String>)> = Vec::new();
     let mut notify_l3_items: Vec<FormattedBulletItem> = Vec::new();
     let mut notify_cascade_items: Vec<FormattedBulletItem> = Vec::new();
+    let mut verified_soak_slugs: Vec<String> = Vec::new();
 
     for soak in active_soaks {
         let Some(obs) = input
@@ -2409,6 +2445,7 @@ pub async fn evaluate_otto_soak_tick(
                     &samples_str,
                     None,
                 );
+                verified_soak_slugs.push(soak.app_slug.clone());
                 if let Some(ref tid) = soak.trace_run_id {
                     let _ = guard.append_otto_trace_step(
                         tid,
@@ -2693,6 +2730,38 @@ pub async fn evaluate_otto_soak_tick(
                 Ok(ref out) if out.success => "HEALTHY_VERIFIED",
                 _ => "ESCALATED_L3",
             };
+            if final_soak_state == "HEALTHY_VERIFIED" {
+                verified_soak_slugs.push(slug.clone());
+            }
+            if let (Some(ref soak_tid), Ok(ref out)) = (&tid, &res) {
+                let step_idx = guard
+                    .get_otto_trace_detail(soak_tid)
+                    .ok()
+                    .flatten()
+                    .map(|d| d.steps.len() as i64)
+                    .unwrap_or(1);
+                let _ = guard.append_otto_trace_step(
+                    soak_tid,
+                    step_idx,
+                    "OUTCOME_VERIFY",
+                    &format!(
+                        "Soak remediation '{}' completed ({}) in dedicated trace {}",
+                        action_id, out.final_status, out.trace_run_id
+                    ),
+                    if out.success { "OK" } else { "FAILED" },
+                    0,
+                    None,
+                    Some(
+                        &json!({
+                            "actionId": action_id,
+                            "assetSlug": slug,
+                            "executionTraceRunId": out.trace_run_id,
+                            "finalStatus": out.final_status
+                        })
+                        .to_string(),
+                    ),
+                );
+            }
             if let Some(curr) = guard
                 .list_otto_soak_sessions(40)
                 .ok()
@@ -2735,6 +2804,23 @@ pub async fn evaluate_otto_soak_tick(
         guard.list_otto_soak_sessions(25).unwrap_or_default()
     };
     let _ = app.emit("sre://agent-soaks-updated", &updated_list);
+
+    verified_soak_slugs.sort();
+    verified_soak_slugs.dedup();
+    for verified_slug in verified_soak_slugs {
+        let app_bg = app.clone();
+        let db_bg = Arc::clone(db.inner());
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::otto_upgrade::refresh_upgrade_radar_for_app(
+                &app_bg,
+                &db_bg,
+                &verified_slug,
+                "soak_verified",
+            )
+            .await;
+        });
+    }
+
     Ok(updated_list)
 }
 
@@ -5029,6 +5115,187 @@ pub fn prune_otto_worktrees_now(
     Ok(summary)
 }
 
+fn format_nontrivial_json_pretty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        match &val {
+            Value::Object(map) if map.is_empty() => return None,
+            Value::Array(arr) if arr.is_empty() => return None,
+            Value::Null => return None,
+            _ => {}
+        }
+        serde_json::to_string_pretty(&val).ok()
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Builds secret-scrubbed Markdown context for an Antigravity MCP handoff packet, combining
+/// proposal context + `evidence_json`, linked Upgrade Radar evidence, and asset-scoped trace
+/// steps (filtering out sibling-asset execution steps if `trace_detail` came from a shared
+/// `fleet` sweep trace).
+pub fn build_handoff_logs_markdown(
+    app_slug: &str,
+    proposal: Option<&OttoProposalRow>,
+    radar_item: Option<&OttoUpgradeRadarItemRow>,
+    trace_detail: Option<&OttoTraceDetailDto>,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    if let Some(p) = proposal {
+        let mut s = String::new();
+        s.push_str("## Proposal Context & Evidence\n\n");
+        s.push_str(&format!(
+            "- **Proposal ID:** `{}` | **Action:** `{}` | **Asset:** `{}` (`{}`)\n",
+            p.id, p.action_id, p.asset_slug, p.asset_tier
+        ));
+        s.push_str(&format!(
+            "- **Status:** `{}` | **Severity:** `{}` | **Confidence:** {:.2}\n",
+            p.status, p.severity, p.confidence
+        ));
+        s.push_str(&format!(
+            "- **Created:** `{}` | **Trace:** `{}`\n",
+            p.created_at,
+            p.trace_run_id.as_deref().unwrap_or("none")
+        ));
+        if !p.rca_summary.trim().is_empty() {
+            s.push_str(&format!("\n{}\n", scrub_secrets(p.rca_summary.trim())));
+        }
+        if let Some(pretty) = format_nontrivial_json_pretty(&p.params_json) {
+            s.push_str("\n### Proposal Parameters (`params_json`)\n\n```json\n");
+            s.push_str(&scrub_secrets(&pretty));
+            s.push_str("\n```\n");
+        }
+        if let Some(pretty) = format_nontrivial_json_pretty(&p.evidence_json) {
+            s.push_str("\n### Proposal Evidence (`evidence_json`)\n\n```json\n");
+            s.push_str(&scrub_secrets(&pretty));
+            s.push_str("\n```\n");
+        }
+        if let Some(ref vr) = p.verification_result_json {
+            if let Some(pretty) = format_nontrivial_json_pretty(vr) {
+                s.push_str("\n### Execution Verification (`verification_result_json`)\n\n```json\n");
+                s.push_str(&scrub_secrets(&pretty));
+                s.push_str("\n```\n");
+            }
+        }
+        sections.push(s.trim_end().to_string());
+    }
+
+    if let Some(r) = radar_item {
+        let mut s = String::new();
+        s.push_str("## Upgrade Radar Finding & Evidence\n\n");
+        s.push_str(&format!(
+            "- **Radar ID:** `{}` | **Asset:** `{}` ({})\n",
+            r.id, r.asset_slug, r.asset_name
+        ));
+        s.push_str(&format!(
+            "- **Category:** `{}` | **Package:** `{}` | **Version:** `{}` -> `{}` (`{}`)\n",
+            r.category,
+            r.package_name,
+            r.current_version.as_deref().unwrap_or("?"),
+            r.target_version.as_deref().unwrap_or("latest"),
+            r.semver_change
+        ));
+        s.push_str(&format!(
+            "- **Severity:** `{}` | **Stageable:** `{}` | **Status:** `{}` | **Last Scanned:** `{}`\n",
+            r.severity, r.stageable, r.status, r.last_scanned_at
+        ));
+        if !r.advisory_summary.trim().is_empty() {
+            s.push_str(&format!("\n{}\n", scrub_secrets(r.advisory_summary.trim())));
+        }
+        if let Some(pretty) = format_nontrivial_json_pretty(&r.evidence_json) {
+            s.push_str("\n### Radar Evidence (`evidence_json`)\n\n```json\n");
+            s.push_str(&scrub_secrets(&pretty));
+            s.push_str("\n```\n");
+        }
+        sections.push(s.trim_end().to_string());
+    }
+
+    if let Some(d) = trace_detail {
+        let is_shared_fleet_trace = d
+            .run
+            .asset_slug
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("fleet"))
+            .unwrap_or(true)
+            && !app_slug.eq_ignore_ascii_case("fleet");
+
+        let trace_section = if is_shared_fleet_trace {
+            let mut kept_steps = Vec::new();
+            let mut omitted_count = 0usize;
+            for step in &d.steps {
+                let payload_val = step
+                    .structured_payload_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                let payload_asset = payload_val
+                    .as_ref()
+                    .and_then(|v| v.get("assetSlug").and_then(|x| x.as_str()));
+                let payload_action = payload_val
+                    .as_ref()
+                    .and_then(|v| v.get("actionId").and_then(|x| x.as_str()));
+                let payload_prop = payload_val
+                    .as_ref()
+                    .and_then(|v| v.get("proposalId").and_then(|x| x.as_str()));
+
+                let cross_asset = payload_asset
+                    .map(|s| !s.eq_ignore_ascii_case("fleet") && !s.eq_ignore_ascii_case(app_slug))
+                    .unwrap_or(false);
+                let cross_action = match (proposal, payload_action) {
+                    (Some(p), Some(act)) => act != p.action_id,
+                    _ => false,
+                };
+                let is_exec_step = matches!(
+                    step.step_type.as_str(),
+                    "POLICY_KERNEL" | "EXECUTE" | "OUTCOME_VERIFY" | "ACT"
+                );
+                let exec_matches_target = if is_exec_step {
+                    let asset_match = payload_asset
+                        .map(|s| s.eq_ignore_ascii_case(app_slug))
+                        .unwrap_or(false);
+                    let prop_match = proposal
+                        .map(|p| payload_action == Some(p.action_id.as_str()) || payload_prop == Some(p.id.as_str()))
+                        .unwrap_or(false);
+                    asset_match || prop_match
+                } else {
+                    true
+                };
+
+                if cross_asset || cross_action || !exec_matches_target {
+                    omitted_count += 1;
+                } else {
+                    kept_steps.push(step.clone());
+                }
+            }
+
+            let filtered = OttoTraceDetailDto {
+                run: d.run.clone(),
+                steps: kept_steps,
+            };
+            let mut s = String::from("## Scoped Execution Trace\n\n");
+            if omitted_count > 0 {
+                s.push_str(&format!(
+                    "*(Omitted {} unrelated step(s) targeting other assets/actions from shared fleet trace.)*\n\n",
+                    omitted_count
+                ));
+            }
+            s.push_str(&build_trace_debug_bundle_markdown(&filtered));
+            s
+        } else {
+            format!(
+                "## Scoped Execution Trace\n\n{}",
+                build_trace_debug_bundle_markdown(d)
+            )
+        };
+        sections.push(trace_section.trim_end().to_string());
+    }
+
+    scrub_secrets(&sections.join("\n\n---\n\n"))
+}
+
 #[tauri::command]
 pub fn get_otto_handoff_packets(
     db: State<'_, Arc<Mutex<SreDatabase>>>,
@@ -5037,6 +5304,7 @@ pub fn get_otto_handoff_packets(
 ) -> Result<Vec<crate::otto_db::OttoHandoffPacketRow>, String> {
     let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     let _ = guard.deduplicate_open_handoff_packets();
+    let _ = guard.resolve_stale_handoff_packets();
     guard
         .list_otto_handoff_packets_filtered(status.as_deref(), None, None, limit.unwrap_or(30))
         .map_err(|e| format!("Failed to list Otto handoff packets: {}", e))
@@ -5054,6 +5322,7 @@ pub fn create_otto_handoff_from_proposal(
 ) -> Result<crate::otto_db::OttoHandoffPacketRow, String> {
     let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     let _ = guard.deduplicate_open_handoff_packets();
+    let _ = guard.resolve_stale_handoff_packets();
     if let Some(ref pid) = proposal_id {
         if let Ok(Some(existing)) = guard.find_open_otto_handoff_by_proposal(pid) {
             let _ = app.emit("sre://agent-handoffs-updated", &existing);
@@ -5065,6 +5334,16 @@ pub fn create_otto_handoff_from_proposal(
     } else {
         None
     };
+    let maybe_radar = if let Some(ref p) = maybe_prop {
+        serde_json::from_str::<Value>(&p.params_json)
+            .ok()
+            .and_then(|v| v.get("radarItemId").and_then(|r| r.as_str()).map(|s| s.to_string()))
+            .and_then(|rid| guard.get_otto_upgrade_radar_item_by_id(&rid).ok().flatten())
+    } else if let Some(ref pid) = proposal_id {
+        guard.get_otto_upgrade_radar_item_by_id(pid).ok().flatten()
+    } else {
+        None
+    };
 
     let eff_trace_id = trace_run_id.or_else(|| {
         maybe_prop
@@ -5072,19 +5351,13 @@ pub fn create_otto_handoff_from_proposal(
             .and_then(|p| p.trace_run_id.clone())
     });
 
-    let trace_md = if let Some(ref tid) = eff_trace_id {
-        guard
-            .get_otto_trace_detail(tid)
-            .ok()
-            .flatten()
-            .map(|d| build_trace_debug_bundle_markdown(&d))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let maybe_trace = eff_trace_id
+        .as_deref()
+        .and_then(|tid| guard.get_otto_trace_detail(tid).ok().flatten());
 
     let eff_slug = app_slug
         .or_else(|| maybe_prop.as_ref().map(|p| p.asset_slug.clone()))
+        .or_else(|| maybe_radar.as_ref().map(|r| r.asset_slug.clone()))
         .unwrap_or_else(|| "fleet".to_string());
     let eff_category = category
         .or_else(|| {
@@ -5096,10 +5369,44 @@ pub fn create_otto_handoff_from_proposal(
                 }
             })
         })
+        .or_else(|| maybe_radar.as_ref().map(|r| r.category.clone()))
         .unwrap_or_else(|| "INCIDENT_RCA".to_string());
     let eff_summary = summary
         .or_else(|| maybe_prop.as_ref().map(|p| format!("{}: {}", p.title, p.rca_summary)))
+        .or_else(|| {
+            maybe_radar.as_ref().map(|r| {
+                format!(
+                    "{} · {} ({} -> {}): {}",
+                    r.asset_name,
+                    r.package_name,
+                    r.current_version.as_deref().unwrap_or("?"),
+                    r.target_version.as_deref().unwrap_or("latest"),
+                    r.advisory_summary
+                )
+            })
+        })
         .unwrap_or_else(|| format!("Operator handoff packet for {}", eff_slug));
+
+    let logs_scrubbed = build_handoff_logs_markdown(
+        &eff_slug,
+        maybe_prop.as_ref(),
+        maybe_radar.as_ref(),
+        maybe_trace.as_ref(),
+    );
+    let diff_patch = maybe_prop
+        .as_ref()
+        .and_then(|p| p.diff_preview.as_deref())
+        .map(scrub_secrets)
+        .or_else(|| {
+            maybe_radar.as_ref().map(|r| {
+                scrub_secrets(&format!(
+                    "+ {} ({} -> {})",
+                    r.package_name,
+                    r.current_version.as_deref().unwrap_or("?"),
+                    r.target_version.as_deref().unwrap_or("latest")
+                ))
+            })
+        });
 
     let pkt = crate::otto_db::OttoHandoffPacketRow {
         id: format!("handoff-{}", &Uuid::new_v4().to_string()[..12]),
@@ -5108,18 +5415,8 @@ pub fn create_otto_handoff_from_proposal(
         app_slug: eff_slug.clone(),
         category: eff_category,
         summary: scrub_secrets(&eff_summary),
-        logs_scrubbed: scrub_secrets(if trace_md.is_empty() {
-            maybe_prop
-                .as_ref()
-                .map(|p| p.evidence_json.as_str())
-                .unwrap_or("")
-        } else {
-            &trace_md
-        }),
-        diff_patch: maybe_prop
-            .as_ref()
-            .and_then(|p| p.diff_preview.as_deref())
-            .map(scrub_secrets),
+        logs_scrubbed,
+        diff_patch,
         status: "OPEN".to_string(),
         created_at: Utc::now().to_rfc3339(),
     };

@@ -1211,6 +1211,7 @@ impl SreDatabase {
         proposal_id: &str,
         new_status: &str,
         verification_json: Option<&str>,
+        execution_trace_run_id: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn().execute(
@@ -1218,12 +1219,14 @@ impl SreDatabase {
              SET status = ?1,
                  decided_at = COALESCE(decided_at, ?2),
                  executed_at = COALESCE(executed_at, ?2),
-                 verification_result_json = COALESCE(?3, verification_result_json)
-             WHERE id = ?4",
+                 verification_result_json = COALESCE(?3, verification_result_json),
+                 trace_run_id = COALESCE(?4, trace_run_id)
+             WHERE id = ?5",
             params![
                 new_status,
                 now,
                 verification_json.map(scrub_secrets),
+                execution_trace_run_id,
                 proposal_id
             ],
         )?;
@@ -2044,86 +2047,161 @@ impl SreDatabase {
         }
 
         for item in items {
-            let existing: Option<(String, Option<String>, Option<String>, String)> = conn
-                .query_row(
-                    "SELECT status, snoozed_until, staged_proposal_id, created_at FROM agent_upgrade_radar_items WHERE id = ?1",
-                    params![item.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-
-            let (final_status, final_snoozed_until, final_staged_id, final_created_at) =
-                match existing {
-                    Some((st, sn, sp, cr)) => {
-                        if st == "SNOOZED"
-                            && sn.as_deref().map(|u| u > now.as_str()).unwrap_or(false)
-                        {
-                            ("SNOOZED".to_string(), sn, sp, cr)
-                        } else if st == "STAGED" && sp.is_some() {
-                            ("STAGED".to_string(), None, sp, cr)
-                        } else {
-                            (item.status.clone(), None, sp, cr)
-                        }
-                    }
-                    None => (
-                        item.status.clone(),
-                        item.snoozed_until.clone(),
-                        item.staged_proposal_id.clone(),
-                        if item.created_at.is_empty() {
-                            now.clone()
-                        } else {
-                            item.created_at.clone()
-                        },
-                    ),
-                };
-
-            conn.execute(
-                "INSERT INTO agent_upgrade_radar_items
-                 (id, asset_slug, asset_name, hosting_target, category, package_name, current_version, target_version,
-                  semver_change, severity, stageable, advisory_summary, evidence_json, status, snoozed_until,
-                  staged_proposal_id, last_scanned_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-                 ON CONFLICT(id) DO UPDATE SET
-                    asset_slug = excluded.asset_slug,
-                    asset_name = excluded.asset_name,
-                    hosting_target = excluded.hosting_target,
-                    category = excluded.category,
-                    package_name = excluded.package_name,
-                    current_version = excluded.current_version,
-                    target_version = excluded.target_version,
-                    semver_change = excluded.semver_change,
-                    severity = excluded.severity,
-                    stageable = excluded.stageable,
-                    advisory_summary = excluded.advisory_summary,
-                    evidence_json = excluded.evidence_json,
-                    status = excluded.status,
-                    snoozed_until = excluded.snoozed_until,
-                    staged_proposal_id = excluded.staged_proposal_id,
-                    last_scanned_at = excluded.last_scanned_at",
-                params![
-                    item.id,
-                    item.asset_slug,
-                    item.asset_name,
-                    item.hosting_target,
-                    item.category,
-                    item.package_name,
-                    item.current_version,
-                    item.target_version,
-                    item.semver_change,
-                    item.severity,
-                    if item.stageable { 1i64 } else { 0i64 },
-                    scrub_secrets(&item.advisory_summary),
-                    scrub_secrets(&item.evidence_json),
-                    final_status,
-                    final_snoozed_until,
-                    final_staged_id,
-                    scanned_at,
-                    final_created_at
-                ],
-            )?;
+            self.upsert_otto_upgrade_radar_item(item, scanned_at, &now)?;
         }
 
+        let _ = self.resolve_stale_handoff_packets();
         Ok(())
+    }
+
+    fn upsert_otto_upgrade_radar_item(
+        &self,
+        item: &OttoUpgradeRadarItemRow,
+        scanned_at: &str,
+        now: &str,
+    ) -> Result<()> {
+        let conn = self.conn();
+        let existing: Option<(String, Option<String>, Option<String>, String)> = conn
+            .query_row(
+                "SELECT status, snoozed_until, staged_proposal_id, created_at FROM agent_upgrade_radar_items WHERE id = ?1",
+                params![item.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let (final_status, final_snoozed_until, final_staged_id, final_created_at) =
+            match existing {
+                Some((st, sn, sp, cr)) => {
+                    if st == "SNOOZED"
+                        && sn.as_deref().map(|u| u > now).unwrap_or(false)
+                    {
+                        ("SNOOZED".to_string(), sn, sp, cr)
+                    } else if st == "STAGED" && sp.is_some() {
+                        ("STAGED".to_string(), None, sp, cr)
+                    } else {
+                        (item.status.clone(), None, sp, cr)
+                    }
+                }
+                None => (
+                    item.status.clone(),
+                    item.snoozed_until.clone(),
+                    item.staged_proposal_id.clone(),
+                    if item.created_at.is_empty() {
+                        now.to_string()
+                    } else {
+                        item.created_at.clone()
+                    },
+                ),
+            };
+
+        conn.execute(
+            "INSERT INTO agent_upgrade_radar_items
+             (id, asset_slug, asset_name, hosting_target, category, package_name, current_version, target_version,
+              semver_change, severity, stageable, advisory_summary, evidence_json, status, snoozed_until,
+              staged_proposal_id, last_scanned_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(id) DO UPDATE SET
+                asset_slug = excluded.asset_slug,
+                asset_name = excluded.asset_name,
+                hosting_target = excluded.hosting_target,
+                category = excluded.category,
+                package_name = excluded.package_name,
+                current_version = excluded.current_version,
+                target_version = excluded.target_version,
+                semver_change = excluded.semver_change,
+                severity = excluded.severity,
+                stageable = excluded.stageable,
+                advisory_summary = excluded.advisory_summary,
+                evidence_json = excluded.evidence_json,
+                status = excluded.status,
+                snoozed_until = excluded.snoozed_until,
+                staged_proposal_id = excluded.staged_proposal_id,
+                last_scanned_at = excluded.last_scanned_at",
+            params![
+                item.id,
+                item.asset_slug,
+                item.asset_name,
+                item.hosting_target,
+                item.category,
+                item.package_name,
+                item.current_version,
+                item.target_version,
+                item.semver_change,
+                item.severity,
+                if item.stageable { 1i64 } else { 0i64 },
+                scrub_secrets(&item.advisory_summary),
+                scrub_secrets(&item.evidence_json),
+                final_status,
+                final_snoozed_until,
+                final_staged_id,
+                scanned_at,
+                final_created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reconciles ONLY local-repo Upgrade Radar items (`NPM_CVE`, `NPM_PATCH`, `NPM_MINOR_MAJOR`,
+    /// `NODE_BASE`) for a single `app_slug`, resolving fixed items without touching other apps or
+    /// fleet infrastructure categories (`SUITE_PKG_SYNC`, `WSH_APT`, `WSH_OS`, `CLOUDFLARED`, `SSL_CERT`).
+    pub fn reconcile_otto_upgrade_radar_items_for_app(
+        &self,
+        app_slug: &str,
+        items: &[OttoUpgradeRadarItemRow],
+        scanned_at: &str,
+    ) -> Result<usize> {
+        let slug = app_slug.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+
+        let seen_ids: std::collections::HashSet<&str> = items
+            .iter()
+            .filter(|i| i.asset_slug.eq_ignore_ascii_case(&slug))
+            .map(|i| i.id.as_str())
+            .collect();
+
+        let existing_rows: Vec<(String, String, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, snoozed_until FROM agent_upgrade_radar_items
+                 WHERE LOWER(asset_slug) = ?1
+                   AND category IN ('NPM_CVE', 'NPM_PATCH', 'NPM_MINOR_MAJOR', 'NODE_BASE')",
+            )?;
+            let rows = stmt
+                .query_map(params![slug], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let mut resolved_count = 0usize;
+        for (id, status, snoozed_until) in &existing_rows {
+            if !seen_ids.contains(id.as_str()) && status != "RESOLVED" {
+                let changed = conn.execute(
+                    "UPDATE agent_upgrade_radar_items SET status = 'RESOLVED', last_scanned_at = ?1 WHERE id = ?2",
+                    params![scanned_at, id],
+                )?;
+                resolved_count += changed;
+            } else if status == "SNOOZED" {
+                if let Some(until) = snoozed_until {
+                    if until.as_str() <= now.as_str() {
+                        let _ = conn.execute(
+                            "UPDATE agent_upgrade_radar_items SET status = 'OPEN', snoozed_until = NULL WHERE id = ?1",
+                            params![id],
+                        );
+                    }
+                }
+            }
+        }
+
+        for item in items.iter().filter(|i| i.asset_slug.eq_ignore_ascii_case(&slug)) {
+            self.upsert_otto_upgrade_radar_item(item, scanned_at, &now)?;
+        }
+
+        let _ = self.resolve_stale_handoff_packets();
+        Ok(resolved_count)
     }
 
     /// Reconciles ONLY `asset_slug = 'wsh'` Upgrade Radar items (APT, DietPi OS, Reboot, cloudflared)
@@ -2485,6 +2563,30 @@ impl SreDatabase {
         Ok(changed)
     }
 
+    /// Auto-resolves OPEN Antigravity MCP handoff packets whose linked proposal has transitioned
+    /// to a terminal/superseded state (`SUPERSEDED`, `VERIFIED`, `REJECTED`, `ROLLED_BACK`) or
+    /// whose linked Upgrade Radar item is `RESOLVED`.
+    pub fn resolve_stale_handoff_packets(&self) -> Result<usize> {
+        let changed = self.conn().execute(
+            "UPDATE agent_handoff_packets
+             SET status = 'RESOLVED'
+             WHERE status = 'OPEN'
+               AND proposal_id IS NOT NULL
+               AND (
+                   proposal_id IN (
+                       SELECT id FROM agent_proposals
+                       WHERE status IN ('SUPERSEDED', 'VERIFIED', 'REJECTED', 'ROLLED_BACK')
+                   )
+                   OR proposal_id IN (
+                       SELECT id FROM agent_upgrade_radar_items
+                       WHERE status = 'RESOLVED'
+                   )
+               )",
+            [],
+        )?;
+        Ok(changed)
+    }
+
     /// Marks stale `SHADOW_LOGGED` `stage_worktree_patch` proposals as `SUPERSEDED` when their
     /// underlying Upgrade Radar item is no longer OPEN + stageable (for example after filtering
     /// out non-direct / dev-only transitive CVE ripple noise). Also retires legacy pre-v1.10.26
@@ -2546,6 +2648,7 @@ impl SreDatabase {
                 superseded += 1;
             }
         }
+        let _ = self.resolve_stale_handoff_packets();
         Ok(superseded)
     }
 

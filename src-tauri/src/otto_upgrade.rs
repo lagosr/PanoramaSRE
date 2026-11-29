@@ -1911,6 +1911,80 @@ pub async fn run_full_upgrade_radar_scan(
     build_upgrade_radar_snapshot_from_db(db, Some(trace_run_id))
 }
 
+/// Refreshes local-repo Upgrade Radar items (`NPM_CVE`, `NPM_PATCH`, `NPM_MINOR_MAJOR`,
+/// `NODE_BASE`) for a single `app_slug` (for example right when a post-deploy soak starts or
+/// completes `HEALTHY_VERIFIED`), superseding stale Shadow proposals and auto-resolving stale
+/// Antigravity MCP handoff packets without altering `OttoRuntimeController`'s active soak phase.
+pub async fn refresh_upgrade_radar_for_app(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    app_slug: &str,
+    trigger_reason: &str,
+) -> Result<usize, String> {
+    let slug = app_slug.trim().to_ascii_lowercase();
+    if slug.is_empty() {
+        return Ok(0);
+    }
+
+    let discovered_apps = discover_suite_apps_internal(db, None).unwrap_or_default();
+    let Some(target_app) = discovered_apps
+        .into_iter()
+        .find(|a| a.manifest.slug.eq_ignore_ascii_case(&slug))
+    else {
+        return Ok(0);
+    };
+
+    let scanned_at = Utc::now().to_rfc3339();
+    let scanned_at_local = scanned_at.clone();
+    let collected_items = tokio::task::spawn_blocking(move || {
+        scan_app_npm_and_dockerfile(&target_app, &scanned_at_local)
+    })
+    .await
+    .map_err(|e| format!("App upgrade radar scan panicked: {}", e))?;
+
+    let open_count = collected_items.len();
+    let (resolved_items, superseded, resolved_handoffs) = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let resolved_items = guard
+            .reconcile_otto_upgrade_radar_items_for_app(&slug, &collected_items, &scanned_at)
+            .unwrap_or(0);
+        let superseded = guard.supersede_stale_worktree_shadow_proposals().unwrap_or(0);
+        let resolved_handoffs = guard.resolve_stale_handoff_packets().unwrap_or(0);
+        let _ = guard.append_otto_audit(
+            "UPGRADE_RADAR_APP_REFRESH",
+            Some("upgrade_radar"),
+            Some(&slug),
+            "OK",
+            &format!(
+                "App Upgrade Radar refresh ({}) for '{}': {} open item(s), {} resolved item(s), {} superseded proposal(s), {} resolved handoff(s)",
+                trigger_reason, slug, open_count, resolved_items, superseded, resolved_handoffs
+            ),
+            None,
+        );
+        (resolved_items, superseded, resolved_handoffs)
+    };
+
+    let _ = app.emit(
+        "sre://agent-upgrade-radar-updated",
+        json!({
+            "appSlug": slug,
+            "trigger": trigger_reason,
+            "openItems": open_count,
+            "resolvedItems": resolved_items,
+            "proposalsSuperseded": superseded,
+            "handoffsResolved": resolved_handoffs
+        }),
+    );
+    if resolved_handoffs > 0 {
+        let _ = app.emit(
+            "sre://agent-handoffs-updated",
+            json!({ "appSlug": slug, "resolvedCount": resolved_handoffs }),
+        );
+    }
+
+    Ok(resolved_items)
+}
+
 fn sync_runtime_idle(
     app: &AppHandle,
     db: &Arc<Mutex<SreDatabase>>,
@@ -2779,7 +2853,7 @@ pub async fn stage_worktree_patch_in_sandbox(
             .unwrap_or_else(|| "worktree verification".to_string());
         let pkt = OttoHandoffPacketRow {
             id: hid.clone(),
-            proposal_id: None,
+            proposal_id: radar_item_id.map(|s| s.to_string()),
             trace_run_id: Some(trace_run_id.clone()),
             app_slug: app_slug.to_string(),
             category: "FAILED_UPGRADE".to_string(),

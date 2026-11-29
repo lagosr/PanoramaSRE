@@ -715,7 +715,7 @@ pub async fn execute_compiled_otto_action(
     params_json: &str,
     classification: Option<&str>,
     proposal_id: Option<&str>,
-    existing_trace_run_id: Option<&str>,
+    origin_trace_run_id: Option<&str>,
     is_human_approved_l3: bool,
     note: Option<&str>,
 ) -> Result<OttoActionExecutionOutcome, String> {
@@ -773,30 +773,26 @@ pub async fn execute_compiled_otto_action(
         let cf_acct_for_egress = guard.get_setting("cf_account_id").ok().flatten();
         let unifi_wan1_for_egress = extract_unifi_gateway_wan1_ip(&guard);
 
-        let (tid, next_idx) = if let Some(existing) = existing_trace_run_id {
-            let count = guard
-                .get_otto_trace_detail(existing)
-                .ok()
-                .flatten()
-                .map(|d| d.steps.len() as i64)
-                .unwrap_or(0);
-            (existing.to_string(), count)
+        let exec_domain = if action_id.starts_with("apply_cf_") {
+            "DEFENSE"
+        } else if matches!(
+            action_id,
+            "wsh_apt_dist_upgrade" | "stage_worktree_patch" | "deploy_verified_patch"
+        ) {
+            "UPGRADE"
         } else {
-            let id = guard
-                .create_otto_trace_run(
-                    if is_human_approved_l3 { "L3_EXEC" } else { "L2_AUTO" },
-                    if action_id.starts_with("apply_cf_") {
-                        "DEFENSE"
-                    } else {
-                        "HEAL"
-                    },
-                    Some(asset_slug),
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("Failed creating execution trace run: {}", e))?;
-            (id, 0)
+            "HEAL"
         };
+        let tid = guard
+            .create_otto_trace_run(
+                if is_human_approved_l3 { "L3_EXEC" } else { "L2_AUTO" },
+                exec_domain,
+                Some(asset_slug),
+                None,
+                None,
+            )
+            .map_err(|e| format!("Failed creating execution trace run: {}", e))?;
+        let next_idx: i64 = 0;
 
         (
             tid,
@@ -916,7 +912,11 @@ pub async fn execute_compiled_otto_action(
                         "decision": policy_decision,
                         "cooldownActive": cooldown_active,
                         "hourlyL2Executions": hourly_l2_executions,
-                        "guardError": exec_guard_result.as_ref().err()
+                        "guardError": exec_guard_result.as_ref().err(),
+                        "originTraceRunId": origin_trace_run_id,
+                        "proposalId": proposal_id,
+                        "actionId": action_id,
+                        "assetSlug": asset_slug
                     })
                     .to_string(),
                 ),
@@ -932,10 +932,24 @@ pub async fn execute_compiled_otto_action(
             "reason": block_reason,
             "cooldownActive": cooldown_active,
             "hourlyL2Executions": hourly_l2_executions,
+            "executionTraceRunId": trace_run_id,
+            "originTraceRunId": origin_trace_run_id,
             "decidedAt": Utc::now().to_rfc3339()
         })
         .to_string();
         if let Ok(guard) = db.lock() {
+            let _ = guard.complete_otto_trace_run(
+                &trace_run_id,
+                "BLOCKED",
+                None,
+                None,
+                0,
+                0,
+                0,
+                started.elapsed().as_millis() as i64,
+                &block_reason,
+                Some(&block_reason),
+            );
             let _ = guard.append_otto_audit(
                 "EXECUTOR_BLOCKED",
                 Some(action_id),
@@ -962,7 +976,7 @@ pub async fn execute_compiled_otto_action(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let stage_res = crate::otto_upgrade::stage_worktree_patch_in_sandbox(
+        let stage_res = match crate::otto_upgrade::stage_worktree_patch_in_sandbox(
             app,
             db,
             runtime,
@@ -974,12 +988,77 @@ pub async fn execute_compiled_otto_action(
             target_version,
             skip_verify_local,
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.append_otto_trace_step(
+                        &trace_run_id,
+                        base_step_idx + 1,
+                        "EXECUTE",
+                        &format!("Worktree staging failed: {}", err),
+                        "FAILED",
+                        started.elapsed().as_millis() as i64,
+                        None,
+                        Some(&json!({ "actionId": action_id, "assetSlug": asset_slug, "error": err }).to_string()),
+                    );
+                    let _ = guard.complete_otto_trace_run(
+                        &trace_run_id,
+                        "FAILED",
+                        None,
+                        None,
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as i64,
+                        &err,
+                        Some(&err),
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         let success = matches!(
             stage_res.status.as_str(),
             "VERIFIED_PROPOSAL_QUEUED" | "NO_CHANGES" | "DEFERRED_GUARDRAIL"
         );
+        if let Ok(guard) = db.lock() {
+            let _ = guard.append_otto_trace_step(
+                &trace_run_id,
+                base_step_idx + 1,
+                "EXECUTE",
+                &format!(
+                    "Delegated worktree patch staging to dedicated sandbox trace {}",
+                    stage_res.trace_run_id
+                ),
+                if success { "OK" } else { "FAILED" },
+                started.elapsed().as_millis() as i64,
+                None,
+                Some(
+                    &json!({
+                        "actionId": action_id,
+                        "assetSlug": asset_slug,
+                        "sandboxTraceRunId": stage_res.trace_run_id,
+                        "status": stage_res.status
+                    })
+                    .to_string(),
+                ),
+            );
+            let _ = guard.complete_otto_trace_run(
+                &trace_run_id,
+                if success { "COMPLETED" } else { "FAILED" },
+                None,
+                None,
+                0,
+                0,
+                0,
+                started.elapsed().as_millis() as i64,
+                &stage_res.summary,
+                if success { None } else { Some(&stage_res.summary) },
+            );
+        }
         return Ok(OttoActionExecutionOutcome {
             success,
             final_status: stage_res.status,
@@ -1075,20 +1154,18 @@ pub async fn execute_compiled_otto_action(
                         None,
                         Some(&json!({ "dockerDaemonRunning": false, "proposalKeptPending": is_human_approved_l3 }).to_string()),
                     );
-                    if existing_trace_run_id.is_none() {
-                        let _ = guard.complete_otto_trace_run(
-                            &trace_run_id,
-                            "PRECONDITION_UNMET",
-                            None,
-                            None,
-                            0,
-                            0,
-                            0,
-                            started.elapsed().as_millis() as i64,
-                            &daemon_err,
-                            Some(&daemon_err),
-                        );
-                    }
+                    let _ = guard.complete_otto_trace_run(
+                        &trace_run_id,
+                        "PRECONDITION_UNMET",
+                        None,
+                        None,
+                        0,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as i64,
+                        &daemon_err,
+                        Some(&daemon_err),
+                    );
                     let _ = runtime.set_phase(
                         Some(app),
                         OttoRuntimePhase::Idle,
@@ -1759,6 +1836,8 @@ pub async fn execute_compiled_otto_action(
         "execDetail": scrub_secrets(&exec_detail),
         "verifyDetail": scrub_secrets(&verify_detail),
         "durationMs": elapsed_ms,
+        "executionTraceRunId": trace_run_id,
+        "originTraceRunId": origin_trace_run_id,
         "completedAt": Utc::now().to_rfc3339()
     })
     .to_string();
@@ -1786,20 +1865,18 @@ pub async fn execute_compiled_otto_action(
                 None,
                 Some(&verification_json),
             );
-            if existing_trace_run_id.is_none() {
-                let _ = guard.complete_otto_trace_run(
-                    &trace_run_id,
-                    if overall_ok { "COMPLETED" } else { "FAILED" },
-                    None,
-                    None,
-                    0,
-                    0,
-                    0,
-                    started.elapsed().as_millis() as i64,
-                    &format!("{}: {}", action_id, verify_detail),
-                    if overall_ok { None } else { Some(&verify_detail) },
-                );
-            }
+            let _ = guard.complete_otto_trace_run(
+                &trace_run_id,
+                if overall_ok { "COMPLETED" } else { "FAILED" },
+                None,
+                None,
+                0,
+                0,
+                0,
+                started.elapsed().as_millis() as i64,
+                &format!("{}: {}", action_id, verify_detail),
+                if overall_ok { None } else { Some(&verify_detail) },
+            );
 
             let audit_decision = if overall_ok {
                 if final_status == "ROLLED_BACK" {
@@ -1830,7 +1907,12 @@ pub async fn execute_compiled_otto_action(
             }
 
             if let Some(pid) = proposal_id {
-                let _ = guard.update_otto_proposal_execution(pid, &final_status, Some(&verification_json));
+                let _ = guard.update_otto_proposal_execution(
+                    pid,
+                    &final_status,
+                    Some(&verification_json),
+                    Some(&trace_run_id),
+                );
             }
 
             let _ = runtime.set_phase(

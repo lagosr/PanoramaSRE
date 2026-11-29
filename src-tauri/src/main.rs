@@ -6009,4 +6009,409 @@ mod tests {
         assert_eq!(cleared, 1);
         assert_eq!(db.count_open_otto_handoff_packets().unwrap(), 0);
     }
+
+    #[test]
+    fn test_reconcile_upgrade_radar_for_app_and_stale_handoff_resolution() {
+        use panorama_sre_lib::db::SreDatabase;
+        use panorama_sre_lib::otto_db::{OttoHandoffPacketRow, OttoProposalRow, OttoUpgradeRadarItemRow};
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        let t0 = "2026-11-29T10:00:00Z";
+
+        db.reconcile_otto_upgrade_radar_items(
+            &[
+                OttoUpgradeRadarItemRow {
+                    id: "app:energy:cve:pdfjs-dist".to_string(),
+                    asset_slug: "energy".to_string(),
+                    asset_name: "EnergyAnalyzer".to_string(),
+                    hosting_target: "wsh-docker".to_string(),
+                    category: "NPM_CVE".to_string(),
+                    package_name: "pdfjs-dist".to_string(),
+                    current_version: Some("5.6.83".to_string()),
+                    target_version: Some("6.5.438".to_string()),
+                    semver_change: "MAJOR".to_string(),
+                    severity: "HIGH".to_string(),
+                    stageable: false,
+                    advisory_summary: "PDF.js RCE".to_string(),
+                    evidence_json: r#"{"ownership":"direct_prod","isDirect":true}"#.to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: t0.to_string(),
+                    created_at: t0.to_string(),
+                },
+                OttoUpgradeRadarItemRow {
+                    id: "app:energy:npm:recharts".to_string(),
+                    asset_slug: "energy".to_string(),
+                    asset_name: "EnergyAnalyzer".to_string(),
+                    hosting_target: "wsh-docker".to_string(),
+                    category: "NPM_PATCH".to_string(),
+                    package_name: "recharts".to_string(),
+                    current_version: Some("3.11.0".to_string()),
+                    target_version: Some("3.11.2".to_string()),
+                    semver_change: "PATCH".to_string(),
+                    severity: "LOW".to_string(),
+                    stageable: true,
+                    advisory_summary: "Patch release".to_string(),
+                    evidence_json: r#"{"ownership":"direct_prod"}"#.to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: t0.to_string(),
+                    created_at: t0.to_string(),
+                },
+                OttoUpgradeRadarItemRow {
+                    id: "app:auth:cve:jose".to_string(),
+                    asset_slug: "auth".to_string(),
+                    asset_name: "PanoramaAuth".to_string(),
+                    hosting_target: "wsh-docker".to_string(),
+                    category: "NPM_CVE".to_string(),
+                    package_name: "jose".to_string(),
+                    current_version: Some("6.0.0".to_string()),
+                    target_version: Some("6.0.1".to_string()),
+                    semver_change: "PATCH".to_string(),
+                    severity: "HIGH".to_string(),
+                    stageable: true,
+                    advisory_summary: "Auth CVE".to_string(),
+                    evidence_json: r#"{"ownership":"direct_prod","isDirect":true}"#.to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: t0.to_string(),
+                    created_at: t0.to_string(),
+                },
+                OttoUpgradeRadarItemRow {
+                    id: "wsh:apt:openssl".to_string(),
+                    asset_slug: "wsh".to_string(),
+                    asset_name: "WSH Host".to_string(),
+                    hosting_target: "wsh-host".to_string(),
+                    category: "WSH_APT".to_string(),
+                    package_name: "openssl".to_string(),
+                    current_version: Some("3.0.1".to_string()),
+                    target_version: Some("3.0.2".to_string()),
+                    semver_change: "APT".to_string(),
+                    severity: "MEDIUM".to_string(),
+                    stageable: false,
+                    advisory_summary: "APT update".to_string(),
+                    evidence_json: "{}".to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: t0.to_string(),
+                    created_at: t0.to_string(),
+                },
+            ],
+            t0,
+        )
+        .unwrap();
+
+        // Insert a SHADOW_LOGGED proposal for pdfjs-dist + OPEN handoffs for (a) proposal, (b) radar item, (c) active auth radar item
+        db.insert_otto_proposal(&OttoProposalRow {
+            id: "prop-energy-pdfjs".to_string(),
+            trace_run_id: None,
+            domain: "UPGRADE".to_string(),
+            classification: "UPGRADE".to_string(),
+            asset_slug: "energy".to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: "stage_worktree_patch".to_string(),
+            params_json: r#"{"radarItemId":"app:energy:cve:pdfjs-dist"}"#.to_string(),
+            title: "Shadow pdfjs".to_string(),
+            severity: "HIGH".to_string(),
+            confidence: 0.9,
+            rca_summary: "CVE in pdfjs".to_string(),
+            evidence_json: "{}".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: "SHADOW_LOGGED".to_string(),
+            snoozed_until: None,
+            created_at: t0.to_string(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        })
+        .unwrap();
+
+        for (hid, pid, slug) in [
+            ("handoff-prop-stale", "prop-energy-pdfjs", "energy"),
+            ("handoff-radar-stale", "app:energy:cve:pdfjs-dist", "energy"),
+            ("handoff-auth-active", "app:auth:cve:jose", "auth"),
+        ] {
+            db.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+                id: hid.to_string(),
+                proposal_id: Some(pid.to_string()),
+                trace_run_id: None,
+                app_slug: slug.to_string(),
+                category: "UPGRADE".to_string(),
+                summary: "Test handoff".to_string(),
+                logs_scrubbed: "".to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: t0.to_string(),
+            })
+            .unwrap();
+        }
+
+        // Reconcile ONLY energy with recharts still present (pdfjs-dist fixed)
+        let t1 = "2026-11-29T11:00:00Z";
+        let resolved_cnt = db
+            .reconcile_otto_upgrade_radar_items_for_app(
+                "energy",
+                &[OttoUpgradeRadarItemRow {
+                    id: "app:energy:npm:recharts".to_string(),
+                    asset_slug: "energy".to_string(),
+                    asset_name: "EnergyAnalyzer".to_string(),
+                    hosting_target: "wsh-docker".to_string(),
+                    category: "NPM_PATCH".to_string(),
+                    package_name: "recharts".to_string(),
+                    current_version: Some("3.11.0".to_string()),
+                    target_version: Some("3.11.2".to_string()),
+                    semver_change: "PATCH".to_string(),
+                    severity: "LOW".to_string(),
+                    stageable: true,
+                    advisory_summary: "Patch release".to_string(),
+                    evidence_json: r#"{"ownership":"direct_prod"}"#.to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: t1.to_string(),
+                    created_at: t0.to_string(),
+                }],
+                t1,
+            )
+            .unwrap();
+        assert_eq!(resolved_cnt, 1);
+
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("app:energy:cve:pdfjs-dist")
+                .unwrap()
+                .unwrap()
+                .status,
+            "RESOLVED"
+        );
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("app:energy:npm:recharts")
+                .unwrap()
+                .unwrap()
+                .status,
+            "OPEN"
+        );
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("app:auth:cve:jose")
+                .unwrap()
+                .unwrap()
+                .status,
+            "OPEN"
+        );
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("wsh:apt:openssl")
+                .unwrap()
+                .unwrap()
+                .status,
+            "OPEN"
+        );
+
+        let superseded = db.supersede_stale_worktree_shadow_proposals().unwrap();
+        assert_eq!(superseded, 1);
+        assert_eq!(
+            db.get_otto_proposal_by_id("prop-energy-pdfjs")
+                .unwrap()
+                .unwrap()
+                .status,
+            "SUPERSEDED"
+        );
+
+        let open_handoffs = db
+            .list_otto_handoff_packets_filtered(Some("OPEN"), None, None, 20)
+            .unwrap();
+        assert_eq!(open_handoffs.len(), 1);
+        assert_eq!(open_handoffs[0].id, "handoff-auth-active");
+    }
+
+    #[test]
+    fn test_proposal_execution_trace_isolation_and_scoped_handoff_markdown() {
+        use panorama_sre_lib::commands::otto_ops::build_handoff_logs_markdown;
+        use panorama_sre_lib::db::SreDatabase;
+        use panorama_sre_lib::otto_db::{OttoProposalRow, OttoUpgradeRadarItemRow};
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        let sweep_tid = db
+            .create_otto_trace_run("SCHEDULED", "HEAL", Some("fleet"), None, None)
+            .unwrap();
+        db.append_otto_trace_step(
+            &sweep_tid,
+            0,
+            "STAGE0_GATE",
+            "BuildKit cache hygiene check: NOMINAL",
+            "OK",
+            0,
+            None,
+            Some(r#"{"high":false}"#),
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &sweep_tid,
+            1,
+            "POLICY_KERNEL",
+            "Execution-time Policy Kernel re-check for 'wsh_apt_dist_upgrade'",
+            "OK",
+            1,
+            None,
+            Some(r#"{"actionId":"wsh_apt_dist_upgrade","assetSlug":"wsh"}"#),
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &sweep_tid,
+            2,
+            "EXECUTE",
+            "WSH DietPi APT upgrade exited 255.",
+            "FAILED",
+            138,
+            None,
+            Some(r#"{"actionId":"wsh_apt_dist_upgrade","assetSlug":"wsh"}"#),
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &sweep_tid,
+            3,
+            "OUTCOME_VERIFY",
+            "dietpi@wsh.panoramadr.com: Permission denied (publickey).",
+            "FAILED",
+            0,
+            None,
+            Some(r#"{"verified":false}"#),
+        )
+        .unwrap();
+        db.complete_otto_trace_run(&sweep_tid, "COMPLETED", None, None, 0, 0, 0, 2, "Sweep done", None)
+            .unwrap();
+
+        let t0 = "2026-11-29T09:22:58Z";
+        db.insert_otto_proposal(&OttoProposalRow {
+            id: "prop-wsh-apt".to_string(),
+            trace_run_id: Some(sweep_tid.clone()),
+            domain: "UPGRADE".to_string(),
+            classification: "UPGRADE".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_tier: "TIER0_CRITICAL".to_string(),
+            action_id: "wsh_apt_dist_upgrade".to_string(),
+            params_json: r#"{"aptCount":10}"#.to_string(),
+            title: "WSH APT Upgrade".to_string(),
+            severity: "MEDIUM".to_string(),
+            confidence: 0.95,
+            rca_summary: "10 APT updates".to_string(),
+            evidence_json: r#"{"aptUpgradableCount":10}"#.to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: "PENDING_APPROVAL".to_string(),
+            snoozed_until: None,
+            created_at: t0.to_string(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        })
+        .unwrap();
+        db.insert_otto_proposal(&OttoProposalRow {
+            id: "prop-energy-shadow".to_string(),
+            trace_run_id: Some(sweep_tid.clone()),
+            domain: "UPGRADE".to_string(),
+            classification: "UPGRADE".to_string(),
+            asset_slug: "energy".to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: "stage_worktree_patch".to_string(),
+            params_json: r#"{"radarItemId":"app:energy:cve:pdfjs-dist","packageName":"pdfjs-dist"}"#.to_string(),
+            title: "Stage Direct Patch for EnergyAnalyzer".to_string(),
+            severity: "HIGH".to_string(),
+            confidence: 0.92,
+            rca_summary: "Direct prod CVE in pdfjs-dist".to_string(),
+            evidence_json: r#"{"directProdCount":1,"candidates":["pdfjs-dist [prod]"]}"#.to_string(),
+            diff_preview: Some("+ pdfjs-dist [prod]".to_string()),
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: "SHADOW_LOGGED".to_string(),
+            snoozed_until: None,
+            created_at: t0.to_string(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        })
+        .unwrap();
+
+        // Updating execution on prop-wsh-apt re-points ONLY prop-wsh-apt to its dedicated exec trace
+        let exec_tid = db
+            .create_otto_trace_run("L3_EXEC", "UPGRADE", Some("wsh"), None, None)
+            .unwrap();
+        db.update_otto_proposal_execution("prop-wsh-apt", "VERIFIED", Some(r#"{"verified":true}"#), Some(&exec_tid))
+            .unwrap();
+        assert_eq!(
+            db.get_otto_proposal_by_id("prop-wsh-apt").unwrap().unwrap().trace_run_id.as_deref(),
+            Some(exec_tid.as_str())
+        );
+        assert_eq!(
+            db.get_otto_proposal_by_id("prop-energy-shadow").unwrap().unwrap().trace_run_id.as_deref(),
+            Some(sweep_tid.as_str())
+        );
+        assert_eq!(db.get_otto_trace_detail(&sweep_tid).unwrap().unwrap().steps.len(), 4);
+
+        let energy_prop = db.get_otto_proposal_by_id("prop-energy-shadow").unwrap().unwrap();
+        let sweep_detail = db.get_otto_trace_detail(&sweep_tid).unwrap().unwrap();
+        let radar = OttoUpgradeRadarItemRow {
+            id: "app:energy:cve:pdfjs-dist".to_string(),
+            asset_slug: "energy".to_string(),
+            asset_name: "EnergyAnalyzer".to_string(),
+            hosting_target: "wsh-docker".to_string(),
+            category: "NPM_CVE".to_string(),
+            package_name: "pdfjs-dist".to_string(),
+            current_version: Some("5.6.83".to_string()),
+            target_version: Some("6.5.438".to_string()),
+            semver_change: "MAJOR".to_string(),
+            severity: "HIGH".to_string(),
+            stageable: false,
+            advisory_summary: "Arbitrary JS execution".to_string(),
+            evidence_json: r#"{"ownership":"direct_prod","advisoryUrl":"https://github.com/advisories/GHSA-hq66-cqwq-w95j"}"#.to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: t0.to_string(),
+            created_at: t0.to_string(),
+        };
+
+        let md = build_handoff_logs_markdown(
+            "energy",
+            Some(&energy_prop),
+            Some(&radar),
+            Some(&sweep_detail),
+        );
+        assert!(md.contains("Proposal Context & Evidence"));
+        assert!(md.contains("directProdCount"));
+        assert!(md.contains("Upgrade Radar Finding & Evidence"));
+        assert!(md.contains("GHSA-hq66-cqwq-w95j"));
+        assert!(md.contains("Omitted 3 unrelated step(s)"));
+        assert!(md.contains("BuildKit cache hygiene check"));
+        assert!(!md.contains("wsh_apt_dist_upgrade"));
+        assert!(!md.contains("Permission denied (publickey)"));
+
+        // Non-fleet dedicated trace preserves all execution steps
+        let dedicated_tid = db
+            .create_otto_trace_run("L3_EXEC", "UPGRADE", Some("energy"), None, None)
+            .unwrap();
+        db.append_otto_trace_step(
+            &dedicated_tid,
+            0,
+            "EXECUTE",
+            "EnergyAnalyzer action executed",
+            "OK",
+            12,
+            None,
+            Some(r#"{"assetSlug":"energy"}"#),
+        )
+        .unwrap();
+        let dedicated_detail = db.get_otto_trace_detail(&dedicated_tid).unwrap().unwrap();
+        let dedicated_md = build_handoff_logs_markdown(
+            "energy",
+            Some(&energy_prop),
+            Some(&radar),
+            Some(&dedicated_detail),
+        );
+        assert!(dedicated_md.contains("EnergyAnalyzer action executed"));
+        assert!(!dedicated_md.contains("Omitted"));
+    }
 }
