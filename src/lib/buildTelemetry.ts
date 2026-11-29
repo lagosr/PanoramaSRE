@@ -176,10 +176,11 @@ export function evaluateBuildHealthBadge(
     if (computedStatus === 'OPTIMAL') computedStatus = 'WARN_BUDGET';
   }
 
+  const minRegressionDeltaSec = durationSec <= targets.activeTargetSec * 0.75 ? 8.0 : 4.0;
   if (
     regressionPct !== null &&
     regressionPct > targets.regressionThresholdPct &&
-    (deltaSec === null || deltaSec >= 4.0)
+    (deltaSec === null || deltaSec >= minRegressionDeltaSec)
   ) {
     const msg = `Build regressed by +${regressionPct}% over previous ${posture} baseline.`;
     if (!warnings.some((w) => w.includes('regressed'))) {

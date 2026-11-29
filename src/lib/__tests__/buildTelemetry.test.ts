@@ -119,6 +119,31 @@ describe('buildTelemetry utilities', () => {
     expect(badge.warnings.length).toBeGreaterThan(0);
   });
 
+  it('suppresses sub-budget workstation jitter (<8s when <=75% of warm target) while flagging >=8s regressions', () => {
+    const jitterTel = makeTelemetry({
+      status: 'OPTIMAL',
+      total_duration_sec: 20.12,
+      baseline_duration_sec: 15.28,
+      delta_sec: 4.84,
+      regression_pct: 31.7,
+    });
+    const jitterBadge = evaluateBuildHealthBadge(jitterTel, 'biomed-maven');
+    expect(jitterBadge.status).toBe('OPTIMAL');
+    expect(jitterBadge.tone).toBe('emerald');
+    expect(jitterBadge.warnings).toHaveLength(0);
+
+    const realRegressionTel = makeTelemetry({
+      status: 'OPTIMAL',
+      total_duration_sec: 24.0,
+      baseline_duration_sec: 15.28,
+      delta_sec: 8.72,
+      regression_pct: 57.1,
+    });
+    const realBadge = evaluateBuildHealthBadge(realRegressionTel, 'biomed-maven');
+    expect(realBadge.status).toBe('WARN_REGRESSION');
+    expect(realBadge.tone).toBe('amber');
+  });
+
   it('evaluates WARN_BUDGET when build exceeds target budget or context size limit', () => {
     const tel = makeTelemetry({
       status: 'OPTIMAL',
