@@ -5,11 +5,12 @@ import {
   DiscoveredApp,
   FleetCronAuditSummary,
   OttoContextSeed,
+  OttoProposalRow,
   SuricataGatekeeperStatusDto,
 } from '../../lib/types';
 import { OttoIcon } from '../agent/OttoAvatar';
-import { RefreshCw, Server, Terminal, ShieldAlert, Cpu, Clock, Network } from 'lucide-react';
-import { SegmentedControl } from '@lagosr/panorama-ui-kit';
+import { RefreshCw, Server, Terminal, ShieldAlert, Cpu, Clock, Network, Sparkles, ArrowRight } from 'lucide-react';
+import { SegmentedControl, StatusBadge } from '@lagosr/panorama-ui-kit';
 import { buildRemoteSshCommand } from '../../lib/script-adapters';
 import { auditFleetCrons, computeDietPiBadges, type DietPiTabBadge } from '../../lib/cron-auditor';
 import { synthesizeTopology, computeTopologyBadges } from '../../lib/topology-synthesizer';
@@ -38,7 +39,20 @@ interface DietPiHostViewProps {
   onClearTab?: (id: string) => void;
   isRebooting?: boolean;
   suricataStatus?: SuricataGatekeeperStatusDto | null;
+  wshUpgradeProposal?: OttoProposalRow | null;
+  onQueueWshUpgradeInOtto?: () => void;
+  onOpenOttoApprovals?: () => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
+}
+
+function normalizeDietPiUpdateAvailable(raw?: string | null): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (['false', 'none', '0', 'n/a', 'unknown', 'up-to-date', 'up to date'].includes(lower)) {
+    return null;
+  }
+  return trimmed;
 }
 
 export function DietPiHostView({
@@ -57,6 +71,9 @@ export function DietPiHostView({
   onNavigateToHardening,
   isRebooting = false,
   suricataStatus = null,
+  wshUpgradeProposal = null,
+  onQueueWshUpgradeInOtto,
+  onOpenOttoApprovals,
   onAskOtto,
 }: DietPiHostViewProps) {
   const effectiveCronSummary = cronSummary ?? auditFleetCrons(apps, snapshot);
@@ -108,6 +125,7 @@ export function DietPiHostView({
   };
 
   const upgradablePkgs = parseAptList(snapshot?.apt_upgradable_raw || '');
+  const dietpiUpdateAvailable = normalizeDietPiUpdateAvailable(snapshot?.dietpi_update_available);
 
   return (
     <div className="p-6 w-full min-w-0 max-w-[1920px] mx-auto space-y-6">
@@ -223,7 +241,17 @@ export function DietPiHostView({
       {/* Host Metrics & Hardware */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm">
-          <p className="text-xs font-medium text-slate-600 dark:text-slate-400">DietPi Version</p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-600 dark:text-slate-400">DietPi Version</p>
+            {dietpiUpdateAvailable && (
+              <span
+                data-testid="dietpi-os-update-badge"
+                className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold tabular-nums bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40 whitespace-nowrap"
+              >
+                Update: {dietpiUpdateAvailable}
+              </span>
+            )}
+          </div>
           <p className="text-lg font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-1 font-mono">
             {snapshot?.dietpi_version || 'Loading...'}
           </p>
@@ -377,6 +405,81 @@ export function DietPiHostView({
             </button>
           </div>
         </div>
+
+        {/* Otto WSH Upgrade Engagement & Burn-In Status Strip */}
+        {(wshUpgradeProposal || upgradablePkgs.length > 0 || dietpiUpdateAvailable) && (
+          <div
+            data-testid="dietpi-otto-upgrade-strip"
+            className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+              wshUpgradeProposal?.status === 'PENDING_APPROVAL'
+                ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-300 dark:border-amber-500/35'
+                : wshUpgradeProposal?.status === 'SHADOW_LOGGED'
+                ? 'bg-sky-50 dark:bg-sky-500/10 border-sky-300 dark:border-sky-500/35'
+                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <OttoIcon
+                state={wshUpgradeProposal ? 'AWAITING_APPROVAL' : 'IDLE'}
+                className="w-5 h-5 shrink-0 mt-0.5"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    label={
+                      wshUpgradeProposal?.status === 'PENDING_APPROVAL'
+                        ? 'Otto Waiting for L3 Approval'
+                        : wshUpgradeProposal?.status === 'SHADOW_LOGGED'
+                        ? 'Otto Burn-In Shadow Logged'
+                        : 'Otto Ready to Stage Upgrade'
+                    }
+                    variant={
+                      wshUpgradeProposal?.status === 'PENDING_APPROVAL'
+                        ? 'warning'
+                        : wshUpgradeProposal?.status === 'SHADOW_LOGGED'
+                        ? 'info'
+                        : 'neutral'
+                    }
+                  />
+                  {dietpiUpdateAvailable && (
+                    <span className="text-[11px] font-mono text-amber-800 dark:text-amber-300 font-semibold">
+                      DietPi OS {snapshot?.dietpi_version || '?'} &rarr; {dietpiUpdateAvailable}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-700 dark:text-slate-300">
+                  {wshUpgradeProposal
+                    ? `${wshUpgradeProposal.title} — ${wshUpgradeProposal.rcaSummary}`
+                    : `Otto automatically tracks WSH APT & DietPi OS updates during background Burn-In sweeps (zero extra SSH SYNs). Stage a policy-checked L3 approval card to inspect package risk and run with post-upgrade health checks.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {wshUpgradeProposal && onOpenOttoApprovals ? (
+                <button
+                  type="button"
+                  data-testid="dietpi-review-in-otto-btn"
+                  onClick={onOpenOttoApprovals}
+                  className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                >
+                  <span>Review in Otto</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              ) : onQueueWshUpgradeInOtto ? (
+                <button
+                  type="button"
+                  data-testid="dietpi-stage-otto-wsh-btn"
+                  onClick={onQueueWshUpgradeInOtto}
+                  className="btn-tonal text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Stage in Otto (L3)</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )}
 
         {upgradablePkgs.length === 0 ? (
           <div className="text-center py-6 text-xs text-slate-600 dark:text-slate-400 font-mono">

@@ -1023,6 +1023,313 @@ pub fn parse_apt_upgradable_lines(raw: &str, scanned_at: &str) -> Vec<OttoUpgrad
     items
 }
 
+pub fn has_dietpi_os_update(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("up to date")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn parse_wsh_os_and_reboot_items(
+    dietpi_version: &str,
+    dietpi_update_available: &str,
+    reboot_required: bool,
+    scanned_at: &str,
+) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    let current_ver = dietpi_version.trim();
+
+    if let Some(next_ver) = has_dietpi_os_update(dietpi_update_available) {
+        items.push(OttoUpgradeRadarItemRow {
+            id: "infra:wsh_dietpi_os".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_name: "DietPi RPi 5 WSH".to_string(),
+            hosting_target: "wsh-host".to_string(),
+            category: "WSH_DIETPI_OS".to_string(),
+            package_name: "dietpi-os".to_string(),
+            current_version: if current_ver.is_empty() {
+                None
+            } else {
+                Some(current_ver.to_string())
+            },
+            target_version: Some(next_ver.clone()),
+            semver_change: "INFRA".to_string(),
+            severity: "MEDIUM".to_string(),
+            stageable: false,
+            advisory_summary: format!(
+                "DietPi OS core release available on wsh.panoramadr.com ({} -> {}). Review APT packages and approve via L3 WSH Upgrade.",
+                if current_ver.is_empty() { "current" } else { current_ver },
+                next_ver
+            ),
+            evidence_json: json!({
+                "dietpiVersion": current_ver,
+                "dietpiUpdateAvailable": next_ver
+            })
+            .to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        });
+    }
+
+    if reboot_required {
+        items.push(OttoUpgradeRadarItemRow {
+            id: "infra:wsh_reboot".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_name: "DietPi RPi 5 WSH".to_string(),
+            hosting_target: "wsh-host".to_string(),
+            category: "WSH_REBOOT_REQUIRED".to_string(),
+            package_name: "wsh-kernel-reboot".to_string(),
+            current_version: Some("Reboot Pending".to_string()),
+            target_version: Some("Graceful Reboot".to_string()),
+            semver_change: "INFRA".to_string(),
+            severity: "HIGH".to_string(),
+            stageable: false,
+            advisory_summary:
+                "wsh.panoramadr.com flagged /var/run/reboot-required (kernel or core libraries upgraded). Schedule a graceful L3 host reboot after review."
+                    .to_string(),
+            evidence_json: json!({ "rebootRequired": true }).to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        });
+    }
+
+    items
+}
+
+pub fn extract_high_risk_apt_packages(items: &[OttoUpgradeRadarItemRow]) -> Vec<String> {
+    const HIGH_RISK_PREFIXES: &[&str] = &[
+        "linux-image",
+        "linux-headers",
+        "raspberrypi-kernel",
+        "raspi-firmware",
+        "docker",
+        "containerd",
+        "lighttpd",
+        "openssh",
+        "libc6",
+        "systemd",
+        "iptables",
+        "nftables",
+        "openssl",
+    ];
+    items
+        .iter()
+        .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+        .map(|i| i.package_name.clone())
+        .filter(|pkg| {
+            let lower = pkg.to_ascii_lowercase();
+            HIGH_RISK_PREFIXES.iter().any(|p| lower.starts_with(p))
+        })
+        .collect()
+}
+
+/// Builds a consolidated, policy-aware `wsh_apt_dist_upgrade` proposal (either `SHADOW_LOGGED`
+/// during Burn-In/Shadow mode or `PENDING_APPROVAL` during L3 Approval mode) from detected
+/// DietPi APT packages, DietPi OS release availability, and reboot status.
+pub fn build_wsh_upgrade_proposal_row(
+    wsh_items: &[OttoUpgradeRadarItemRow],
+    configured_mode: AutonomyMode,
+    trace_run_id: Option<String>,
+    now_iso: &str,
+) -> Option<OttoProposalRow> {
+    if configured_mode == AutonomyMode::Observe {
+        return None;
+    }
+
+    let apt_items: Vec<&OttoUpgradeRadarItemRow> = wsh_items
+        .iter()
+        .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+        .collect();
+    let sec_count = apt_items
+        .iter()
+        .filter(|i| i.category == "WSH_APT_SECURITY")
+        .count();
+    let dietpi_os = wsh_items.iter().find(|i| i.category == "WSH_DIETPI_OS");
+    let reboot_req = wsh_items
+        .iter()
+        .any(|i| i.category == "WSH_REBOOT_REQUIRED");
+
+    if apt_items.is_empty() && dietpi_os.is_none() {
+        return None;
+    }
+
+    let high_risk_pkgs = extract_high_risk_apt_packages(wsh_items);
+    let status = if configured_mode == AutonomyMode::Shadow {
+        "SHADOW_LOGGED"
+    } else {
+        "PENDING_APPROVAL"
+    };
+
+    let mut title_parts = Vec::new();
+    if !apt_items.is_empty() {
+        if sec_count > 0 {
+            title_parts.push(format!(
+                "{} APT package{} ({} security)",
+                apt_items.len(),
+                if apt_items.len() == 1 { "" } else { "s" },
+                sec_count
+            ));
+        } else {
+            title_parts.push(format!(
+                "{} APT package{}",
+                apt_items.len(),
+                if apt_items.len() == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if let Some(os) = dietpi_os {
+        title_parts.push(format!(
+            "DietPi OS {} -> {}",
+            os.current_version.as_deref().unwrap_or("current"),
+            os.target_version.as_deref().unwrap_or("update")
+        ));
+    }
+    let title = format!(
+        "{}WSH DietPi Updates Ready: {}",
+        if configured_mode == AutonomyMode::Shadow {
+            "[Shadow Burn-In] "
+        } else {
+            ""
+        },
+        title_parts.join(" + ")
+    );
+
+    let severity = if sec_count > 0 || reboot_req || !high_risk_pkgs.is_empty() {
+        "HIGH"
+    } else {
+        "MEDIUM"
+    };
+
+    let mut summary_notes = Vec::new();
+    if configured_mode == AutonomyMode::Shadow {
+        summary_notes.push(
+            "Shadow Burn-In: Otto detected pending DietPi/WSH updates and would queue a Desktop L3 Human-Approved APT upgrade (never auto-executed on Tier-0 WSH)."
+                .to_string(),
+        );
+    } else {
+        summary_notes.push(
+            "Otto detected pending updates on wsh.panoramadr.com. Approve to run non-interactive `apt-get update && apt-get -y dist-upgrade` under WshRemoteMutation lock (Tier A Console Dock)."
+                .to_string(),
+        );
+    }
+    if let Some(os) = dietpi_os {
+        summary_notes.push(format!(
+            "DietPi OS update ({} -> {}) is also available; after APT packages complete, run `dietpi-update` interactively over SSH if desired.",
+            os.current_version.as_deref().unwrap_or("current"),
+            os.target_version.as_deref().unwrap_or("latest")
+        ));
+    }
+    if !high_risk_pkgs.is_empty() {
+        summary_notes.push(format!(
+            "High-impact packages detected ({}) — expect brief service reload or reboot check.",
+            high_risk_pkgs.join(", ")
+        ));
+    }
+    if reboot_req {
+        summary_notes.push(
+            "Host currently has /var/run/reboot-required active; plan a brief maintenance window for graceful reboot."
+                .to_string(),
+        );
+    }
+
+    let mut diff_lines: Vec<String> = Vec::new();
+    if let Some(os) = dietpi_os {
+        diff_lines.push(format!(
+            "# DietPi Core OS: {} -> {} (manual dietpi-update recommended after APT)",
+            os.current_version.as_deref().unwrap_or("current"),
+            os.target_version.as_deref().unwrap_or("latest")
+        ));
+    }
+    for pkg in apt_items.iter().take(40) {
+        let tag = if pkg.category == "WSH_APT_SECURITY" {
+            "[SECURITY]"
+        } else {
+            "[APT]"
+        };
+        diff_lines.push(format!(
+            "+ {} {} ({} -> {})",
+            tag,
+            pkg.package_name,
+            pkg.current_version.as_deref().unwrap_or("installed"),
+            pkg.target_version.as_deref().unwrap_or("latest")
+        ));
+    }
+    if apt_items.len() > 40 {
+        diff_lines.push(format!("... and {} more package(s)", apt_items.len() - 40));
+    }
+
+    let mut blast_flags = vec!["TIER0_CRITICAL", "WSH_HOST_OS", "L3_HUMAN_APPROVAL_ONLY"];
+    if sec_count > 0 {
+        blast_flags.push("SECURITY_PATCHES");
+    }
+    if !high_risk_pkgs.is_empty() {
+        blast_flags.push("HIGH_RISK_OS_PKG");
+    }
+    if reboot_req {
+        blast_flags.push("REBOOT_REQUIRED");
+    }
+
+    Some(OttoProposalRow {
+        id: format!("prop-wsh-apt-{}", &Uuid::new_v4().to_string()[..12]),
+        trace_run_id,
+        domain: "UPGRADE".to_string(),
+        classification: "UPGRADE".to_string(),
+        asset_slug: "wsh".to_string(),
+        asset_tier: AssetTier::Tier0Critical.as_str().to_string(),
+        action_id: "wsh_apt_dist_upgrade".to_string(),
+        params_json: json!({
+            "aptCount": apt_items.len(),
+            "securityCount": sec_count,
+            "highRiskPackages": high_risk_pkgs,
+            "dietpiCurrent": dietpi_os.and_then(|d| d.current_version.clone()),
+            "dietpiTarget": dietpi_os.and_then(|d| d.target_version.clone()),
+            "rebootRequired": reboot_req,
+            "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
+        })
+        .to_string(),
+        title,
+        severity: severity.to_string(),
+        confidence: 0.97,
+        rca_summary: summary_notes.join(" "),
+        evidence_json: json!({
+            "aptCount": apt_items.len(),
+            "securityCount": sec_count,
+            "highRiskPackages": high_risk_pkgs,
+            "dietpiUpdateAvailable": dietpi_os.and_then(|d| d.target_version.clone()),
+            "rebootRequired": reboot_req
+        })
+        .to_string(),
+        diff_preview: Some(diff_lines.join("\n")),
+        rollback_plan_json: Some(
+            json!({
+                "strategy": "Pre-upgrade container/DB state is unaffected; verify Lighttpd, Docker, cloudflared, and 6 apps via post-upgrade smoke test.",
+                "requiresRebootCheck": reboot_req || !high_risk_pkgs.is_empty()
+            })
+            .to_string(),
+        ),
+        blast_radius_flags_json: json!(blast_flags).to_string(),
+        status: status.to_string(),
+        snoozed_until: None,
+        created_at: now_iso.to_string(),
+        decided_at: None,
+        executed_at: None,
+        verification_result_json: None,
+    })
+}
+
 pub fn build_upgrade_radar_snapshot_from_db(
     db: &Arc<Mutex<SreDatabase>>,
     trace_run_id: Option<String>,
@@ -1151,13 +1458,19 @@ pub async fn run_full_upgrade_radar_scan(
     .await
     .map_err(|e| format!("Upgrade radar local scan panicked: {}", e))?;
 
-    // 2. WSH APT (optional or cached via Suricata-safe 30s snapshot gate)
+    // 2. WSH APT + DietPi OS Core Version + Reboot Required (cached via Suricata-safe 30s snapshot gate)
     let mut apt_scanned = false;
     if include_wsh_apt {
         if let Ok(snap) = fetch_wsh_snapshot(None, None, Some(false)).await {
             apt_scanned = true;
             collected_items.extend(parse_apt_upgradable_lines(
                 &snap.apt_upgradable_raw,
+                &scanned_at,
+            ));
+            collected_items.extend(parse_wsh_os_and_reboot_items(
+                &snap.dietpi_version,
+                &snap.dietpi_update_available,
+                snap.reboot_required,
                 &scanned_at,
             ));
         }
@@ -1257,6 +1570,40 @@ pub async fn run_full_upgrade_radar_scan(
 
     if let Ok(guard) = db.lock() {
         let _ = guard.reconcile_otto_upgrade_radar_items(&collected_items, &scanned_at);
+
+        // Automatically stage deduplicated WSH APT/DietPi proposal (SHADOW_LOGGED or PENDING_APPROVAL per policy)
+        let existing_proposals = guard.list_otto_proposals(100).unwrap_or_default();
+        let now_str = Utc::now().to_rfc3339();
+        let has_active_wsh = existing_proposals.iter().any(|p| {
+            p.action_id == "wsh_apt_dist_upgrade"
+                && p.asset_slug.eq_ignore_ascii_case("wsh")
+                && (matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                    || (p.status == "SNOOZED"
+                        && p.snoozed_until
+                            .as_deref()
+                            .map(|u| u > now_str.as_str())
+                            .unwrap_or(false)))
+        });
+        if !has_active_wsh {
+            let wsh_mode = guard
+                .list_otto_policies()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|p| p.action_id == "wsh_apt_dist_upgrade")
+                        .and_then(|p| AutonomyMode::parse(&p.mode))
+                })
+                .unwrap_or(AutonomyMode::L3Approval);
+            if let Some(prop) = build_wsh_upgrade_proposal_row(
+                &collected_items,
+                wsh_mode,
+                Some(trace_run_id.clone()),
+                &scanned_at,
+            ) {
+                let _ = guard.insert_otto_proposal(&prop);
+            }
+        }
+
         let _ = guard.append_otto_trace_step(
             &trace_run_id,
             0,

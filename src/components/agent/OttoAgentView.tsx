@@ -87,6 +87,9 @@ interface OttoAgentViewProps {
   onCancelSoak?: (soakId: string) => Promise<void>;
   onEvaluateSteadyState?: () => Promise<string | void>;
   onQueueBuildKitPruneProposal?: () => Promise<void>;
+  onQueueWshUpgradeProposal?: () => Promise<void>;
+  onApplyBurnInPreset?: (preset: 'full_shadow' | 'hybrid_default') => Promise<void>;
+  lastAutoBurnInSweepAt?: string | null;
   onAskOtto?: (seed: OttoContextSeed) => void;
   onNavigateToSettings?: () => void;
   onNavigateToGuardrailsSettings?: () => void;
@@ -164,6 +167,9 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   onCancelSoak,
   onEvaluateSteadyState,
   onQueueBuildKitPruneProposal,
+  onQueueWshUpgradeProposal,
+  onApplyBurnInPreset,
+  lastAutoBurnInSweepAt = null,
   onAskOtto,
   onNavigateToSettings,
   onNavigateToGuardrailsSettings,
@@ -175,9 +181,11 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [isProbing, setIsProbing] = useState(false);
   const [isEvaluatingSteady, setIsEvaluatingSteady] = useState(false);
   const [isStagingPrune, setIsStagingPrune] = useState(false);
+  const [isStagingWshUpgrade, setIsStagingWshUpgrade] = useState(false);
+  const [isApplyingPreset, setIsApplyingPreset] = useState(false);
   const [elapsedSecs, setElapsedSecs] = useState<number>(0);
   const [approvalDomainFilter, setApprovalDomainFilter] = useState<string>('ALL');
-  const [approvalStatusFilter, setApprovalStatusFilter] = useState<'active' | 'shadow' | 'history'>('active');
+  const [approvalStatusFilter, setApprovalStatusFilter] = useState<'all_open' | 'active' | 'shadow' | 'history'>('all_open');
   const [expandedProposalIds, setExpandedProposalIds] = useState<Record<string, boolean>>({});
   const [confirmApproveProposal, setConfirmApproveProposal] = useState<OttoProposalRow | null>(null);
   const [isExecutingProposalId, setIsExecutingProposalId] = useState<string | null>(null);
@@ -202,7 +210,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
 
   useEffect(() => {
     void loadUpgradeRadar();
-  }, []);
+  }, [lastAutoBurnInSweepAt]);
 
   const handleRunUpgradeRadarScan = async (includeWshApt: boolean) => {
     setIsScanningRadar(true);
@@ -345,10 +353,56 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     [soaks]
   );
 
+  const activeWshUpgradeProposal = useMemo(
+    () =>
+      proposals.find(
+        (p) =>
+          p.actionId === 'wsh_apt_dist_upgrade' &&
+          p.assetSlug.toLowerCase() === 'wsh' &&
+          (p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED')
+      ) ?? null,
+    [proposals]
+  );
+
+  const burnInMetrics = useMemo(() => {
+    const operational = policies.filter((p) => p.actionId !== 'create_bug_handoff');
+    const shadowCount = operational.filter((p) => p.mode === 'SHADOW').length;
+    const l3Count = operational.filter((p) => p.mode === 'L3_APPROVAL').length;
+    const l2Count = operational.filter((p) => p.mode === 'L2_AUTO').length;
+    const totalShadowRuns = policies.reduce((acc, p) => acc + (p.shadowRunsCount || 0), 0);
+    const totalShadowAgreed = policies.reduce((acc, p) => acc + (p.shadowAgreedCount || 0), 0);
+    const agreementPct =
+      totalShadowRuns > 0 ? Math.round((totalShadowAgreed / totalShadowRuns) * 100) : null;
+    const isFullShadow = operational.length > 0 && shadowCount === operational.length;
+    const isHybridDefault = !isFullShadow && l2Count === 0 && (shadowCount > 0 || l3Count > 0);
+    const postureLabel = isKillSwitchActive
+      ? 'PAUSED (KILL-SWITCH)'
+      : isFullShadow
+      ? '100% SHADOW BURN-IN'
+      : l2Count > 0
+      ? `AUTONOMOUS (${l2Count} L2 AUTO)`
+      : 'HYBRID BURN-IN (SHADOW + L3)';
+    return {
+      operationalCount: operational.length,
+      shadowCount,
+      l3Count,
+      l2Count,
+      totalShadowRuns,
+      totalShadowAgreed,
+      agreementPct,
+      isFullShadow,
+      isHybridDefault,
+      postureLabel,
+    };
+  }, [policies, isKillSwitchActive]);
+
   const filteredProposals = useMemo(() => {
-    return proposals.filter((p) => {
+    const filtered = proposals.filter((p) => {
       const domainMatch = approvalDomainFilter === 'ALL' || p.domain === approvalDomainFilter;
       if (!domainMatch) return false;
+      if (approvalStatusFilter === 'all_open') {
+        return p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED';
+      }
       if (approvalStatusFilter === 'active') return p.status === 'PENDING_APPROVAL';
       if (approvalStatusFilter === 'shadow') {
         return (
@@ -362,7 +416,55 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
         p.status !== 'SHADOW_LOGGED'
       );
     });
+    if (approvalStatusFilter === 'all_open') {
+      return [...filtered].sort((a, b) => {
+        if (a.status === b.status) return 0;
+        return a.status === 'PENDING_APPROVAL' ? -1 : 1;
+      });
+    }
+    return filtered;
   }, [proposals, approvalDomainFilter, approvalStatusFilter]);
+
+  const handleQueueWshUpgrade = async () => {
+    if (!onQueueWshUpgradeProposal || isStagingWshUpgrade) return;
+    setIsStagingWshUpgrade(true);
+    setProbeFeedback(null);
+    try {
+      await onQueueWshUpgradeProposal();
+      setApprovalStatusFilter('all_open');
+      setApprovalDomainFilter('ALL');
+      setSubView('approvals');
+      setProbeFeedback({
+        ok: true,
+        text: 'Staged DietPi / WSH APT upgrade proposal into Otto Approval Queue.',
+      });
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Could not stage WSH upgrade: ${String(err)}` });
+    } finally {
+      setIsStagingWshUpgrade(false);
+    }
+  };
+
+  const handleApplyBurnInPreset = async (preset: 'full_shadow' | 'hybrid_default') => {
+    if (!onApplyBurnInPreset || isApplyingPreset) return;
+    setIsApplyingPreset(true);
+    setPolicyError(null);
+    setProbeFeedback(null);
+    try {
+      await onApplyBurnInPreset(preset);
+      setProbeFeedback({
+        ok: true,
+        text:
+          preset === 'full_shadow'
+            ? 'Switched Otto to 100% Shadow Burn-In Mode — all operational rules now log dry-run proposals with zero live mutations.'
+            : 'Restored Hybrid Burn-In Default — Shadow dry-runs for heals/defense and L3 Desktop Approval for upgrades & restarts.',
+      });
+    } catch (err) {
+      setPolicyError(String(err));
+    } finally {
+      setIsApplyingPreset(false);
+    }
+  };
 
   const handleRunSteadyStateSweep = async () => {
     if (!onEvaluateSteadyState) return;
@@ -591,6 +693,44 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <StatusBadge
+              label={burnInMetrics.postureLabel}
+              variant={
+                isKillSwitchActive
+                  ? 'danger'
+                  : burnInMetrics.isFullShadow
+                  ? 'info'
+                  : burnInMetrics.l2Count > 0
+                  ? 'success'
+                  : 'warning'
+              }
+            />
+            <span
+              data-testid="otto-burn-in-telemetry"
+              className="text-[11px] font-mono text-slate-600 dark:text-slate-400 tabular-nums"
+            >
+              Auto-Sweep: 5m WSH/Edge · 60m Radar
+              {lastAutoBurnInSweepAt ? ` · Last auto: ${formatRelativeTime(lastAutoBurnInSweepAt)}` : ''}
+              {burnInMetrics.totalShadowRuns > 0
+                ? ` · Shadow Score: ${burnInMetrics.totalShadowAgreed}/${burnInMetrics.totalShadowRuns} (${burnInMetrics.agreementPct}%)`
+                : ` · Shadow Rules: ${burnInMetrics.shadowCount}/${burnInMetrics.operationalCount}`}
+            </span>
+          </div>
+          {onApplyBurnInPreset && !burnInMetrics.isFullShadow && (
+            <button
+              type="button"
+              disabled={isApplyingPreset}
+              onClick={() => void handleApplyBurnInPreset('full_shadow')}
+              className="btn-ghost text-[11px] py-0.5 px-2 whitespace-nowrap flex-shrink-0"
+              title="Switch all operational policies to L1 Shadow Burn-In (zero live mutations)"
+            >
+              {isApplyingPreset ? 'Applying...' : 'Switch to 100% Shadow Burn-In'}
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
           <span className="text-slate-600 dark:text-slate-300">
             <strong className="text-slate-900 dark:text-slate-100">Current Status:</strong>{' '}
             {lifecycle?.summary || 'Standing watch in Shadow / Observe mode'}
@@ -674,7 +814,10 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
             },
             {
               value: 'approvals',
-              label: `Approval Queue (${pendingApprovals.length})`,
+              label:
+                shadowProposals.length > 0
+                  ? `Approval Queue (${pendingApprovals.length} + ${shadowProposals.length} Shadow)`
+                  : `Approval Queue (${pendingApprovals.length})`,
               icon: <ShieldAlert className="w-3.5 h-3.5" />,
             },
             {
@@ -713,6 +856,8 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           stagingItemId={stagingRadarItemId}
           killSwitchActive={Boolean(status?.agentState.killSwitchActive)}
           lastStagingResult={lastStagingResult}
+          wshUpgradeProposal={activeWshUpgradeProposal}
+          onQueueWshUpgrade={onQueueWshUpgradeProposal ? () => void handleQueueWshUpgrade() : undefined}
           onRunScan={(includeApt) => void handleRunUpgradeRadarScan(includeApt)}
           onStageItem={(item) => void handleStageRadarItem(item)}
           onSnoozeItem={(id, days) => void handleSnoozeRadarItem(id, days)}
@@ -972,6 +1117,19 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onQueueWshUpgradeProposal && (
+                <button
+                  type="button"
+                  data-testid="stage-wsh-upgrade-btn"
+                  disabled={isStagingWshUpgrade}
+                  onClick={() => void handleQueueWshUpgrade()}
+                  className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                  title="Inspect cached DietPi / WSH APT updates and stage an L3 approval card"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{isStagingWshUpgrade ? 'Staging WSH...' : 'Stage DietPi / WSH Upgrade (L3)'}</span>
+                </button>
+              )}
               {onQueueBuildKitPruneProposal && (
                 <button
                   type="button"
@@ -992,8 +1150,12 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
+                  {
+                    id: 'all_open',
+                    label: `All Open: L3 + Shadow (${pendingApprovals.length + shadowProposals.length})`,
+                  },
                   { id: 'active', label: `Pending L3 (${pendingApprovals.length})` },
-                  { id: 'shadow', label: `Shadow Dry-Runs (${shadowProposals.length})` },
+                  { id: 'shadow', label: `Shadow Burn-In (${shadowProposals.length})` },
                   { id: 'history', label: 'Executed & History' },
                 ] as const
               ).map((tab) => (
@@ -1310,13 +1472,45 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
 
           {/* Per-Action Policy Matrix (Clamped to Compile-Time Ceiling) */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-4">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                Compiled Action Broker Policy Matrix ({policies.length} Actions)
-              </h2>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Every action is hard-clamped by its Rust compile-time ceiling. Production deployments and APT upgrades can never exceed L3 Desktop Approval.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Compiled Action Broker Policy Matrix ({policies.length} Actions)
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Every action is hard-clamped by its Rust compile-time ceiling. Production deployments and APT upgrades can never exceed L3 Desktop Approval. Use <strong>100% Shadow Burn-In</strong> to observe what Otto would do autonomously across every rule with zero live mutations.
+                </p>
+              </div>
+              {onApplyBurnInPreset && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="burn-in-preset-full-shadow"
+                    disabled={isApplyingPreset}
+                    onClick={() => void handleApplyBurnInPreset('full_shadow')}
+                    className={`${
+                      burnInMetrics.isFullShadow ? 'btn-primary' : 'btn-tonal'
+                    } text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50`}
+                    title="Set all operational policies to L1 Shadow (Dry-Run) for safe burn-in evaluation"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>100% Shadow Burn-In</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="burn-in-preset-hybrid"
+                    disabled={isApplyingPreset}
+                    onClick={() => void handleApplyBurnInPreset('hybrid_default')}
+                    className={`${
+                      burnInMetrics.isHybridDefault ? 'btn-primary' : 'btn-secondary'
+                    } text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50`}
+                    title="Restore default burn-in mix (Shadow dry-runs for heals/defense + L3 Desktop Approval for upgrades & restarts)"
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>Hybrid Burn-In (Default)</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2.5">

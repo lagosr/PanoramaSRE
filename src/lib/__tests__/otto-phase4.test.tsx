@@ -2,14 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { OttoUpgradeRadarPanel } from '../../components/agent/OttoUpgradeRadarPanel';
 import { OttoAgentView } from '../../components/agent/OttoAgentView';
+import { DietPiHostView } from '../../components/dietpi/DietPiHostView';
 import { McpBridgeBanner } from '../../components/local-dev/McpBridgeBanner';
 import { FleetAppCard } from '../../components/hud/FleetAppCard';
 import { ReleaseFleetRail } from '../../components/releases/ReleaseFleetRail';
 import type {
   DiscoveredApp,
   McpBridgeStatus,
+  OttoPolicyRow,
   OttoProposalRow,
   OttoUpgradeRadarSnapshot,
+  WshSnapshot,
 } from '../types';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -324,5 +327,269 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(html).toContain('Upgrade Radar (0)');
     expect(html).toContain('Verified Patch Ready: BiomedMaven');
     expect(html).toContain('Send to Antigravity MCP');
+  });
+
+  it('surfaces Shadow Burn-In posture, 1-click presets, and unified L3 + Shadow proposals in OttoAgentView', () => {
+    const shadowPolicies: OttoPolicyRow[] = [
+      {
+        actionId: 'wsh_apt_dist_upgrade',
+        label: 'DietPi WSH APT dist-upgrade',
+        domain: 'UPGRADE',
+        assetTier: 'TIER0_CRITICAL',
+        mode: 'SHADOW',
+        maxAllowedMode: 'L3_APPROVAL',
+        cooldownSecs: 3600,
+        description: 'Upgrade Debian packages on WSH.',
+        shadowRunsCount: 8,
+        shadowAgreedCount: 7,
+        updatedAt: '2026-11-29T08:00:00Z',
+      },
+      {
+        actionId: 'prune_buildkit_cache',
+        label: 'Prune BuildKit Cache',
+        domain: 'HEAL',
+        assetTier: 'TIER2_LOCAL_WORKSTATION',
+        mode: 'SHADOW',
+        maxAllowedMode: 'L2_AUTO',
+        cooldownSecs: 3600,
+        description: 'Prune stale BuildKit cache.',
+        shadowRunsCount: 2,
+        shadowAgreedCount: 2,
+        updatedAt: '2026-11-29T08:00:00Z',
+      },
+    ];
+
+    const wshL3Proposal: OttoProposalRow = {
+      id: 'prop-wsh-l3',
+      traceRunId: 'trace-wsh-1',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'wsh',
+      assetTier: 'TIER0_CRITICAL',
+      actionId: 'wsh_apt_dist_upgrade',
+      paramsJson: '{"aptCount":3}',
+      title: 'WSH DietPi Updates Ready: 3 APT packages (1 security) + DietPi OS 9.10.0 -> 9.11.2',
+      severity: 'HIGH',
+      confidence: 0.96,
+      rcaSummary: 'Pending security updates detected on wsh.panoramadr.com.',
+      evidenceJson: '{}',
+      diffPreview: '+ [SECURITY] openssl (3.0.14 -> 3.0.15)',
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '["TIER0_CRITICAL","SECURITY_PATCHES"]',
+      status: 'PENDING_APPROVAL',
+      createdAt: '2026-11-29T08:55:00Z',
+    };
+
+    const shadowDryRunProposal: OttoProposalRow = {
+      id: 'prop-shadow-1',
+      traceRunId: 'trace-shadow-1',
+      domain: 'HEAL',
+      classification: 'HYGIENE',
+      assetSlug: 'workstation',
+      assetTier: 'TIER2_LOCAL_WORKSTATION',
+      actionId: 'prune_buildkit_cache',
+      paramsJson: '{"olderThanHours":72}',
+      title: '[Shadow Burn-In] Prune Local BuildKit Cache',
+      severity: 'MEDIUM',
+      confidence: 0.94,
+      rcaSummary: 'Shadow dry-run would reclaim stale BuildKit layers.',
+      evidenceJson: '{}',
+      diffPreview: null,
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '[]',
+      status: 'SHADOW_LOGGED',
+      createdAt: '2026-11-29T08:50:00Z',
+    };
+
+    const approvalsHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('biomed', 'BiomedMaven')]}
+        status={null}
+        policies={shadowPolicies}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[wshL3Proposal, shadowDryRunProposal]}
+        initialSubView="approvals"
+        lastAutoBurnInSweepAt="2026-11-29T08:58:00Z"
+        onQueueWshUpgradeProposal={vi.fn().mockResolvedValue(undefined)}
+        onApplyBurnInPreset={vi.fn().mockResolvedValue(undefined)}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(approvalsHtml).toContain('100% SHADOW BURN-IN');
+    expect(approvalsHtml).toContain('Shadow Score: 9/10 (90%)');
+    expect(approvalsHtml).toContain('All Open: L3 + Shadow (2)');
+    expect(approvalsHtml).toContain('WSH DietPi Updates Ready: 3 APT packages');
+    expect(approvalsHtml).toContain('[Shadow Burn-In] Prune Local BuildKit Cache');
+    expect(approvalsHtml).toContain('Stage DietPi / WSH Upgrade (L3)');
+
+    const policiesHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('biomed', 'BiomedMaven')]}
+        status={null}
+        policies={shadowPolicies}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[]}
+        initialSubView="policies"
+        onApplyBurnInPreset={vi.fn().mockResolvedValue(undefined)}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(policiesHtml).toContain('burn-in-preset-full-shadow');
+    expect(policiesHtml).toContain('100% Shadow Burn-In');
+    expect(policiesHtml).toContain('Hybrid Burn-In (Default)');
+  });
+
+  it('renders WSH DietPi OS labels and Otto CTA on OttoUpgradeRadarPanel and DietPiHostView', () => {
+    const wshRadarSnapshot = makeRadarSnapshot({
+      items: [
+        {
+          id: 'infra:wsh_dietpi_os',
+          assetSlug: 'wsh',
+          assetName: 'DietPi RPi 5 WSH',
+          hostingTarget: 'wsh-host',
+          category: 'WSH_DIETPI_OS',
+          packageName: 'dietpi-os',
+          currentVersion: '9.10.0',
+          targetVersion: '9.11.2',
+          semverChange: 'INFRA',
+          severity: 'MEDIUM',
+          stageable: false,
+          advisorySummary: 'DietPi OS core release available (9.10.0 -> 9.11.2).',
+          evidenceJson: '{}',
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T08:58:00Z',
+          createdAt: '2026-11-29T08:58:00Z',
+        },
+        {
+          id: 'infra:wsh_reboot',
+          assetSlug: 'wsh',
+          assetName: 'DietPi RPi 5 WSH',
+          hostingTarget: 'wsh-host',
+          category: 'WSH_REBOOT_REQUIRED',
+          packageName: 'wsh-kernel-reboot',
+          currentVersion: 'Reboot Pending',
+          targetVersion: 'Graceful Reboot',
+          semverChange: 'INFRA',
+          severity: 'HIGH',
+          stageable: false,
+          advisorySummary: 'Host flagged /var/run/reboot-required.',
+          evidenceJson: '{}',
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T08:58:00Z',
+          createdAt: '2026-11-29T08:58:00Z',
+        },
+      ],
+    });
+
+    const queueRadarHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={wshRadarSnapshot}
+        wshUpgradeProposal={null}
+        onQueueWshUpgrade={vi.fn()}
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(queueRadarHtml).toContain('DietPi OS Release');
+    expect(queueRadarHtml).toContain('WSH Reboot Required');
+    expect(queueRadarHtml).toContain('Queue L3 WSH Upgrade');
+
+    const activeWshProposal: OttoProposalRow = {
+      id: 'prop-wsh-active',
+      traceRunId: 'trace-wsh-active',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'wsh',
+      assetTier: 'TIER0_CRITICAL',
+      actionId: 'wsh_apt_dist_upgrade',
+      paramsJson: '{}',
+      title: 'WSH DietPi Updates Ready: 2 APT packages + DietPi OS 9.10.0 -> 9.11.2',
+      severity: 'HIGH',
+      confidence: 0.96,
+      rcaSummary: 'Ready for L3 approval.',
+      evidenceJson: '{}',
+      diffPreview: null,
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '[]',
+      status: 'PENDING_APPROVAL',
+      createdAt: '2026-11-29T08:58:00Z',
+    };
+
+    const waitingRadarHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={wshRadarSnapshot}
+        wshUpgradeProposal={activeWshProposal}
+        onQueueWshUpgrade={vi.fn()}
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(waitingRadarHtml).toContain('Otto Approval Waiting →');
+
+    const wshSnap: WshSnapshot = {
+      mode: '--full',
+      hostname: 'wsh',
+      kernel: '6.6.62+rpt-rpi-2712',
+      uptime_secs: 86400,
+      dietpi_version: '9.10.0',
+      dietpi_update_available: '9.11.2',
+      reboot_required: false,
+      rpi_throttled: '0x0',
+      services: { lighttpd: 'active', docker: 'active', cron: 'active', ssh: 'active' },
+      listening_ports: [443, 22],
+      lighttpd_routes_raw: '',
+      containers: [],
+      container_stats: [],
+      images: [],
+      cloudflared: { version_raw: '2026.2.0', recent_logs: '' },
+      apt_upgradable_raw: 'openssl/bookworm-security 3.0.15 arm64 [upgradable from: 3.0.14]',
+      data_volumes_raw: '',
+      docker_df: [],
+      release_ledgers: {},
+    };
+
+    const dietpiHtml = renderToStaticMarkup(
+      <DietPiHostView
+        snapshot={wshSnap}
+        isLoading={false}
+        onRefresh={vi.fn()}
+        onTriggerAction={vi.fn()}
+        onTriggerReboot={vi.fn()}
+        wshUpgradeProposal={activeWshProposal}
+        onOpenOttoApprovals={vi.fn()}
+        onQueueWshUpgradeInOtto={vi.fn()}
+      />
+    );
+    expect(dietpiHtml).toContain('Update: 9.11.2');
+    expect(dietpiHtml).toContain('Otto Waiting for L3 Approval');
+    expect(dietpiHtml).toContain('Review in Otto');
   });
 });

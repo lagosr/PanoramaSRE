@@ -271,7 +271,9 @@ pub fn run() {
             prune_otto_worktrees_now,
             get_otto_handoff_packets,
             create_otto_handoff_from_proposal,
-            resolve_otto_handoff_packet
+            resolve_otto_handoff_packet,
+            queue_otto_wsh_upgrade_proposal,
+            set_otto_burn_in_preset
         ])
         .setup(move |app| {
             // Setup System Tray

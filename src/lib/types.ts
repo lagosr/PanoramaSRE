@@ -2047,6 +2047,8 @@ export interface OttoUpgradeRadarItemRow {
     | 'NODE_BASE'
     | 'WSH_APT_SECURITY'
     | 'WSH_APT_STANDARD'
+    | 'WSH_DIETPI_OS'
+    | 'WSH_REBOOT_REQUIRED'
     | 'CLOUDFLARED'
     | 'SSL_CERT'
     | string;

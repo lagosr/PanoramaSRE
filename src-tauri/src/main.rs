@@ -5707,4 +5707,99 @@ mod tests {
         assert!(!r4.ok);
         assert_eq!(r4.error.unwrap().code, "UNKNOWN_ACTION");
     }
+
+    #[test]
+    fn test_phase4_wsh_dietpi_os_apt_and_shadow_burn_in_proposal_builder() {
+        use panorama_sre_lib::db::SreDatabase;
+        use panorama_sre_lib::otto_db::OttoUpgradeRadarItemRow;
+        use panorama_sre_lib::otto_policy::AutonomyMode;
+        use panorama_sre_lib::otto_upgrade::{
+            build_wsh_upgrade_proposal_row, extract_high_risk_apt_packages, has_dietpi_os_update,
+            parse_apt_upgradable_lines, parse_wsh_os_and_reboot_items,
+        };
+
+        assert_eq!(has_dietpi_os_update(""), None);
+        assert_eq!(has_dietpi_os_update("false"), None);
+        assert_eq!(has_dietpi_os_update("none"), None);
+        assert_eq!(has_dietpi_os_update("9.11.2"), Some("9.11.2".to_string()));
+
+        let scanned_at = "2026-11-29T09:00:00Z";
+        let apt_raw = "Listing...\nopenssl/bookworm-security 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.14]\ncurl/bookworm 7.88.1-10+deb12u8 arm64 [upgradable from: 7.88.1-10+deb12u7]\n";
+        let mut wsh_items = parse_apt_upgradable_lines(apt_raw, scanned_at);
+        wsh_items.extend(parse_wsh_os_and_reboot_items("9.10.0", "9.11.2", true, scanned_at));
+
+        assert_eq!(wsh_items.len(), 4);
+        assert!(wsh_items.iter().any(|i| i.category == "WSH_APT_SECURITY" && i.package_name == "openssl"));
+        assert!(wsh_items.iter().any(|i| i.category == "WSH_DIETPI_OS" && i.target_version.as_deref() == Some("9.11.2")));
+        assert!(wsh_items.iter().any(|i| i.category == "WSH_REBOOT_REQUIRED"));
+
+        let high_risk = extract_high_risk_apt_packages(&wsh_items);
+        assert_eq!(high_risk, vec!["openssl".to_string()]);
+
+        // Observe mode stages nothing
+        assert!(build_wsh_upgrade_proposal_row(&wsh_items, AutonomyMode::Observe, None, scanned_at).is_none());
+
+        // Shadow mode stages SHADOW_LOGGED Burn-In dry-run with package diff
+        let shadow_prop = build_wsh_upgrade_proposal_row(
+            &wsh_items,
+            AutonomyMode::Shadow,
+            Some("trace-shadow-wsh".to_string()),
+            scanned_at,
+        )
+        .expect("shadow proposal generated");
+        assert_eq!(shadow_prop.status, "SHADOW_LOGGED");
+        assert_eq!(shadow_prop.action_id, "wsh_apt_dist_upgrade");
+        assert!(shadow_prop.title.starts_with("[Shadow Burn-In] "));
+        assert!(shadow_prop.diff_preview.as_deref().unwrap_or("").contains("openssl"));
+        assert!(shadow_prop.diff_preview.as_deref().unwrap_or("").contains("9.11.2"));
+
+        // L3 Approval mode stages PENDING_APPROVAL with high-risk + security + reboot flags
+        let l3_prop = build_wsh_upgrade_proposal_row(
+            &wsh_items,
+            AutonomyMode::L3Approval,
+            Some("trace-l3-wsh".to_string()),
+            scanned_at,
+        )
+        .expect("l3 proposal generated");
+        assert_eq!(l3_prop.status, "PENDING_APPROVAL");
+        assert_eq!(l3_prop.severity, "HIGH");
+        assert!(l3_prop.blast_radius_flags_json.contains("SECURITY_PATCHES"));
+        assert!(l3_prop.blast_radius_flags_json.contains("HIGH_RISK_OS_PKG"));
+        assert!(l3_prop.blast_radius_flags_json.contains("REBOOT_REQUIRED"));
+
+        // WSH-scoped radar reconciliation must preserve non-WSH app radar items
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        let app_item = OttoUpgradeRadarItemRow {
+            id: "app:biomed:npm:zod".to_string(),
+            asset_slug: "biomed".to_string(),
+            asset_name: "BiomedMaven".to_string(),
+            hosting_target: "wsh-docker".to_string(),
+            category: "NPM_PATCH".to_string(),
+            package_name: "zod".to_string(),
+            current_version: Some("3.23.1".to_string()),
+            target_version: Some("3.23.8".to_string()),
+            semver_change: "PATCH".to_string(),
+            severity: "LOW".to_string(),
+            stageable: true,
+            advisory_summary: "Safe patch".to_string(),
+            evidence_json: "{}".to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        };
+        db.reconcile_otto_upgrade_radar_items(&[app_item], scanned_at).unwrap();
+        db.reconcile_otto_wsh_radar_items(&wsh_items, scanned_at).unwrap();
+
+        let listed = db.list_otto_upgrade_radar_items(50).unwrap();
+        assert!(listed.iter().any(|i| i.id == "app:biomed:npm:zod" && i.status == "OPEN"));
+        assert_eq!(listed.iter().filter(|i| i.asset_slug == "wsh" && i.status == "OPEN").count(), 4);
+
+        // Clearing WSH items resolves only WSH rows while preserving app rows
+        db.reconcile_otto_wsh_radar_items(&[], "2026-11-29T09:05:00Z").unwrap();
+        let after_clear = db.list_otto_upgrade_radar_items(50).unwrap();
+        assert!(after_clear.iter().any(|i| i.id == "app:biomed:npm:zod" && i.status == "OPEN"));
+        assert_eq!(after_clear.iter().filter(|i| i.asset_slug == "wsh" && i.status == "OPEN").count(), 0);
+    }
 }

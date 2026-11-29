@@ -821,6 +821,13 @@ export const App: React.FC = () => {
   appsRef.current = apps;
   const wshSnapshotRef = useRef<WshSnapshot | null>(null);
   wshSnapshotRef.current = wshSnapshot;
+  const tunnelVersionStatusRef = useRef<CloudflareTunnelVersionStatus | null>(null);
+  tunnelVersionStatusRef.current = tunnelVersionStatus;
+  const ottoKillSwitchRef = useRef<boolean>(false);
+  ottoKillSwitchRef.current = Boolean(ottoStatus?.lifecycle?.killSwitchActive);
+  const [lastAutoBurnInSweepAt, setLastAutoBurnInSweepAt] = useState<string | null>(null);
+  const autoBurnInInitialDoneRef = useRef<boolean>(false);
+  const lastAutoEdgeSweepMsRef = useRef<number>(0);
   const maintenanceSuppressedRef = useRef<boolean>(false);
   maintenanceSuppressedRef.current =
     isHostRebooting || isDeployingAll || currentRunningDeployJobIdRef.current !== null;
@@ -1791,35 +1798,120 @@ export const App: React.FC = () => {
     [refreshOttoState, showActionFeedback]
   );
 
-  const handleEvaluateOttoSteadyState = useCallback(async (): Promise<string> => {
-    const evalOpts = {
-      isInitialSyncComplete: hasCompletedInitialSyncRef.current,
-      networkPosture: networkPostureRef.current,
-    };
-    const unhealthyApps = appsRef.current
-      .filter((a) => isAppUnhealthy(a, evalOpts))
-      .map((a) => ({
-        appSlug: a.manifest.slug,
-        hostingTarget: a.manifest.hostingTarget || 'wsh-docker',
-        healthy: false,
-        latencyMs: a.latencyMs ?? null,
-        containerState: a.health?.status ?? null,
-        detail: a.health?.status || 'unhealthy',
-      }));
-    const usage = dockerDiskUsageRef.current;
-    const ssl = sslFleetRef.current;
-    const res = await invoke<OttoSteadyStateResult>('evaluate_otto_steady_state', {
-      input: {
-        unhealthyApps,
-        buildkitReclaimableBytes: usage?.build_cache?.reclaimable_bytes ?? null,
-        buildkitTotalBytes: usage?.build_cache?.size_bytes ?? null,
-        sslMinDaysRemaining: ssl ? ssl.min_days_remaining : null,
-      },
-    });
-    showActionFeedback(`Otto steady-state sweep: ${res.summary}`, 'success', 4500);
-    await refreshOttoState();
-    return res.summary;
-  }, [refreshOttoState, showActionFeedback]);
+  const handleEvaluateOttoSteadyState = useCallback(
+    async (silentIfClean = false): Promise<string> => {
+      if (silentIfClean && ottoKillSwitchRef.current) {
+        return 'Paused by Global Emergency Kill-Switch';
+      }
+      const evalOpts = {
+        isInitialSyncComplete: hasCompletedInitialSyncRef.current,
+        networkPosture: networkPostureRef.current,
+      };
+      const unhealthyApps = appsRef.current
+        .filter((a) => isAppUnhealthy(a, evalOpts))
+        .map((a) => ({
+          appSlug: a.manifest.slug,
+          hostingTarget: a.manifest.hostingTarget || 'wsh-docker',
+          healthy: false,
+          latencyMs: a.latencyMs ?? null,
+          containerState: a.health?.status ?? null,
+          detail: a.health?.status || 'unhealthy',
+        }));
+      const usage = dockerDiskUsageRef.current;
+      const ssl = sslFleetRef.current;
+      const snap = wshSnapshotRef.current;
+      const tunnel = tunnelVersionStatusRef.current;
+      const res = await invoke<OttoSteadyStateResult>('evaluate_otto_steady_state', {
+        input: {
+          unhealthyApps,
+          buildkitReclaimableBytes: usage?.build_cache?.reclaimable_bytes ?? null,
+          buildkitTotalBytes: usage?.build_cache?.size_bytes ?? null,
+          sslMinDaysRemaining: ssl ? ssl.min_days_remaining : null,
+          wshAptUpgradableRaw: snap ? snap.apt_upgradable_raw : null,
+          wshDietpiVersion: snap ? snap.dietpi_version : null,
+          wshDietpiUpdateAvailable: snap ? snap.dietpi_update_available : null,
+          wshRebootRequired: snap ? snap.reboot_required : null,
+          cloudflaredRunningVersion: tunnel?.runningVersion ?? null,
+          cloudflaredLatestVersion: tunnel?.latestVersion ?? null,
+          cloudflaredUpdateAvailable: tunnel ? tunnel.updateAvailable : null,
+          silentIfClean,
+        },
+      });
+      setLastAutoBurnInSweepAt(new Date().toISOString());
+      if (!silentIfClean || res.proposalsCreated.length > 0) {
+        showActionFeedback(
+          res.proposalsCreated.length > 0
+            ? `Otto Burn-In staged ${res.proposalsCreated.length} decision(s): ${res.summary}`
+            : `Otto steady-state sweep: ${res.summary}`,
+          'success',
+          4500
+        );
+      }
+      await refreshOttoState();
+      return res.summary;
+    },
+    [refreshOttoState, showActionFeedback]
+  );
+
+  const handleQueueWshUpgradeProposal = useCallback(async () => {
+    try {
+      const prop = await invoke<OttoProposalRow>('queue_otto_wsh_upgrade_proposal', {
+        forceL3Approval: true,
+      });
+      showActionFeedback(`Queued in Otto: ${prop.title}`, 'success', 4500);
+      await refreshOttoState();
+      navigateTo('agent', { tab: 'approvals', returnFromCurrent: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showActionFeedback(`Could not queue WSH upgrade: ${msg}`, 'error', 6000);
+    }
+  }, [refreshOttoState, navigateTo, showActionFeedback]);
+
+  const handleApplyOttoBurnInPreset = useCallback(
+    async (preset: 'full_shadow' | 'hybrid_default') => {
+      try {
+        const nextPolicies = await invoke<OttoPolicyRow[]>('set_otto_burn_in_preset', { preset });
+        setOttoPolicies(nextPolicies);
+        showActionFeedback(
+          preset === 'full_shadow'
+            ? 'Otto switched to 100% Shadow Burn-In Mode (all actions dry-run logged for review).'
+            : 'Otto restored Standard Hybrid Mode (L2 rules in Shadow Burn-In, L3 rules require Desktop Approval).',
+          'success',
+          5000
+        );
+        await refreshOttoState();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showActionFeedback(`Failed applying burn-in preset: ${msg}`, 'error', 6000);
+      }
+    },
+    [refreshOttoState, showActionFeedback]
+  );
+
+  // Automatic Startup Catch-Up Burn-In Sweep (runs once after initial sync finishes — zero extra SSH SYNs!)
+  useEffect(() => {
+    if (!hasCompletedInitialSync || autoBurnInInitialDoneRef.current) return;
+    autoBurnInInitialDoneRef.current = true;
+    if (ottoKillSwitchRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (ottoKillSwitchRef.current) return;
+      void handleEvaluateOttoSteadyState(true)
+        .then(() => {
+          // Run zero-SSH fast edge defense check if Cloudflare is configured
+          const nowMs = Date.now();
+          if (nowMs - lastAutoEdgeSweepMsRef.current >= 4 * 60 * 1000) {
+            lastAutoEdgeSweepMsRef.current = nowMs;
+            return invoke('run_otto_fast_edge_sweep', { windowMinutes: 15 })
+              .then(() => refreshOttoState())
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [hasCompletedInitialSync, handleEvaluateOttoSteadyState, refreshOttoState]);
 
   const handleQueueBuildKitPruneProposal = useCallback(async () => {
     try {
@@ -1926,13 +2018,30 @@ export const App: React.FC = () => {
       }
 
       // Tier 3 (300s default / configurable): posture + fleet health + fleet git composition + WSH --fast SSH snapshot
+      // + automatic Otto Burn-In steady-state & zero-SSH Cloudflare edge defense sweep
       if (dueTiers.includes(3)) {
-        syncFullTelemetry(false, true, 'hud', false);
+        void Promise.resolve(syncFullTelemetry(false, true, 'hud', false)).finally(() => {
+          if (ottoKillSwitchRef.current) return;
+          void handleEvaluateOttoSteadyState(true).catch(() => {});
+          const nowMs = Date.now();
+          if (nowMs - lastAutoEdgeSweepMsRef.current >= 4 * 60 * 1000) {
+            lastAutoEdgeSweepMsRef.current = nowMs;
+            void invoke('run_otto_fast_edge_sweep', { windowMinutes: 15 })
+              .then(() => refreshOttoState())
+              .catch(() => {});
+          }
+        });
       }
 
-      // Tier 4 (3600s / 1 hour): upstream cloudflared GitHub check + 5-domain SSL + backup ledger
+      // Tier 4 (3600s / 1 hour): upstream cloudflared GitHub check + SSL + backup ledger
+      // + automatic zero-SSH local Upgrade Radar sweep (npm CVEs/patches + Sync-SuitePackages)
       if (dueTiers.includes(4)) {
-        runHourlyChecksNow(false);
+        void Promise.resolve(runHourlyChecksNow(false)).finally(() => {
+          if (ottoKillSwitchRef.current) return;
+          void invoke('run_otto_upgrade_radar_scan', { includeWshApt: false })
+            .then(() => handleEvaluateOttoSteadyState(true))
+            .catch(() => {});
+        });
       }
     }).then((unsub) => {
       unlisten = unsub;
@@ -1941,7 +2050,15 @@ export const App: React.FC = () => {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [refreshDevServers, refreshMcpStatus, refreshAppliances, syncFullTelemetry, runHourlyChecksNow]);
+  }, [
+    refreshDevServers,
+    refreshMcpStatus,
+    refreshAppliances,
+    syncFullTelemetry,
+    runHourlyChecksNow,
+    handleEvaluateOttoSteadyState,
+    refreshOttoState,
+  ]);
 
   // Listen for AI Agent MCP Control Plane IPC actions & security alerts
   useEffect(() => {
@@ -5097,8 +5214,11 @@ export const App: React.FC = () => {
               onUpdatePolicyMode={handleUpdateOttoPolicyMode}
               onDecideProposal={handleDecideOttoProposal}
               onCancelSoak={handleCancelOttoSoak}
-              onEvaluateSteadyState={handleEvaluateOttoSteadyState}
+              onEvaluateSteadyState={() => handleEvaluateOttoSteadyState(false)}
               onQueueBuildKitPruneProposal={handleQueueBuildKitPruneProposal}
+              onQueueWshUpgradeProposal={handleQueueWshUpgradeProposal}
+              onApplyBurnInPreset={handleApplyOttoBurnInPreset}
+              lastAutoBurnInSweepAt={lastAutoBurnInSweepAt}
               onAskOtto={openOttoWithContext}
               onNavigateToSettings={() =>
                 navigateTo('settings', { tab: 'security', returnFromCurrent: true })
@@ -5238,6 +5358,18 @@ export const App: React.FC = () => {
               }
               isRebooting={isHostRebooting}
               suricataStatus={ottoStatus?.suricata ?? null}
+              wshUpgradeProposal={
+                ottoProposals.find(
+                  (p) =>
+                    p.actionId === 'wsh_apt_dist_upgrade' &&
+                    p.assetSlug.toLowerCase() === 'wsh' &&
+                    (p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED')
+                ) ?? null
+              }
+              onQueueWshUpgradeInOtto={() => void handleQueueWshUpgradeProposal()}
+              onOpenOttoApprovals={() =>
+                navigateTo('agent', { tab: 'approvals', returnFromCurrent: true })
+              }
               onAskOtto={openOttoWithContext}
               onOpenInBottomConsole={handleOpenInBottomConsole}
               onAbortJob={handleAbortJob}

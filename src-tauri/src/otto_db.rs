@@ -2126,6 +2126,130 @@ impl SreDatabase {
         Ok(())
     }
 
+    /// Reconciles ONLY `asset_slug = 'wsh'` Upgrade Radar items (APT, DietPi OS, Reboot, cloudflared)
+    /// during automatic 5-minute steady-state sweeps without touching per-app npm/Docker radar rows.
+    pub fn reconcile_otto_wsh_radar_items(
+        &self,
+        items: &[OttoUpgradeRadarItemRow],
+        scanned_at: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+        let seen_ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+
+        let existing_wsh: Vec<(String, String, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, snoozed_until
+                 FROM agent_upgrade_radar_items
+                 WHERE asset_slug = 'wsh'
+                   AND category IN ('WSH_APT_SECURITY', 'WSH_APT_STANDARD', 'WSH_DIETPI_OS', 'WSH_REBOOT_REQUIRED')",
+            )?;
+            let rows: Vec<(String, String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        for (id, status, snoozed_until) in &existing_wsh {
+            if !seen_ids.contains(id.as_str()) && status != "RESOLVED" {
+                let _ = conn.execute(
+                    "UPDATE agent_upgrade_radar_items SET status = 'RESOLVED', last_scanned_at = ?1 WHERE id = ?2",
+                    params![scanned_at, id],
+                );
+            } else if status == "SNOOZED" {
+                if let Some(until) = snoozed_until {
+                    if until.as_str() <= now.as_str() {
+                        let _ = conn.execute(
+                            "UPDATE agent_upgrade_radar_items SET status = 'OPEN', snoozed_until = NULL WHERE id = ?1",
+                            params![id],
+                        );
+                    }
+                }
+            }
+        }
+
+        for item in items {
+            let existing: Option<(String, Option<String>, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT status, snoozed_until, staged_proposal_id, created_at FROM agent_upgrade_radar_items WHERE id = ?1",
+                    params![item.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let (final_status, final_snoozed_until, final_staged_id, final_created_at) =
+                match existing {
+                    Some((st, sn, sp, cr)) => {
+                        if st == "SNOOZED"
+                            && sn.as_deref().map(|u| u > now.as_str()).unwrap_or(false)
+                        {
+                            ("SNOOZED".to_string(), sn, sp, cr)
+                        } else {
+                            (item.status.clone(), None, sp, cr)
+                        }
+                    }
+                    None => (
+                        item.status.clone(),
+                        item.snoozed_until.clone(),
+                        item.staged_proposal_id.clone(),
+                        if item.created_at.is_empty() {
+                            now.clone()
+                        } else {
+                            item.created_at.clone()
+                        },
+                    ),
+                };
+
+            conn.execute(
+                "INSERT INTO agent_upgrade_radar_items
+                 (id, asset_slug, asset_name, hosting_target, category, package_name, current_version, target_version,
+                  semver_change, severity, stageable, advisory_summary, evidence_json, status, snoozed_until,
+                  staged_proposal_id, last_scanned_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(id) DO UPDATE SET
+                    asset_slug = excluded.asset_slug,
+                    asset_name = excluded.asset_name,
+                    hosting_target = excluded.hosting_target,
+                    category = excluded.category,
+                    package_name = excluded.package_name,
+                    current_version = excluded.current_version,
+                    target_version = excluded.target_version,
+                    semver_change = excluded.semver_change,
+                    severity = excluded.severity,
+                    stageable = excluded.stageable,
+                    advisory_summary = excluded.advisory_summary,
+                    evidence_json = excluded.evidence_json,
+                    status = excluded.status,
+                    snoozed_until = excluded.snoozed_until,
+                    staged_proposal_id = excluded.staged_proposal_id,
+                    last_scanned_at = excluded.last_scanned_at",
+                params![
+                    item.id,
+                    item.asset_slug,
+                    item.asset_name,
+                    item.hosting_target,
+                    item.category,
+                    item.package_name,
+                    item.current_version,
+                    item.target_version,
+                    item.semver_change,
+                    item.severity,
+                    if item.stageable { 1i64 } else { 0i64 },
+                    scrub_secrets(&item.advisory_summary),
+                    scrub_secrets(&item.evidence_json),
+                    final_status,
+                    final_snoozed_until,
+                    final_staged_id,
+                    scanned_at,
+                    final_created_at
+                ],
+            )?;
+        }
+
+        Ok(())
+    }
+
     pub fn list_otto_upgrade_radar_items(&self, limit: usize) -> Result<Vec<OttoUpgradeRadarItemRow>> {
         let cap = limit.clamp(1, 500) as i64;
         let mut stmt = self.conn().prepare(

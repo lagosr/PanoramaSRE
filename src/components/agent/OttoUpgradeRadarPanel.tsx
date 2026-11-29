@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   OttoContextSeed,
+  OttoProposalRow,
   OttoUpgradeRadarItemRow,
   OttoUpgradeRadarSnapshot,
   WorktreeStagingResult,
@@ -32,6 +33,8 @@ interface OttoUpgradeRadarPanelProps {
   stagingItemId?: string | null;
   killSwitchActive?: boolean;
   lastStagingResult?: WorktreeStagingResult | null;
+  wshUpgradeProposal?: OttoProposalRow | null;
+  onQueueWshUpgrade?: () => void;
   onRunScan: (includeWshApt: boolean) => void;
   onStageItem: (item: OttoUpgradeRadarItemRow) => void;
   onSnoozeItem: (itemId: string, days: number) => void;
@@ -50,6 +53,8 @@ const CATEGORY_LABELS: Record<string, string> = {
   NODE_BASE: 'Node Base Image',
   WSH_APT_SECURITY: 'WSH APT Security',
   WSH_APT_STANDARD: 'WSH APT Standard',
+  WSH_DIETPI_OS: 'DietPi OS Release',
+  WSH_REBOOT_REQUIRED: 'WSH Reboot Required',
   CLOUDFLARED: 'Cloudflare Tunnel',
   SSL_CERT: 'SSL Certificate',
 };
@@ -75,6 +80,8 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   stagingItemId = null,
   killSwitchActive = false,
   lastStagingResult = null,
+  wshUpgradeProposal = null,
+  onQueueWshUpgrade,
   onRunScan,
   onStageItem,
   onSnoozeItem,
@@ -131,7 +138,16 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
       }
       if (
         categoryFilter === 'INFRA' &&
-        !['WSH_APT_SECURITY', 'WSH_APT_STANDARD', 'CLOUDFLARED', 'SSL_CERT', 'SUITE_SYNC', 'NODE_BASE'].includes(
+        ![
+          'WSH_APT_SECURITY',
+          'WSH_APT_STANDARD',
+          'WSH_DIETPI_OS',
+          'WSH_REBOOT_REQUIRED',
+          'CLOUDFLARED',
+          'SSL_CERT',
+          'SUITE_SYNC',
+          'NODE_BASE',
+        ].includes(
           item.category
         )
       ) {
@@ -449,9 +465,50 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                     {group.hostingTarget}
                   </span>
                 </div>
-                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                  {group.rows.length} finding{group.rows.length === 1 ? '' : 's'}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {slug === 'wsh' && wshUpgradeProposal ? (
+                    <button
+                      type="button"
+                      data-testid="radar-wsh-proposal-cta"
+                      onClick={onOpenApprovalQueue}
+                      className={`${
+                        wshUpgradeProposal.status === 'PENDING_APPROVAL' ? 'btn-primary' : 'btn-tonal'
+                      } text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>
+                        {wshUpgradeProposal.status === 'PENDING_APPROVAL'
+                          ? 'Otto Approval Waiting →'
+                          : 'Otto Shadow Logged →'}
+                      </span>
+                    </button>
+                  ) : slug === 'wsh' &&
+                    onQueueWshUpgrade &&
+                    group.rows.some((r) =>
+                      ['WSH_APT_SECURITY', 'WSH_APT_STANDARD', 'WSH_DIETPI_OS', 'WSH_REBOOT_REQUIRED'].includes(
+                        r.category
+                      )
+                    ) ? (
+                    <button
+                      type="button"
+                      data-testid="radar-queue-wsh-upgrade-btn"
+                      disabled={killSwitchActive}
+                      onClick={onQueueWshUpgrade}
+                      className="btn-primary text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                      title={
+                        killSwitchActive
+                          ? 'Global Kill-Switch is active'
+                          : 'Stage an L3 WSH DietPi / APT upgrade proposal in Otto Approval Queue'
+                      }
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Queue L3 WSH Upgrade</span>
+                    </button>
+                  ) : null}
+                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                    {group.rows.length} finding{group.rows.length === 1 ? '' : 's'}
+                  </span>
+                </div>
               </div>
 
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">

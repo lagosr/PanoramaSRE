@@ -2076,6 +2076,22 @@ pub struct EvaluateSteadyStateInput {
     pub buildkit_reclaimable_bytes: Option<u64>,
     pub buildkit_total_bytes: Option<u64>,
     pub ssl_min_days_remaining: Option<i64>,
+    #[serde(default)]
+    pub wsh_apt_upgradable_raw: Option<String>,
+    #[serde(default)]
+    pub wsh_dietpi_version: Option<String>,
+    #[serde(default)]
+    pub wsh_dietpi_update_available: Option<String>,
+    #[serde(default)]
+    pub wsh_reboot_required: Option<bool>,
+    #[serde(default)]
+    pub cloudflared_running_version: Option<String>,
+    #[serde(default)]
+    pub cloudflared_latest_version: Option<String>,
+    #[serde(default)]
+    pub cloudflared_update_available: Option<bool>,
+    #[serde(default)]
+    pub silent_if_clean: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2737,23 +2753,45 @@ pub async fn evaluate_otto_steady_state(
     let mut actions_executed = Vec::new();
     let mut l2_queue: Vec<(String, String, String, String)> = Vec::new();
 
+    let mut wsh_l3_pushover_items: Vec<FormattedBulletItem> = Vec::new();
+    let mut wsh_radar_updated = false;
+    let now_iso = now.to_rfc3339();
+    let silent_if_clean = input.silent_if_clean.unwrap_or(false);
+
     let trace_run_id = {
         let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let state = guard
+            .get_otto_state()
+            .map_err(|e| format!("Failed reading Otto state: {}", e))?;
+
+        if state.kill_switch_active {
+            let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+            return Ok(OttoSteadyStateResult {
+                trace_run_id: String::new(),
+                evaluated_checks: 0,
+                proposals_created: vec![],
+                actions_executed: vec![],
+                summary: "Skipped steady-state sweep (Global Emergency Kill-Switch active)".to_string(),
+            });
+        }
+
         let tid = guard
             .create_otto_trace_run("SCHEDULED", "HEAL", Some("fleet"), None, None)
             .map_err(|e| format!("Failed creating steady-state trace run: {}", e))?;
         let policies = guard.list_otto_policies().unwrap_or_default();
-        let state = guard
-            .get_otto_state()
-            .map_err(|e| format!("Failed reading Otto state: {}", e))?;
         let hourly_l2 = guard.count_recent_l2_executions(3600).unwrap_or(0);
-        let existing_open = guard.list_otto_proposals(100).unwrap_or_default();
+        let existing_open = guard.list_otto_proposals(120).unwrap_or_default();
 
         let has_open_proposal = |action_id: &str, slug: &str| -> bool {
             existing_open.iter().any(|p| {
                 p.action_id == action_id
                     && p.asset_slug.eq_ignore_ascii_case(slug)
-                    && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                    && (matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                        || (p.status == "SNOOZED"
+                            && p.snoozed_until
+                                .as_deref()
+                                .map(|u| u > now_iso.as_str())
+                                .unwrap_or(false)))
             })
         };
 
@@ -3010,27 +3048,247 @@ pub async fn evaluate_otto_steady_state(
             }
         }
 
+        // 4. WSH DietPi APT Packages, DietPi OS Release & Reboot Sensing (Zero extra SSH SYNs — uses cached snapshot)
+        if input.wsh_apt_upgradable_raw.is_some()
+            || input.wsh_dietpi_update_available.is_some()
+            || input.wsh_reboot_required.is_some()
+        {
+            evaluated_checks += 1;
+            let mut wsh_items = crate::otto_upgrade::parse_apt_upgradable_lines(
+                input.wsh_apt_upgradable_raw.as_deref().unwrap_or(""),
+                &now_iso,
+            );
+            wsh_items.extend(crate::otto_upgrade::parse_wsh_os_and_reboot_items(
+                input.wsh_dietpi_version.as_deref().unwrap_or(""),
+                input.wsh_dietpi_update_available.as_deref().unwrap_or(""),
+                input.wsh_reboot_required.unwrap_or(false),
+                &now_iso,
+            ));
+
+            let apt_cnt = wsh_items
+                .iter()
+                .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+                .count();
+            let has_os_upd = wsh_items.iter().any(|i| i.category == "WSH_DIETPI_OS");
+            let reboot_req = input.wsh_reboot_required.unwrap_or(false);
+
+            let _ = guard.reconcile_otto_wsh_radar_items(&wsh_items, &now_iso);
+            wsh_radar_updated = true;
+
+            let _ = guard.append_otto_trace_step(
+                &tid,
+                step_idx,
+                "STAGE0_GATE",
+                &format!(
+                    "WSH DietPi OS & APT check: {} APT pkg(s), DietPi OS update={}, reboot_required={}",
+                    apt_cnt, has_os_upd, reboot_req
+                ),
+                if apt_cnt > 0 || has_os_upd || reboot_req {
+                    "WARN"
+                } else {
+                    "OK"
+                },
+                0,
+                None,
+                Some(
+                    &json!({
+                        "aptUpgradableCount": apt_cnt,
+                        "dietpiOsUpdateAvailable": has_os_upd,
+                        "rebootRequired": reboot_req
+                    })
+                    .to_string(),
+                ),
+            );
+            step_idx += 1;
+
+            if (apt_cnt > 0 || has_os_upd) && !has_open_proposal("wsh_apt_dist_upgrade", "wsh") {
+                let wsh_mode = policies
+                    .iter()
+                    .find(|p| p.action_id == "wsh_apt_dist_upgrade")
+                    .and_then(|p| AutonomyMode::parse(&p.mode))
+                    .unwrap_or(AutonomyMode::L3Approval);
+                if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
+                    &wsh_items,
+                    wsh_mode,
+                    Some(tid.clone()),
+                    &now_iso,
+                ) {
+                    let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                    let title_copy = prop.title.clone();
+                    let rca_copy = prop.rca_summary.clone();
+                    let pid = prop.id.clone();
+                    if guard.insert_otto_proposal(&prop).is_ok() {
+                        proposals_created.push(pid);
+                        if is_l3_pending {
+                            wsh_l3_pushover_items.push(FormattedBulletItem {
+                                label: title_copy,
+                                detail: rca_copy,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Shadow Burn-In Evaluation for Stageable Upgrade Radar Patches (Zero live-repo mutation)
+        {
+            let stage_mode = policies
+                .iter()
+                .find(|p| p.action_id == "stage_worktree_patch")
+                .and_then(|p| AutonomyMode::parse(&p.mode))
+                .unwrap_or(AutonomyMode::Shadow);
+            let open_radar = guard.list_otto_upgrade_radar_items(200).unwrap_or_default();
+            let stageable_open: Vec<_> = open_radar
+                .into_iter()
+                .filter(|i| i.stageable && i.status == "OPEN")
+                .collect();
+            evaluated_checks += 1;
+            let _ = guard.append_otto_trace_step(
+                &tid,
+                step_idx,
+                "STAGE0_GATE",
+                &format!(
+                    "Upgrade Radar stageable patch check: {} stageable item(s) (policy={:?})",
+                    stageable_open.len(),
+                    stage_mode
+                ),
+                "OK",
+                0,
+                None,
+                Some(
+                    &json!({
+                        "stageableOpenCount": stageable_open.len(),
+                        "policyMode": stage_mode.as_str()
+                    })
+                    .to_string(),
+                ),
+            );
+            let _ = step_idx;
+
+            if stage_mode == AutonomyMode::Shadow && !stageable_open.is_empty() {
+                let mut grouped: std::collections::BTreeMap<String, Vec<crate::otto_db::OttoUpgradeRadarItemRow>> =
+                    std::collections::BTreeMap::new();
+                for item in stageable_open {
+                    grouped.entry(item.asset_slug.clone()).or_default().push(item);
+                }
+                for (slug, rows) in grouped {
+                    if has_open_proposal("stage_worktree_patch", &slug) {
+                        continue;
+                    }
+                    let first = &rows[0];
+                    let pkg_list: Vec<String> = rows
+                        .iter()
+                        .take(5)
+                        .map(|r| {
+                            format!(
+                                "{} ({} -> {})",
+                                r.package_name,
+                                r.current_version.as_deref().unwrap_or("?"),
+                                r.target_version.as_deref().unwrap_or("patch")
+                            )
+                        })
+                        .collect();
+                    let pid = format!("prop-shadow-wt-{}", &Uuid::new_v4().to_string()[..10]);
+                    let _ = guard.insert_otto_proposal(&OttoProposalRow {
+                        id: pid.clone(),
+                        trace_run_id: Some(tid.clone()),
+                        domain: "UPGRADE".to_string(),
+                        classification: "UPGRADE".to_string(),
+                        asset_slug: slug.clone(),
+                        asset_tier: AssetTier::Tier1ChildApp.as_str().to_string(),
+                        action_id: "stage_worktree_patch".to_string(),
+                        params_json: json!({
+                            "appSlug": slug,
+                            "radarItemId": first.id,
+                            "packageName": first.package_name,
+                            "currentVersion": first.current_version,
+                            "targetVersion": first.target_version,
+                            "candidateCount": rows.len()
+                        })
+                        .to_string(),
+                        title: format!(
+                            "[Shadow Burn-In] Would Stage Isolated Worktree Patch for {} ({})",
+                            first.asset_name,
+                            first.package_name
+                        ),
+                        severity: first.severity.clone(),
+                        confidence: 0.92,
+                        rca_summary: format!(
+                            "Shadow Burn-In: Otto detected {} stageable PATCH/CVE candidate(s) for {} ({}) and would verify inside an isolated %LOCALAPPDATA% Git worktree (--ignore-scripts, tsc, vitest, -VerifyLocal) if promoted out of Shadow mode.",
+                            rows.len(),
+                            first.asset_name,
+                            pkg_list.join(", ")
+                        ),
+                        evidence_json: json!({ "candidates": pkg_list }).to_string(),
+                        diff_preview: Some(pkg_list.iter().map(|p| format!("+ {}", p)).collect::<Vec<_>>().join("\n")),
+                        rollback_plan_json: Some(json!({ "note": "Isolated worktree staging never mutates live repository." }).to_string()),
+                        blast_radius_flags_json: json!(["SHADOW_BURN_IN", "ISOLATED_WORKTREE_ONLY"]).to_string(),
+                        status: "SHADOW_LOGGED".to_string(),
+                        snoozed_until: None,
+                        created_at: now_iso.clone(),
+                        decided_at: None,
+                        executed_at: None,
+                        verification_result_json: None,
+                    });
+                    proposals_created.push(pid);
+                }
+            }
+        }
+
         let summary = format!(
             "Steady-state sweep completed ({} checks, {} proposals staged, {} L2 actions queued)",
             evaluated_checks,
             proposals_created.len(),
             l2_queue.len()
         );
-        let _ = guard.complete_otto_trace_run(
-            &tid,
-            "COMPLETED",
-            None,
-            None,
-            0,
-            0,
-            0,
-            started.elapsed().as_millis() as i64,
-            &summary,
-            None,
-        );
+
+        let effective_tid = if silent_if_clean && proposals_created.is_empty() && l2_queue.is_empty() {
+            // Keep trace ledger high-signal: remove no-op background ticks when everything is nominal
+            let _ = guard.conn().execute(
+                "DELETE FROM agent_trace_steps WHERE trace_run_id = ?1",
+                rusqlite::params![&tid],
+            );
+            let _ = guard.conn().execute(
+                "DELETE FROM agent_trace_runs WHERE id = ?1",
+                rusqlite::params![&tid],
+            );
+            String::new()
+        } else {
+            let _ = guard.complete_otto_trace_run(
+                &tid,
+                "COMPLETED",
+                None,
+                None,
+                0,
+                0,
+                0,
+                started.elapsed().as_millis() as i64,
+                &summary,
+                None,
+            );
+            tid
+        };
         let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
-        tid
+        effective_tid
     };
+
+    if !wsh_l3_pushover_items.is_empty() {
+        maybe_notify_otto_event(
+            db.inner(),
+            OttoPushoverCategory::L3ApprovalRequired,
+            "Otto AI SRE • WSH DietPi Update Ready for L3 Approval",
+            "Pending DietPi / APT Updates on wsh.panoramadr.com:",
+            &wsh_l3_pushover_items,
+        )
+        .await;
+    }
+
+    if !proposals_created.is_empty() || wsh_radar_updated {
+        let _ = app.emit(
+            "sre://agent-upgrade-radar-updated",
+            json!({ "proposalsCreated": proposals_created.len(), "wshUpdated": wsh_radar_updated }),
+        );
+    }
 
     for (action_id, slug, params_json, tid) in l2_queue {
         let db_arc = Arc::clone(db.inner());
@@ -4838,6 +5096,137 @@ pub fn resolve_otto_handoff_packet(
         .map_err(|e| format!("Failed to update handoff status: {}", e))?;
     let _ = app.emit("sre://agent-handoffs-updated", json!({ "id": id, "status": next_status }));
     Ok(ok)
+}
+
+#[tauri::command]
+pub async fn queue_otto_wsh_upgrade_proposal(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    force_l3_approval: Option<bool>,
+) -> Result<OttoProposalRow, String> {
+    let now_iso = Utc::now().to_rfc3339();
+    // Pull cached WSH snapshot (zero extra SSH SYN if recently synced)
+    let snap = crate::commands::dietpi_ops::fetch_wsh_snapshot(None, None, Some(false)).await?;
+    let mut wsh_items = crate::otto_upgrade::parse_apt_upgradable_lines(&snap.apt_upgradable_raw, &now_iso);
+    wsh_items.extend(crate::otto_upgrade::parse_wsh_os_and_reboot_items(
+        &snap.dietpi_version,
+        &snap.dietpi_update_available,
+        snap.reboot_required,
+        &now_iso,
+    ));
+
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let _ = guard.reconcile_otto_wsh_radar_items(&wsh_items, &now_iso);
+
+    // Return existing active proposal if one is already pending/shadowed
+    let existing = guard.list_otto_proposals(100).unwrap_or_default();
+    if let Some(found) = existing.into_iter().find(|p| {
+        p.action_id == "wsh_apt_dist_upgrade"
+            && p.asset_slug.eq_ignore_ascii_case("wsh")
+            && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+    }) {
+        return Ok(found);
+    }
+
+    let configured_mode = if force_l3_approval.unwrap_or(true) {
+        AutonomyMode::L3Approval
+    } else {
+        guard
+            .list_otto_policies()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.action_id == "wsh_apt_dist_upgrade")
+                    .and_then(|p| AutonomyMode::parse(&p.mode))
+            })
+            .unwrap_or(AutonomyMode::L3Approval)
+    };
+
+    let trace_id = guard
+        .create_otto_trace_run("MANUAL", "UPGRADE", Some("wsh"), None, None)
+        .ok();
+    let prop = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
+        &wsh_items,
+        configured_mode,
+        trace_id.clone(),
+        &now_iso,
+    )
+    .ok_or_else(|| "No pending DietPi APT or OS updates detected on wsh.panoramadr.com.".to_string())?;
+
+    guard
+        .insert_otto_proposal(&prop)
+        .map_err(|e| format!("Failed inserting WSH upgrade proposal: {}", e))?;
+
+    if let Some(ref tid) = trace_id {
+        let _ = guard.complete_otto_trace_run(
+            tid,
+            "COMPLETED",
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            &format!("Queued WSH DietPi Upgrade proposal ({})", prop.status),
+            None,
+        );
+    }
+    let _ = guard.append_otto_audit(
+        "WSH_UPGRADE_PROPOSED",
+        Some("wsh_apt_dist_upgrade"),
+        Some("wsh"),
+        &prop.status,
+        &prop.title,
+        trace_id.as_deref(),
+    );
+    let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+    drop(guard);
+
+    let _ = app.emit("sre://agent-upgrade-radar-updated", &prop);
+    Ok(prop)
+}
+
+#[tauri::command]
+pub fn set_otto_burn_in_preset(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    preset: String,
+) -> Result<Vec<OttoPolicyRow>, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let catalog = crate::otto_policy::compiled_action_catalog();
+    let is_full_shadow = preset.eq_ignore_ascii_case("full_shadow")
+        || preset.eq_ignore_ascii_case("burn_in");
+
+    for spec in &catalog {
+        if spec.action_id == "create_bug_handoff" {
+            continue; // Zero-mutation diagnostic handoff stays active
+        }
+        let target_mode = if is_full_shadow {
+            "SHADOW"
+        } else {
+            spec.default_mode.as_str()
+        };
+        let _ = guard.update_otto_policy_mode(spec.action_id, target_mode);
+    }
+
+    let _ = guard.append_otto_audit(
+        "BURN_IN_PRESET_APPLIED",
+        None,
+        Some("fleet"),
+        "OK",
+        if is_full_shadow {
+            "Applied 100% Shadow Burn-In preset across all operational Otto policies (zero execution; dry-run logging only)"
+        } else {
+            "Restored Standard Hybrid preset (L2-capable rules in SHADOW burn-in, L3-only rules in Desktop L3 Approval)"
+        },
+        None,
+    );
+    let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+    guard
+        .list_otto_policies()
+        .map_err(|e| format!("Failed listing updated Otto policies: {}", e))
 }
 
 // ============================================================================
