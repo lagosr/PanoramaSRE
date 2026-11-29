@@ -610,4 +610,31 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
       server.close();
     }
   });
+
+  it('advertises MCP resources and prompts for Otto inbound handoffs', async () => {
+    const initRes = (await handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'initialize',
+    })) as { result: { capabilities: Record<string, unknown> } };
+    expect(initRes.result.capabilities).toHaveProperty('tools');
+    expect(initRes.result.capabilities).toHaveProperty('resources');
+    expect(initRes.result.capabilities).toHaveProperty('prompts');
+
+    const resList = (await handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 102,
+      method: 'resources/list',
+    })) as { result: { resources: Array<{ uri: string }> } };
+    const uris = resList.result.resources.map((r) => r.uri);
+    expect(uris).toContain('panoramasre://handoffs/open');
+    expect(uris).toContain('panoramasre://agent/status');
+
+    const promptList = (await handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 103,
+      method: 'prompts/list',
+    })) as { result: { prompts: Array<{ name: string }> } };
+    expect(promptList.result.prompts.map((p) => p.name)).toContain('otto_handoff');
+  });
 });

@@ -59,6 +59,32 @@ const CATEGORY_LABELS: Record<string, string> = {
   SSL_CERT: 'SSL Certificate',
 };
 
+type DependencyOwnership = 'direct_prod' | 'direct_dev' | 'transitive_upstream' | null;
+
+function parseItemOwnership(item: OttoUpgradeRadarItemRow): DependencyOwnership {
+  if (!['NPM_CVE', 'NPM_PATCH', 'NPM_MINOR_MAJOR'].includes(item.category)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(item.evidenceJson || '{}') as {
+      ownership?: string;
+      isDirect?: boolean;
+    };
+    if (
+      parsed.ownership === 'direct_prod' ||
+      parsed.ownership === 'direct_dev' ||
+      parsed.ownership === 'transitive_upstream'
+    ) {
+      return parsed.ownership;
+    }
+    if (parsed.isDirect === false) return 'transitive_upstream';
+    if (parsed.isDirect === true) return 'direct_prod';
+  } catch {
+    // ignore malformed evidence json
+  }
+  return 'direct_prod';
+}
+
 function severityVariant(sev: string): 'danger' | 'warning' | 'info' | 'neutral' {
   switch (sev.toUpperCase()) {
     case 'CRITICAL':
@@ -116,8 +142,9 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   const categoryOptions = useMemo(
     () => [
       { value: 'ALL', label: 'All Categories' },
-      { value: 'STAGEABLE', label: 'Stageable Patches & CVEs' },
-      { value: 'REPORT_ONLY', label: 'Report-Only Minor / Major' },
+      { value: 'DIRECT_PROD', label: 'Direct Prod Dependencies & CVEs' },
+      { value: 'STAGEABLE', label: 'Stageable Direct Patches & CVEs' },
+      { value: 'REPORT_ONLY', label: 'Report-Only Minor / Major & Upstream' },
       { value: 'INFRA', label: 'WSH APT, Tunnel, SSL & Sync' },
     ],
     []
@@ -129,6 +156,7 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
       if (statusFilter === 'staged' && item.status !== 'STAGED') return false;
       if (statusFilter === 'snoozed' && item.status !== 'SNOOZED') return false;
       if (assetFilter !== 'ALL' && item.assetSlug !== assetFilter) return false;
+      if (categoryFilter === 'DIRECT_PROD' && parseItemOwnership(item) !== 'direct_prod') return false;
       if (categoryFilter === 'STAGEABLE' && !item.stageable) return false;
       if (
         categoryFilter === 'REPORT_ONLY' &&
@@ -226,7 +254,7 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Scans discovered apps, <code className="font-mono">Sync-SuitePackages</code>, WSH APT, <code className="font-mono">cloudflared</code>, and SSL certs. Patch/CVE candidates verify inside <code className="font-mono">%LOCALAPPDATA%</code> worktrees (<code className="font-mono">--ignore-scripts</code> + <code className="font-mono">-VerifyLocal</code>) without touching live repos; Minor/Major bumps stay Report-Only.
+              Scans production runtime CVEs (<code className="font-mono">npm audit --omit=dev</code>), direct <code className="font-mono">package.json</code> dependencies, <code className="font-mono">Sync-SuitePackages</code>, WSH APT/DietPi OS, <code className="font-mono">cloudflared</code>, and SSL certs. Only directly owned patch/CVE upgrades stage inside <code className="font-mono">%LOCALAPPDATA%</code> worktrees; upstream third-party libraries and Minor/Major bumps stay Report-Only.
             </p>
           </div>
 
@@ -539,6 +567,45 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
                             {CATEGORY_LABELS[item.category] ?? item.category}
                           </span>
+
+                          {(() => {
+                            const ownership = parseItemOwnership(item);
+                            if (ownership === 'direct_prod') {
+                              return (
+                                <span
+                                  data-testid={`ownership-badge-${item.id}`}
+                                  className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35"
+                                  title="Directly declared in package.json dependencies (ships in production)"
+                                >
+                                  Direct (Prod)
+                                </span>
+                              );
+                            }
+                            if (ownership === 'direct_dev') {
+                              return (
+                                <span
+                                  data-testid={`ownership-badge-${item.id}`}
+                                  className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                                  title="Directly declared in package.json devDependencies (build/test tooling only)"
+                                >
+                                  Direct (Dev)
+                                </span>
+                              );
+                            }
+                            if (ownership === 'transitive_upstream') {
+                              return (
+                                <span
+                                  data-testid={`ownership-badge-${item.id}`}
+                                  className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35"
+                                  title="Third-party transitive dependency not directly in package.json — Report-Only"
+                                >
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Upstream Library (Report-Only)
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
 
                           {item.status === 'STAGED' ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35">

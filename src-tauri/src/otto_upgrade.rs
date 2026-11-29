@@ -19,7 +19,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -631,6 +631,359 @@ fn run_readonly_cmd_capture(
     Some((code, stdout, stderr))
 }
 
+/// Parses a workspace `package.json` into direct production (`dependencies`) and direct
+/// development (`devDependencies`) package name sets so Upgrade Radar only marks packages the
+/// operator directly owns as stageable and clearly separates third-party upstream transitive libs.
+pub fn parse_direct_package_manifest_deps(pkg_json_str: &str) -> (HashSet<String>, HashSet<String>) {
+    let mut direct_prod = HashSet::new();
+    let mut direct_dev = HashSet::new();
+    if let Ok(val) = serde_json::from_str::<Value>(pkg_json_str) {
+        if let Some(deps) = val.get("dependencies").and_then(|v| v.as_object()) {
+            for k in deps.keys() {
+                direct_prod.insert(k.clone());
+            }
+        }
+        if let Some(dev_deps) = val.get("devDependencies").and_then(|v| v.as_object()) {
+            for k in dev_deps.keys() {
+                direct_dev.insert(k.clone());
+            }
+        }
+    }
+    (direct_prod, direct_dev)
+}
+
+/// Parses `npm audit --omit=dev --json` into high-signal production CVE radar rows:
+/// - Excludes dev-only dependencies (e.g. `eslint-config-next` -> `@typescript-eslint/*` -> `minimatch`)
+///   that never ship into production Docker images.
+/// - Drops transitive propagation ripple nodes (`isDirect == false` with zero root advisory objects in `via`).
+/// - Strictly restricts `stageable = true` to packages directly declared in `package.json` with a
+///   non-breaking fix available; root transitive upstream prod advisories stay Report-Only.
+pub fn parse_prod_npm_audit_json(
+    stdout: &str,
+    slug: &str,
+    name: &str,
+    hosting_target: &str,
+    direct_prod: &HashSet<String>,
+    direct_dev: &HashSet<String>,
+    scanned_at: &str,
+) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    let Ok(parsed) = serde_json::from_str::<Value>(stdout) else {
+        return items;
+    };
+    let Some(vulns) = parsed.get("vulnerabilities").and_then(|v| v.as_object()) else {
+        return items;
+    };
+
+    for (pkg_name, vuln_val) in vulns {
+        let sev_raw = vuln_val
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("low")
+            .to_uppercase();
+        let severity = match sev_raw.as_str() {
+            "CRITICAL" => "CRITICAL",
+            "HIGH" => "HIGH",
+            "MODERATE" => "MEDIUM",
+            _ => "LOW",
+        };
+        if severity == "LOW" {
+            continue;
+        }
+
+        let via_arr = vuln_val
+            .get("via")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let advisory_objs: Vec<&Value> = via_arr.iter().filter(|v| v.is_object()).collect();
+        let is_direct_manifest = direct_prod.contains(pkg_name) || direct_dev.contains(pkg_name);
+        let is_direct_audit = vuln_val
+            .get("isDirect")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_direct = is_direct_manifest || is_direct_audit;
+
+        // Drop transitive ripple-only entries (e.g. parent chain pointers with no advisory of their own)
+        if !is_direct_manifest && advisory_objs.is_empty() {
+            continue;
+        }
+
+        let ownership = if direct_prod.contains(pkg_name) {
+            "direct_prod"
+        } else if direct_dev.contains(pkg_name) {
+            "direct_dev"
+        } else {
+            "transitive_upstream"
+        };
+
+        let fix_available = vuln_val.get("fixAvailable");
+        let (has_fix, is_major_breaking, fix_ver) = match fix_available {
+            Some(Value::Bool(true)) => (true, false, None),
+            Some(Value::Object(obj)) => {
+                let is_major = obj
+                    .get("isSemVerMajor")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ver = obj
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                (true, is_major, ver)
+            }
+            _ => (false, true, None),
+        };
+
+        let range = vuln_val
+            .get("range")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let advisory_title = advisory_objs
+            .first()
+            .and_then(|o| o.get("title"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let advisory_url = advisory_objs
+            .first()
+            .and_then(|o| o.get("url"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string());
+        let pulled_in_by: Vec<String> = vuln_val
+            .get("effects")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // ONLY direct packages in package.json with a non-breaking fix are stageable!
+        // Upstream third-party transitive dependencies are strictly Report-Only.
+        let stageable = ownership != "transitive_upstream"
+            && has_fix
+            && !is_major_breaking
+            && hosting_target != "cloudflare-pages";
+        let semver_change = if !has_fix {
+            "UPSTREAM"
+        } else if is_major_breaking {
+            "MAJOR"
+        } else {
+            "PATCH"
+        };
+
+        let title_suffix = advisory_title
+            .as_deref()
+            .map(|t| format!(": {}", t))
+            .unwrap_or_default();
+
+        let advisory_summary = if ownership == "transitive_upstream" {
+            let parent_note = if pulled_in_by.is_empty() {
+                "third-party transitive dependency not directly in package.json".to_string()
+            } else {
+                format!(
+                    "third-party transitive dependency pulled in by {} — not directly in package.json",
+                    pulled_in_by.join(", ")
+                )
+            };
+            format!(
+                "{} upstream prod CVE in '{}' ({}){}. Report-Only until upstream releases a compatible update.",
+                severity, pkg_name, parent_note, title_suffix
+            )
+        } else if !has_fix {
+            format!(
+                "{} prod CVE in direct dependency '{}'{} — no upstream fix published yet (Report-Only).",
+                severity, pkg_name, title_suffix
+            )
+        } else if is_major_breaking {
+            format!(
+                "{} prod CVE in direct dependency '{}'{} — requires Major upgrade{} (Report-Only; requires your approval).",
+                severity,
+                pkg_name,
+                title_suffix,
+                fix_ver
+                    .as_deref()
+                    .map(|v| format!(" to {}", v))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "{} prod CVE in direct dependency '{}'{} — non-breaking fix eligible for isolated worktree verification.",
+                severity, pkg_name, title_suffix
+            )
+        };
+
+        items.push(OttoUpgradeRadarItemRow {
+            id: format!("app:{}:cve:{}", slug, pkg_name),
+            asset_slug: slug.to_string(),
+            asset_name: name.to_string(),
+            hosting_target: hosting_target.to_string(),
+            category: "NPM_CVE".to_string(),
+            package_name: pkg_name.clone(),
+            current_version: range.clone(),
+            target_version: fix_ver.clone(),
+            semver_change: semver_change.to_string(),
+            severity: severity.to_string(),
+            stageable,
+            advisory_summary,
+            evidence_json: json!({
+                "source": "npm audit --omit=dev --json",
+                "ownership": ownership,
+                "isDirect": is_direct,
+                "hasFix": has_fix,
+                "isSemVerMajor": is_major_breaking,
+                "range": range,
+                "fixVersion": fix_ver,
+                "advisoryTitle": advisory_title,
+                "advisoryUrl": advisory_url,
+                "pulledInBy": pulled_in_by
+            })
+            .to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        });
+    }
+
+    items
+}
+
+/// Parses `npm outdated --json` strictly for direct dependencies declared in `package.json`,
+/// labeling `direct_prod` (`dependencies`) vs `direct_dev` (`devDependencies`).
+pub fn parse_direct_npm_outdated_json(
+    stdout: &str,
+    slug: &str,
+    name: &str,
+    hosting_target: &str,
+    direct_prod: &HashSet<String>,
+    direct_dev: &HashSet<String>,
+    scanned_at: &str,
+) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    let Ok(parsed) = serde_json::from_str::<Value>(stdout) else {
+        return items;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return items;
+    };
+
+    for (pkg_name, info) in obj {
+        // Skip private GitHub-pinned internal suite packages handled by Sync-SuitePackages
+        if pkg_name.starts_with("@panorama/") || pkg_name.starts_with("@lagosr/") {
+            continue;
+        }
+        // Strictly ignore any package not directly declared in package.json
+        let ownership = if direct_prod.contains(pkg_name) {
+            "direct_prod"
+        } else if direct_dev.contains(pkg_name) {
+            "direct_dev"
+        } else {
+            continue;
+        };
+
+        let current = info
+            .get("current")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let wanted = info
+            .get("wanted")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let latest = info
+            .get("latest")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if current.is_empty() || latest.is_empty() || current == latest {
+            continue;
+        }
+
+        // Prefer patch-safe `wanted` if `wanted` is a pure PATCH over `current`, else classify `latest`
+        let (target_ver, semver_change, patch_safe) =
+            if !wanted.is_empty() && wanted != current {
+                let (wc, ws_ok) = classify_semver_change(&current, &wanted);
+                if ws_ok {
+                    (wanted.clone(), wc, true)
+                } else {
+                    let (lc, ls_ok) = classify_semver_change(&current, &latest);
+                    (latest.clone(), lc, ls_ok)
+                }
+            } else {
+                let (lc, ls_ok) = classify_semver_change(&current, &latest);
+                (latest.clone(), lc, ls_ok)
+            };
+
+        let stageable = patch_safe && hosting_target != "cloudflare-pages";
+        let category = if patch_safe {
+            "NPM_PATCH"
+        } else {
+            "NPM_MINOR_MAJOR"
+        };
+        let severity = if patch_safe { "LOW" } else { "INFO" };
+        let scope_label = if ownership == "direct_prod" {
+            "direct prod dependency"
+        } else {
+            "direct dev dependency"
+        };
+        let summary = if stageable {
+            format!(
+                "Safe patch release available for {} {} ({} -> {}). Eligible for isolated worktree staging.",
+                scope_label, pkg_name, current, target_ver
+            )
+        } else if patch_safe {
+            format!(
+                "Safe patch release available for {} {} ({} -> {}).",
+                scope_label, pkg_name, current, target_ver
+            )
+        } else {
+            format!(
+                "{} update available for {} {} ({} -> {}). Report-Only under SemVer Major/Minor Lock.",
+                semver_change, scope_label, pkg_name, current, target_ver
+            )
+        };
+
+        items.push(OttoUpgradeRadarItemRow {
+            id: format!("app:{}:npm:{}", slug, pkg_name),
+            asset_slug: slug.to_string(),
+            asset_name: name.to_string(),
+            hosting_target: hosting_target.to_string(),
+            category: category.to_string(),
+            package_name: pkg_name.clone(),
+            current_version: Some(current.clone()),
+            target_version: Some(target_ver.clone()),
+            semver_change: semver_change.to_string(),
+            severity: severity.to_string(),
+            stageable,
+            advisory_summary: summary,
+            evidence_json: json!({
+                "source": "npm outdated --json",
+                "ownership": ownership,
+                "isDirect": true,
+                "current": current,
+                "wanted": wanted,
+                "latest": latest
+            })
+            .to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        });
+    }
+
+    items
+}
+
 fn scan_app_npm_and_dockerfile(app: &DiscoveredAppDto, scanned_at: &str) -> Vec<OttoUpgradeRadarItemRow> {
     let mut items = Vec::new();
     let ws = PathBuf::from(&app.workspace_path);
@@ -666,6 +1019,7 @@ fn scan_app_npm_and_dockerfile(app: &DiscoveredAppDto, scanned_at: &str) -> Vec<
                         trimmed
                     ),
                     evidence_json: json!({
+                        "ownership": "direct_prod",
                         "dockerfile": dockerfile_path.to_string_lossy(),
                         "fromLine": trimmed
                     })
@@ -681,201 +1035,41 @@ fn scan_app_npm_and_dockerfile(app: &DiscoveredAppDto, scanned_at: &str) -> Vec<
         }
     }
 
-    if !pkg_json_path.exists() {
+    let Ok(pkg_raw) = fs::read_to_string(&pkg_json_path) else {
         return items;
-    }
-
+    };
+    let (direct_prod, direct_dev) = parse_direct_package_manifest_deps(&pkg_raw);
     let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
-    // 2. Read-only `npm audit --json`
+    // 2. Read-only production-only `npm audit --omit=dev --json`
+    // Eliminates dev-only linter ripple noise (e.g. eslint-config-next -> @typescript-eslint/* -> minimatch)
     if let Some((_code, stdout, _stderr)) =
-        run_readonly_cmd_capture(npm_bin, &["audit", "--json"], Some(&ws))
+        run_readonly_cmd_capture(npm_bin, &["audit", "--omit=dev", "--json"], Some(&ws))
     {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
-            if let Some(vulns) = parsed.get("vulnerabilities").and_then(|v| v.as_object()) {
-                for (pkg_name, vuln_val) in vulns {
-                    let sev_raw = vuln_val
-                        .get("severity")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("low")
-                        .to_uppercase();
-                    let severity = match sev_raw.as_str() {
-                        "CRITICAL" => "CRITICAL",
-                        "HIGH" => "HIGH",
-                        "MODERATE" => "MEDIUM",
-                        _ => "LOW",
-                    };
-                    if severity == "LOW" {
-                        continue; // Focus radar on Moderate+ CVEs to stay high-signal
-                    }
-
-                    let fix_available = vuln_val.get("fixAvailable");
-                    let (is_major_breaking, fix_ver) = match fix_available {
-                        Some(Value::Bool(true)) => (false, None),
-                        Some(Value::Object(obj)) => {
-                            let is_major = obj
-                                .get("isSemVerMajor")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let ver = obj
-                                .get("version")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                            (is_major, ver)
-                        }
-                        _ => (true, None),
-                    };
-
-                    let range = vuln_val
-                        .get("range")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let is_direct = vuln_val
-                        .get("isDirect")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-
-                    // Only direct or non-breaking patch CVE fixes are stageable under SemVer lock
-                    let stageable = !is_major_breaking && hosting_target != "cloudflare-pages";
-                    let semver_change = if is_major_breaking { "MAJOR" } else { "PATCH" };
-
-                    items.push(OttoUpgradeRadarItemRow {
-                        id: format!("app:{}:cve:{}", slug, pkg_name),
-                        asset_slug: slug.clone(),
-                        asset_name: name.clone(),
-                        hosting_target: hosting_target.clone(),
-                        category: "NPM_CVE".to_string(),
-                        package_name: pkg_name.clone(),
-                        current_version: range.clone(),
-                        target_version: fix_ver.clone(),
-                        semver_change: semver_change.to_string(),
-                        severity: severity.to_string(),
-                        stageable,
-                        advisory_summary: format!(
-                            "{} npm advisory in '{}' ({}){}",
-                            severity,
-                            pkg_name,
-                            if is_direct { "direct" } else { "transitive" },
-                            if is_major_breaking {
-                                " — requires Major upgrade (Report-Only)."
-                            } else {
-                                " — non-breaking patch fix eligible for isolated worktree verification."
-                            }
-                        ),
-                        evidence_json: json!({
-                            "source": "npm audit --json",
-                            "isDirect": is_direct,
-                            "isSemVerMajor": is_major_breaking,
-                            "range": range,
-                            "fixVersion": fix_ver
-                        })
-                        .to_string(),
-                        status: "OPEN".to_string(),
-                        snoozed_until: None,
-                        staged_proposal_id: None,
-                        last_scanned_at: scanned_at.to_string(),
-                        created_at: scanned_at.to_string(),
-                    });
-                }
-            }
-        }
+        items.extend(parse_prod_npm_audit_json(
+            &stdout,
+            &slug,
+            &name,
+            &hosting_target,
+            &direct_prod,
+            &direct_dev,
+            scanned_at,
+        ));
     }
 
-    // 3. Read-only `npm outdated --json`
+    // 3. Read-only `npm outdated --json` filtered strictly to direct package.json dependencies
     if let Some((_code, stdout, _stderr)) =
         run_readonly_cmd_capture(npm_bin, &["outdated", "--json"], Some(&ws))
     {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
-            if let Some(obj) = parsed.as_object() {
-                for (pkg_name, info) in obj {
-                    // Skip private GitHub-pinned internal suite packages handled by Sync-SuitePackages
-                    if pkg_name.starts_with("@panorama/") || pkg_name.starts_with("@lagosr/") {
-                        continue;
-                    }
-                    let current = info
-                        .get("current")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let wanted = info
-                        .get("wanted")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let latest = info
-                        .get("latest")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if current.is_empty() || latest.is_empty() || current == latest {
-                        continue;
-                    }
-
-                    // Prefer patch-safe `wanted` if `wanted` is a pure PATCH over `current`, else classify `latest`
-                    let (target_ver, semver_change, stageable) =
-                        if !wanted.is_empty() && wanted != current {
-                            let (wc, ws_ok) = classify_semver_change(&current, &wanted);
-                            if ws_ok {
-                                (wanted.clone(), wc, true)
-                            } else {
-                                let (lc, ls_ok) = classify_semver_change(&current, &latest);
-                                (latest.clone(), lc, ls_ok)
-                            }
-                        } else {
-                            let (lc, ls_ok) = classify_semver_change(&current, &latest);
-                            (latest.clone(), lc, ls_ok)
-                        };
-
-                    let category = if stageable {
-                        "NPM_PATCH"
-                    } else {
-                        "NPM_MINOR_MAJOR"
-                    };
-                    let severity = if stageable { "LOW" } else { "INFO" };
-                    let summary = if stageable {
-                        format!(
-                            "Safe patch release available for {} ({} -> {}). Eligible for isolated worktree staging.",
-                            pkg_name, current, target_ver
-                        )
-                    } else {
-                        format!(
-                            "{} update available for {} ({} -> {}). Report-Only under SemVer Major/Minor Lock.",
-                            semver_change, pkg_name, current, target_ver
-                        )
-                    };
-
-                    items.push(OttoUpgradeRadarItemRow {
-                        id: format!("app:{}:npm:{}", slug, pkg_name),
-                        asset_slug: slug.clone(),
-                        asset_name: name.clone(),
-                        hosting_target: hosting_target.clone(),
-                        category: category.to_string(),
-                        package_name: pkg_name.clone(),
-                        current_version: Some(current.clone()),
-                        target_version: Some(target_ver.clone()),
-                        semver_change: semver_change.to_string(),
-                        severity: severity.to_string(),
-                        stageable,
-                        advisory_summary: summary,
-                        evidence_json: json!({
-                            "source": "npm outdated --json",
-                            "current": current,
-                            "wanted": wanted,
-                            "latest": latest
-                        })
-                        .to_string(),
-                        status: "OPEN".to_string(),
-                        snoozed_until: None,
-                        staged_proposal_id: None,
-                        last_scanned_at: scanned_at.to_string(),
-                        created_at: scanned_at.to_string(),
-                    });
-                }
-            }
-        }
+        items.extend(parse_direct_npm_outdated_json(
+            &stdout,
+            &slug,
+            &name,
+            &hosting_target,
+            &direct_prod,
+            &direct_dev,
+            scanned_at,
+        ));
     }
 
     items
@@ -1570,6 +1764,7 @@ pub async fn run_full_upgrade_radar_scan(
 
     if let Ok(guard) = db.lock() {
         let _ = guard.reconcile_otto_upgrade_radar_items(&collected_items, &scanned_at);
+        let _ = guard.supersede_stale_worktree_shadow_proposals();
 
         // Automatically stage deduplicated WSH APT/DietPi proposal (SHADOW_LOGGED or PENDING_APPROVAL per policy)
         let existing_proposals = guard.list_otto_proposals(100).unwrap_or_default();

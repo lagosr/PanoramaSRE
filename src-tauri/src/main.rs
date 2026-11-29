@@ -5819,4 +5819,190 @@ mod tests {
         assert!(remote_cmd.contains("dist-upgrade"));
         assert!(remote_cmd.contains("/var/run/reboot-required"));
     }
+
+    #[test]
+    fn test_phase4_direct_ownership_audit_and_handoff_dedup() {
+        use panorama_sre_lib::db::SreDatabase;
+        use panorama_sre_lib::otto_db::{OttoHandoffPacketRow, OttoProposalRow, OttoUpgradeRadarItemRow};
+        use panorama_sre_lib::otto_upgrade::{
+            parse_direct_npm_outdated_json, parse_direct_package_manifest_deps,
+            parse_prod_npm_audit_json,
+        };
+
+        let pkg_json = r#"{
+            "dependencies": { "next": "16.4.5", "pdfjs-dist": "6.1.0", "sharp": "0.34.5" },
+            "devDependencies": { "@types/react": "19.3.0", "eslint-config-next": "16.3.0" }
+        }"#;
+        let (direct_prod, direct_dev) = parse_direct_package_manifest_deps(pkg_json);
+        assert!(direct_prod.contains("next"));
+        assert!(direct_prod.contains("pdfjs-dist"));
+        assert!(direct_dev.contains("@types/react"));
+        assert!(!direct_prod.contains("@typescript-eslint/eslint-plugin"));
+
+        let audit_json = r#"{
+            "vulnerabilities": {
+                "@typescript-eslint/eslint-plugin": {
+                    "severity": "moderate",
+                    "isDirect": false,
+                    "via": ["@typescript-eslint/type-utils"],
+                    "effects": [],
+                    "range": "6.16.0 - 8.72.2",
+                    "fixAvailable": true
+                },
+                "upstream-sub-lib": {
+                    "severity": "high",
+                    "isDirect": false,
+                    "via": [{ "source": 999, "title": "Upstream lib DoS", "url": "https://example.test/advisory" }],
+                    "effects": ["sharp"],
+                    "range": "<2.0.0",
+                    "fixAvailable": true
+                },
+                "pdfjs-dist": {
+                    "severity": "high",
+                    "isDirect": true,
+                    "via": [{ "source": 1138116, "title": "PDF.js arbitrary JS", "url": "https://github.com/advisories/GHSA-1" }],
+                    "effects": [],
+                    "range": ">=5.6.83 <6.2.108",
+                    "fixAvailable": true
+                },
+                "sharp": {
+                    "severity": "high",
+                    "isDirect": true,
+                    "via": [{ "source": 1124066, "title": "sharp libvips CVE", "url": "https://github.com/advisories/GHSA-2" }],
+                    "effects": [],
+                    "range": "<=0.35.5-rc.1",
+                    "fixAvailable": { "name": "sharp", "version": "0.35.6", "isSemVerMajor": true }
+                }
+            }
+        }"#;
+
+        let audit_items = parse_prod_npm_audit_json(
+            audit_json,
+            "energy",
+            "EnergyAnalyzer",
+            "wsh-docker",
+            &direct_prod,
+            &direct_dev,
+            "2026-11-29T10:00:00Z",
+        );
+        // Ripple-only node dropped completely
+        assert!(!audit_items.iter().any(|i| i.package_name == "@typescript-eslint/eslint-plugin"));
+        // Root upstream transitive prod CVE kept ONLY as non-stageable Report-Only
+        let upstream = audit_items.iter().find(|i| i.package_name == "upstream-sub-lib").unwrap();
+        assert!(!upstream.stageable);
+        assert!(upstream.evidence_json.contains("\"transitive_upstream\""));
+        assert!(upstream.advisory_summary.contains("pulled in by sharp"));
+        // Direct prod non-breaking CVE is stageable
+        let pdfjs = audit_items.iter().find(|i| i.package_name == "pdfjs-dist").unwrap();
+        assert!(pdfjs.stageable);
+        assert!(pdfjs.evidence_json.contains("\"direct_prod\""));
+        // Direct prod SemVer Major CVE is Report-Only
+        let sharp = audit_items.iter().find(|i| i.package_name == "sharp").unwrap();
+        assert!(!sharp.stageable);
+        assert_eq!(sharp.semver_change, "MAJOR");
+
+        let outdated_json = r#"{
+            "next": { "current": "16.4.5", "wanted": "16.4.6", "latest": "16.4.6" },
+            "@types/react": { "current": "19.3.0", "wanted": "19.3.3", "latest": "19.3.3" },
+            "undeclared-transitive": { "current": "1.0.0", "wanted": "1.0.1", "latest": "1.0.1" }
+        }"#;
+        let outdated_items = parse_direct_npm_outdated_json(
+            outdated_json,
+            "auth",
+            "PanoramaAuth",
+            "wsh-docker",
+            &direct_prod,
+            &direct_dev,
+            "2026-11-29T10:00:00Z",
+        );
+        assert_eq!(outdated_items.len(), 2);
+        assert!(outdated_items.iter().any(|i| i.package_name == "next" && i.stageable && i.evidence_json.contains("\"direct_prod\"")));
+        assert!(outdated_items.iter().any(|i| i.package_name == "@types/react" && i.stageable && i.evidence_json.contains("\"direct_dev\"")));
+
+        // Verify handoff deduplication + legacy stale shadow cleanup
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        db.reconcile_otto_upgrade_radar_items(
+            &[OttoUpgradeRadarItemRow {
+                id: "app:auth:cve:@typescript-eslint/eslint-plugin".to_string(),
+                asset_slug: "auth".to_string(),
+                asset_name: "PanoramaAuth".to_string(),
+                hosting_target: "wsh-docker".to_string(),
+                category: "NPM_CVE".to_string(),
+                package_name: "@typescript-eslint/eslint-plugin".to_string(),
+                current_version: Some("6.16.0 - 8.72.2".to_string()),
+                target_version: None,
+                semver_change: "PATCH".to_string(),
+                severity: "MEDIUM".to_string(),
+                stageable: true,
+                advisory_summary: "Legacy dev transitive ripple".to_string(),
+                evidence_json: r#"{"source":"npm audit --json","isDirect":false}"#.to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: "2026-11-29T09:00:00Z".to_string(),
+                created_at: "2026-11-29T09:00:00Z".to_string(),
+            }],
+            "2026-11-29T09:00:00Z",
+        )
+        .unwrap();
+        db.insert_otto_proposal(&OttoProposalRow {
+            id: "prop-stale-eslint".to_string(),
+            trace_run_id: None,
+            domain: "UPGRADE".to_string(),
+            classification: "UPGRADE".to_string(),
+            asset_slug: "auth".to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: "stage_worktree_patch".to_string(),
+            params_json: r#"{"radarItemId":"app:auth:cve:@typescript-eslint/eslint-plugin"}"#.to_string(),
+            title: "Stale eslint shadow".to_string(),
+            severity: "MEDIUM".to_string(),
+            confidence: 0.9,
+            rca_summary: "Legacy shadow".to_string(),
+            evidence_json: "{}".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: "SHADOW_LOGGED".to_string(),
+            snoozed_until: None,
+            created_at: "2026-11-29T09:00:00Z".to_string(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        })
+        .unwrap();
+
+        let superseded = db.supersede_stale_worktree_shadow_proposals().unwrap();
+        assert_eq!(superseded, 1);
+        assert_eq!(
+            db.get_otto_proposal_by_id("prop-stale-eslint").unwrap().unwrap().status,
+            "SUPERSEDED"
+        );
+
+        for (hid, ts) in [
+            ("handoff-dup-1", "2026-11-29T09:43:58Z"),
+            ("handoff-dup-2", "2026-11-29T09:43:59Z"),
+            ("handoff-dup-3", "2026-11-29T09:44:00Z"),
+        ] {
+            db.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+                id: hid.to_string(),
+                proposal_id: Some("prop-same".to_string()),
+                trace_run_id: None,
+                app_slug: "auth".to_string(),
+                category: "UPGRADE".to_string(),
+                summary: "Duplicate click test".to_string(),
+                logs_scrubbed: "".to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: ts.to_string(),
+            })
+            .unwrap();
+        }
+        let collapsed = db.deduplicate_open_handoff_packets().unwrap();
+        assert_eq!(collapsed, 2);
+        let kept = db.find_open_otto_handoff_by_proposal("prop-same").unwrap().unwrap();
+        assert_eq!(kept.id, "handoff-dup-3");
+        let cleared = db.resolve_all_open_otto_handoff_packets().unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(db.count_open_otto_handoff_packets().unwrap(), 0);
+    }
 }

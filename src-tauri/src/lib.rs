@@ -116,6 +116,8 @@ pub fn run() {
     {
         if let Ok(guard) = sre_db.lock() {
             let _ = guard.log_action("SYSTEM", "INFO", "PanoramaSRE Control Plane Initialized", None);
+            let _ = guard.deduplicate_open_handoff_packets();
+            let _ = guard.supersede_stale_worktree_shadow_proposals();
             if let Ok(otto_state) = guard.get_otto_state() {
                 let pending = guard.count_pending_otto_approvals().unwrap_or(0);
                 let active_soaks = guard.count_active_otto_soaks().unwrap_or(0);
@@ -272,6 +274,7 @@ pub fn run() {
             get_otto_handoff_packets,
             create_otto_handoff_from_proposal,
             resolve_otto_handoff_packet,
+            clear_open_otto_handoff_packets,
             queue_otto_wsh_upgrade_proposal,
             set_otto_burn_in_preset
         ])

@@ -2424,6 +2424,130 @@ impl SreDatabase {
         Ok(changed > 0)
     }
 
+    /// Finds an existing OPEN handoff packet for a given `proposal_id` so repeated clicks on
+    /// "Send to Antigravity MCP" return the existing queued packet instead of creating duplicates.
+    pub fn find_open_otto_handoff_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<OttoHandoffPacketRow>> {
+        self.conn()
+            .query_row(
+                "SELECT id, proposal_id, trace_run_id, app_slug, category, summary, logs_scrubbed, diff_patch, status, created_at
+                 FROM agent_handoff_packets
+                 WHERE proposal_id = ?1 AND status = 'OPEN'
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![proposal_id],
+                |r| {
+                    Ok(OttoHandoffPacketRow {
+                        id: r.get(0)?,
+                        proposal_id: r.get(1)?,
+                        trace_run_id: r.get(2)?,
+                        app_slug: r.get(3)?,
+                        category: r.get(4)?,
+                        summary: r.get(5)?,
+                        logs_scrubbed: r.get(6)?,
+                        diff_patch: r.get(7)?,
+                        status: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Collapses duplicate OPEN handoff packets sharing the same `proposal_id` (keeping only the
+    /// newest OPEN row per proposal and marking older duplicates RESOLVED).
+    pub fn deduplicate_open_handoff_packets(&self) -> Result<usize> {
+        let changed = self.conn().execute(
+            "UPDATE agent_handoff_packets
+             SET status = 'RESOLVED'
+             WHERE status = 'OPEN'
+               AND proposal_id IS NOT NULL
+               AND id NOT IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (PARTITION BY proposal_id ORDER BY created_at DESC, rowid DESC) AS rn
+                       FROM agent_handoff_packets
+                       WHERE status = 'OPEN' AND proposal_id IS NOT NULL
+                   ) WHERE rn = 1
+               )",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Marks all currently OPEN Antigravity MCP handoff packets as RESOLVED.
+    pub fn resolve_all_open_otto_handoff_packets(&self) -> Result<usize> {
+        let changed = self.conn().execute(
+            "UPDATE agent_handoff_packets SET status = 'RESOLVED' WHERE status = 'OPEN'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Marks stale `SHADOW_LOGGED` `stage_worktree_patch` proposals as `SUPERSEDED` when their
+    /// underlying Upgrade Radar item is no longer OPEN + stageable (for example after filtering
+    /// out non-direct / dev-only transitive CVE ripple noise). Also retires legacy pre-v1.10.26
+    /// dev-inclusive transitive `npm audit --json` rows automatically on upgrade.
+    pub fn supersede_stale_worktree_shadow_proposals(&self) -> Result<usize> {
+        let _ = self.conn().execute(
+            "UPDATE agent_upgrade_radar_items
+             SET status = 'RESOLVED', stageable = 0
+             WHERE status = 'OPEN'
+               AND category = 'NPM_CVE'
+               AND COALESCE(evidence_json, '') LIKE '%\"source\":\"npm audit --json\"%'
+               AND COALESCE(evidence_json, '') LIKE '%\"isDirect\":false%'",
+            [],
+        );
+
+        let active_stageable_ids: std::collections::HashSet<String> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id FROM agent_upgrade_radar_items
+                 WHERE status = 'OPEN'
+                   AND stageable = 1
+                   AND COALESCE(evidence_json, '') NOT LIKE '%\"transitive_upstream\"%'
+                   AND COALESCE(evidence_json, '') NOT LIKE '%\"isDirect\":false%'",
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            ids
+        };
+
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, params_json FROM agent_proposals
+                 WHERE status = 'SHADOW_LOGGED' AND action_id = 'stage_worktree_patch'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut superseded = 0usize;
+        for (pid, params_json) in candidates {
+            let radar_id = serde_json::from_str::<serde_json::Value>(&params_json)
+                .ok()
+                .and_then(|v| v.get("radarItemId").and_then(|r| r.as_str()).map(|s| s.to_string()));
+            let is_still_valid = radar_id
+                .as_deref()
+                .map(|rid| active_stageable_ids.contains(rid))
+                .unwrap_or(false);
+            if !is_still_valid {
+                let _ = self.conn().execute(
+                    "UPDATE agent_proposals SET status = 'SUPERSEDED', decided_at = ?1 WHERE id = ?2",
+                    params![now, pid],
+                );
+                superseded += 1;
+            }
+        }
+        Ok(superseded)
+    }
+
     pub fn prune_old_otto_traces(&self, retention_days: u64, max_runs: u64) -> Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(retention_days.clamp(1, 365) as i64)).to_rfc3339();
         let conn = self.conn();

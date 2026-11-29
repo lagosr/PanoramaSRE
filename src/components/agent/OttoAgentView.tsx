@@ -5,10 +5,12 @@ import {
   Activity,
   AlertOctagon,
   BrainCircuit,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Eye,
   KeyRound,
   Lock,
@@ -39,6 +41,7 @@ import type {
   DiscoveredApp,
   OttoContextSeed,
   OttoDefenseOverviewDto,
+  OttoHandoffPacketRow,
   OttoL4Invariant,
   OttoLogDeltaProbeResult,
   OttoPolicyRow,
@@ -90,6 +93,8 @@ interface OttoAgentViewProps {
   onQueueWshUpgradeProposal?: () => Promise<void>;
   onApplyBurnInPreset?: (preset: 'full_shadow' | 'hybrid_default') => Promise<void>;
   lastAutoBurnInSweepAt?: string | null;
+  onNotify?: (message: string, type?: 'success' | 'error' | 'pending') => void;
+  initialHandoffs?: OttoHandoffPacketRow[];
   onAskOtto?: (seed: OttoContextSeed) => void;
   onNavigateToSettings?: () => void;
   onNavigateToGuardrailsSettings?: () => void;
@@ -170,6 +175,8 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   onQueueWshUpgradeProposal,
   onApplyBurnInPreset,
   lastAutoBurnInSweepAt = null,
+  onNotify,
+  initialHandoffs = [],
   onAskOtto,
   onNavigateToSettings,
   onNavigateToGuardrailsSettings,
@@ -195,6 +202,23 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [stagingRadarItemId, setStagingRadarItemId] = useState<string | null>(null);
   const [lastStagingResult, setLastStagingResult] = useState<WorktreeStagingResult | null>(null);
   const [sendingHandoffProposalId, setSendingHandoffProposalId] = useState<string | null>(null);
+  const [openHandoffs, setOpenHandoffs] = useState<OttoHandoffPacketRow[]>(initialHandoffs);
+  const [copiedHandoffId, setCopiedHandoffId] = useState<string | null>(null);
+  const [isClearingHandoffs, setIsClearingHandoffs] = useState(false);
+
+  const loadOpenHandoffs = async () => {
+    try {
+      const list = await invoke<OttoHandoffPacketRow[]>('get_otto_handoff_packets', {
+        status: 'OPEN',
+        limit: 25,
+      });
+      if (Array.isArray(list)) {
+        setOpenHandoffs(list);
+      }
+    } catch {
+      // Non-fatal in headless/test environments
+    }
+  };
 
   const loadUpgradeRadar = async () => {
     setIsLoadingRadar(true);
@@ -210,6 +234,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
 
   useEffect(() => {
     void loadUpgradeRadar();
+    void loadOpenHandoffs();
   }, [lastAutoBurnInSweepAt]);
 
   const handleRunUpgradeRadarScan = async (includeWshApt: boolean) => {
@@ -281,24 +306,90 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     }
   };
 
+  const buildAntigravitySlashPrompt = (pkt: Pick<OttoHandoffPacketRow, 'id' | 'appSlug'>) =>
+    `/otto-handoff ${pkt.id}`;
+
+  const copyTextToClipboard = async (text: string): Promise<boolean> => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below
+    }
+    return false;
+  };
+
+  const handleCopyHandoffCommand = async (pkt: OttoHandoffPacketRow) => {
+    const promptCmd = buildAntigravitySlashPrompt(pkt);
+    const copied = await copyTextToClipboard(promptCmd);
+    setCopiedHandoffId(pkt.id);
+    setTimeout(() => {
+      setCopiedHandoffId((cur) => (cur === pkt.id ? null : cur));
+    }, 3200);
+    const msg = copied
+      ? `Copied "${promptCmd}" — paste into any Antigravity conversation to pull full inbound context via sre_agent_handoffs.`
+      : `Ready in Antigravity MCP: run "${promptCmd}" inside Antigravity to pull this handoff.`;
+    setProbeFeedback({ ok: true, text: msg });
+    onNotify?.(msg, 'success');
+  };
+
   const handleSendProposalToAntigravityMcp = async (p: OttoProposalRow) => {
     setSendingHandoffProposalId(p.id);
     try {
-      const pkt = await invoke<{ id: string }>('create_otto_handoff_from_proposal', {
+      const pkt = await invoke<OttoHandoffPacketRow>('create_otto_handoff_from_proposal', {
         proposalId: p.id,
         traceRunId: p.traceRunId ?? null,
         appSlug: p.assetSlug,
         category: p.classification || p.domain,
         summary: `${p.title}: ${p.rcaSummary}`,
       });
-      setProbeFeedback({
-        ok: true,
-        text: `Published scrubbed Antigravity MCP Handoff (${pkt.id}) to sre_agent_handoffs.`,
+      setOpenHandoffs((prev) => {
+        const withoutDup = prev.filter((h) => h.id !== pkt.id && h.proposalId !== p.id);
+        return [pkt, ...withoutDup];
       });
+      const promptCmd = buildAntigravitySlashPrompt(pkt);
+      const copied = await copyTextToClipboard(promptCmd);
+      setCopiedHandoffId(pkt.id);
+      setTimeout(() => {
+        setCopiedHandoffId((cur) => (cur === pkt.id ? null : cur));
+      }, 3500);
+      const msg = copied
+        ? `Queued in Antigravity MCP (${pkt.id}) & copied "${promptCmd}" — paste into Antigravity to start working with full inbound context.`
+        : `Queued in Antigravity MCP (${pkt.id}) — run "${promptCmd}" in Antigravity to pull this handoff.`;
+      setProbeFeedback({ ok: true, text: msg });
+      onNotify?.(msg, 'success');
+      await onRefreshOtto();
     } catch (err) {
-      setProbeFeedback({ ok: false, text: `Failed to publish MCP handoff: ${String(err)}` });
+      const errMsg = `Failed to publish MCP handoff: ${String(err)}`;
+      setProbeFeedback({ ok: false, text: errMsg });
+      onNotify?.(errMsg, 'error');
     } finally {
       setSendingHandoffProposalId(null);
+    }
+  };
+
+  const handleResolveHandoff = async (id: string) => {
+    try {
+      await invoke('resolve_otto_handoff_packet', { id, status: 'RESOLVED' });
+      setOpenHandoffs((prev) => prev.filter((h) => h.id !== id));
+      onNotify?.(`Resolved Antigravity MCP handoff ${id}.`, 'success');
+    } catch (err) {
+      onNotify?.(`Failed resolving handoff: ${String(err)}`, 'error');
+    }
+  };
+
+  const handleClearAllOpenHandoffs = async () => {
+    setIsClearingHandoffs(true);
+    try {
+      const count = await invoke<number>('clear_open_otto_handoff_packets');
+      setOpenHandoffs([]);
+      onNotify?.(`Cleared ${count} open Antigravity MCP handoff packet(s).`, 'success');
+    } catch (err) {
+      onNotify?.(`Failed clearing open handoffs: ${String(err)}`, 'error');
+    } finally {
+      setIsClearingHandoffs(false);
     }
   };
 
@@ -1145,6 +1236,85 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
             </div>
           </div>
 
+          {/* Antigravity MCP Handoff Outbox (Inbound Pull Queue) */}
+          {openHandoffs.length > 0 && (
+            <div
+              data-testid="otto-mcp-handoff-outbox"
+              className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 dark:bg-emerald-950/20 p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge
+                      label={`Antigravity MCP Outbox (${openHandoffs.length} Open)`}
+                      variant="success"
+                    />
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Ready to Pull in Antigravity via <code className="font-mono">/otto-handoff</code>
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Copy any command below and paste into a new Antigravity conversation (or type <code className="font-mono">/otto-handoff</code>) to pull the full scrubbed RCA, diff, and trace via <code className="font-mono">sre_agent_handoffs</code>.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isClearingHandoffs}
+                  onClick={() => void handleClearAllOpenHandoffs()}
+                  className="btn-ghost text-[11px] px-2.5 py-1 whitespace-nowrap flex-shrink-0"
+                >
+                  {isClearingHandoffs ? 'Clearing...' : 'Clear Open Outbox'}
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                {openHandoffs.slice(0, 5).map((pkt) => (
+                  <div
+                    key={pkt.id}
+                    className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+                      <code className="text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                        {pkt.id}
+                      </code>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {pkt.appSlug}
+                      </span>
+                      <span className="text-xs text-slate-700 dark:text-slate-300 truncate max-w-xl">
+                        {pkt.summary}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyHandoffCommand(pkt)}
+                        className="btn-tonal text-[11px] px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                      >
+                        {copiedHandoffId === pkt.id ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                            <span>Copied ✓</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy /otto-handoff</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleResolveHandoff(pkt.id)}
+                        className="btn-ghost text-[11px] px-2 py-1 whitespace-nowrap flex-shrink-0"
+                      >
+                        Resolve
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Filters: Status Tabs + Domain Chips */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1281,16 +1451,45 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                             <span>Ask Otto</span>
                           </button>
                         )}
-                        <button
-                          type="button"
-                          disabled={sendingHandoffProposalId === p.id}
-                          onClick={() => void handleSendProposalToAntigravityMcp(p)}
-                          className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                          title="Publish scrubbed proposal, diff & trace to sre_agent_handoffs for Antigravity IDE"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          <span>{sendingHandoffProposalId === p.id ? 'Sending...' : 'Send to Antigravity MCP'}</span>
-                        </button>
+                        {(() => {
+                          const queuedPkt = openHandoffs.find((h) => h.proposalId === p.id);
+                          if (queuedPkt) {
+                            const isCopied = copiedHandoffId === queuedPkt.id;
+                            return (
+                              <button
+                                type="button"
+                                data-testid={`mcp-handoff-queued-${p.id}`}
+                                onClick={() => void handleCopyHandoffCommand(queuedPkt)}
+                                className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 border border-emerald-500/40 text-emerald-800 dark:text-emerald-300"
+                                title={`Queued as ${queuedPkt.id} — click to copy "/otto-handoff ${queuedPkt.id}" for Antigravity`}
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>Copied /otto-handoff ✓</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Queued in MCP · Copy Prompt</span>
+                                  </>
+                                )}
+                              </button>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              disabled={sendingHandoffProposalId === p.id}
+                              onClick={() => void handleSendProposalToAntigravityMcp(p)}
+                              className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                              title="Publish scrubbed proposal, diff & trace to sre_agent_handoffs and copy /otto-handoff prompt for Antigravity"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>{sendingHandoffProposalId === p.id ? 'Sending...' : 'Send to Antigravity MCP'}</span>
+                            </button>
+                          );
+                        })()}
                         {p.status === 'SHADOW_LOGGED' && (
                           <>
                             <button

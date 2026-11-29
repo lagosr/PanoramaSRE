@@ -3130,17 +3130,28 @@ pub async fn evaluate_otto_steady_state(
             }
         }
 
-        // 5. Shadow Burn-In Evaluation for Stageable Upgrade Radar Patches (Zero live-repo mutation)
+        // 5. Shadow Burn-In Evaluation for Directly-Owned Stageable Upgrade Radar Patches (Zero live-repo mutation)
         {
+            let _ = guard.supersede_stale_worktree_shadow_proposals();
             let stage_mode = policies
                 .iter()
                 .find(|p| p.action_id == "stage_worktree_patch")
                 .and_then(|p| AutonomyMode::parse(&p.mode))
                 .unwrap_or(AutonomyMode::Shadow);
             let open_radar = guard.list_otto_upgrade_radar_items(200).unwrap_or_default();
+            let ownership_of = |ev: &str| -> String {
+                serde_json::from_str::<serde_json::Value>(ev)
+                    .ok()
+                    .and_then(|v| v.get("ownership").and_then(|o| o.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| "direct_prod".to_string())
+            };
             let stageable_open: Vec<_> = open_radar
                 .into_iter()
-                .filter(|i| i.stageable && i.status == "OPEN")
+                .filter(|i| {
+                    i.stageable
+                        && i.status == "OPEN"
+                        && ownership_of(&i.evidence_json) != "transitive_upstream"
+                })
                 .collect();
             evaluated_checks += 1;
             let _ = guard.append_otto_trace_step(
@@ -3148,7 +3159,7 @@ pub async fn evaluate_otto_steady_state(
                 step_idx,
                 "STAGE0_GATE",
                 &format!(
-                    "Upgrade Radar stageable patch check: {} stageable item(s) (policy={:?})",
+                    "Upgrade Radar direct-dependency check: {} stageable item(s) (policy={:?})",
                     stageable_open.len(),
                     stage_mode
                 ),
@@ -3171,18 +3182,45 @@ pub async fn evaluate_otto_steady_state(
                 for item in stageable_open {
                     grouped.entry(item.asset_slug.clone()).or_default().push(item);
                 }
-                for (slug, rows) in grouped {
+                for (slug, mut rows) in grouped {
                     if has_open_proposal("stage_worktree_patch", &slug) {
                         continue;
                     }
+                    // Prioritize direct prod CVEs -> direct prod patches -> direct dev patches
+                    rows.sort_by_key(|r| {
+                        let own_rank = if ownership_of(&r.evidence_json) == "direct_prod" {
+                            0
+                        } else {
+                            1
+                        };
+                        let cat_rank = if r.category == "NPM_CVE" { 0 } else { 1 };
+                        let sev_rank = match r.severity.as_str() {
+                            "CRITICAL" => 0,
+                            "HIGH" => 1,
+                            "MEDIUM" => 2,
+                            _ => 3,
+                        };
+                        (own_rank, cat_rank, sev_rank, r.package_name.clone())
+                    });
                     let first = &rows[0];
+                    let direct_prod_count = rows
+                        .iter()
+                        .filter(|r| ownership_of(&r.evidence_json) == "direct_prod")
+                        .count();
+                    let direct_dev_count = rows.len().saturating_sub(direct_prod_count);
                     let pkg_list: Vec<String> = rows
                         .iter()
                         .take(5)
                         .map(|r| {
+                            let tag = if ownership_of(&r.evidence_json) == "direct_prod" {
+                                "prod"
+                            } else {
+                                "dev"
+                            };
                             format!(
-                                "{} ({} -> {})",
+                                "{} [{}] ({} -> {})",
                                 r.package_name,
+                                tag,
                                 r.current_version.as_deref().unwrap_or("?"),
                                 r.target_version.as_deref().unwrap_or("patch")
                             )
@@ -3201,28 +3239,38 @@ pub async fn evaluate_otto_steady_state(
                             "appSlug": slug,
                             "radarItemId": first.id,
                             "packageName": first.package_name,
+                            "ownership": ownership_of(&first.evidence_json),
                             "currentVersion": first.current_version,
                             "targetVersion": first.target_version,
+                            "directProdCount": direct_prod_count,
+                            "directDevCount": direct_dev_count,
                             "candidateCount": rows.len()
                         })
                         .to_string(),
                         title: format!(
-                            "[Shadow Burn-In] Would Stage Isolated Worktree Patch for {} ({})",
+                            "[Shadow Burn-In] Would Stage Direct Patch for {} ({})",
                             first.asset_name,
                             first.package_name
                         ),
                         severity: first.severity.clone(),
                         confidence: 0.92,
                         rca_summary: format!(
-                            "Shadow Burn-In: Otto detected {} stageable PATCH/CVE candidate(s) for {} ({}) and would verify inside an isolated %LOCALAPPDATA% Git worktree (--ignore-scripts, tsc, vitest, -VerifyLocal) if promoted out of Shadow mode.",
+                            "Shadow Burn-In: Otto detected {} directly owned package.json update(s) for {} ({} prod, {} dev: {}) and would verify inside an isolated %LOCALAPPDATA% Git worktree (--ignore-scripts, tsc, vitest, -VerifyLocal) if promoted out of Shadow mode.",
                             rows.len(),
                             first.asset_name,
+                            direct_prod_count,
+                            direct_dev_count,
                             pkg_list.join(", ")
                         ),
-                        evidence_json: json!({ "candidates": pkg_list }).to_string(),
+                        evidence_json: json!({
+                            "directProdCount": direct_prod_count,
+                            "directDevCount": direct_dev_count,
+                            "candidates": pkg_list
+                        })
+                        .to_string(),
                         diff_preview: Some(pkg_list.iter().map(|p| format!("+ {}", p)).collect::<Vec<_>>().join("\n")),
                         rollback_plan_json: Some(json!({ "note": "Isolated worktree staging never mutates live repository." }).to_string()),
-                        blast_radius_flags_json: json!(["SHADOW_BURN_IN", "ISOLATED_WORKTREE_ONLY"]).to_string(),
+                        blast_radius_flags_json: json!(["SHADOW_BURN_IN", "DIRECT_PACKAGE_JSON", "ISOLATED_WORKTREE_ONLY"]).to_string(),
                         status: "SHADOW_LOGGED".to_string(),
                         snoozed_until: None,
                         created_at: now_iso.clone(),
@@ -4987,6 +5035,7 @@ pub fn get_otto_handoff_packets(
     limit: Option<usize>,
 ) -> Result<Vec<crate::otto_db::OttoHandoffPacketRow>, String> {
     let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let _ = guard.deduplicate_open_handoff_packets();
     guard
         .list_otto_handoff_packets_filtered(status.as_deref(), None, None, limit.unwrap_or(30))
         .map_err(|e| format!("Failed to list Otto handoff packets: {}", e))
@@ -5003,6 +5052,13 @@ pub fn create_otto_handoff_from_proposal(
     summary: Option<String>,
 ) -> Result<crate::otto_db::OttoHandoffPacketRow, String> {
     let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let _ = guard.deduplicate_open_handoff_packets();
+    if let Some(ref pid) = proposal_id {
+        if let Ok(Some(existing)) = guard.find_open_otto_handoff_by_proposal(pid) {
+            let _ = app.emit("sre://agent-handoffs-updated", &existing);
+            return Ok(existing);
+        }
+    }
     let maybe_prop = if let Some(ref pid) = proposal_id {
         guard.get_otto_proposal_by_id(pid).ok().flatten()
     } else {
@@ -5096,6 +5152,19 @@ pub fn resolve_otto_handoff_packet(
         .map_err(|e| format!("Failed to update handoff status: {}", e))?;
     let _ = app.emit("sre://agent-handoffs-updated", json!({ "id": id, "status": next_status }));
     Ok(ok)
+}
+
+#[tauri::command]
+pub fn clear_open_otto_handoff_packets(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+) -> Result<usize, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let cleared = guard
+        .resolve_all_open_otto_handoff_packets()
+        .map_err(|e| format!("Failed to clear open handoff packets: {}", e))?;
+    let _ = app.emit("sre://agent-handoffs-updated", json!({ "cleared": cleared }));
+    Ok(cleared)
 }
 
 #[tauri::command]

@@ -592,4 +592,146 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(dietpiHtml).toContain('Otto Waiting for L3 Approval');
     expect(dietpiHtml).toContain('Review in Otto');
   });
+
+  it('renders Direct (Prod), Direct (Dev), and Upstream Library ownership pills and MCP Handoff Outbox', () => {
+    const ownershipSnapshot = makeRadarSnapshot({
+      items: [
+        {
+          id: 'app:energy:cve:pdfjs-dist',
+          assetSlug: 'energy',
+          assetName: 'EnergyAnalyzer',
+          hostingTarget: 'wsh-docker',
+          category: 'NPM_CVE',
+          packageName: 'pdfjs-dist',
+          currentVersion: '>=5.6.83 <6.2.108',
+          targetVersion: null,
+          semverChange: 'PATCH',
+          severity: 'HIGH',
+          stageable: true,
+          advisorySummary: 'HIGH prod CVE in direct dependency pdfjs-dist.',
+          evidenceJson: JSON.stringify({ ownership: 'direct_prod', isDirect: true }),
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T10:00:00Z',
+          createdAt: '2026-11-29T10:00:00Z',
+        },
+        {
+          id: 'app:auth:npm:@types/react',
+          assetSlug: 'auth',
+          assetName: 'PanoramaAuth',
+          hostingTarget: 'wsh-docker',
+          category: 'NPM_PATCH',
+          packageName: '@types/react',
+          currentVersion: '19.3.0',
+          targetVersion: '19.3.3',
+          semverChange: 'PATCH',
+          severity: 'LOW',
+          stageable: true,
+          advisorySummary: 'Safe patch release for direct dev dependency @types/react.',
+          evidenceJson: JSON.stringify({ ownership: 'direct_dev', isDirect: true }),
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T10:00:00Z',
+          createdAt: '2026-11-29T10:00:00Z',
+        },
+        {
+          id: 'app:energy:cve:upstream-lib',
+          assetSlug: 'energy',
+          assetName: 'EnergyAnalyzer',
+          hostingTarget: 'wsh-docker',
+          category: 'NPM_CVE',
+          packageName: 'upstream-lib',
+          currentVersion: '<2.0.0',
+          targetVersion: null,
+          semverChange: 'UPSTREAM',
+          severity: 'HIGH',
+          stageable: false,
+          advisorySummary: 'Upstream third-party transitive library — Report-Only.',
+          evidenceJson: JSON.stringify({ ownership: 'transitive_upstream', isDirect: false }),
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T10:00:00Z',
+          createdAt: '2026-11-29T10:00:00Z',
+        },
+      ],
+    });
+
+    const radarHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={ownershipSnapshot}
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(radarHtml).toContain('Direct (Prod)');
+    expect(radarHtml).toContain('Direct (Dev)');
+    expect(radarHtml).toContain('Upstream Library (Report-Only)');
+    expect(radarHtml).not.toContain('stage-worktree-btn-app:energy:cve:upstream-lib');
+
+    const energyProposal: OttoProposalRow = {
+      id: 'prop-energy-pdfjs',
+      traceRunId: 'trace-energy-1',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'energy',
+      assetTier: 'TIER1_CHILD_APP',
+      actionId: 'stage_worktree_patch',
+      paramsJson: '{}',
+      title: '[Shadow Burn-In] Would Stage Direct Patch for EnergyAnalyzer (pdfjs-dist)',
+      severity: 'HIGH',
+      confidence: 0.92,
+      rcaSummary: '1 directly owned prod CVE detected.',
+      evidenceJson: '{}',
+      diffPreview: '+ pdfjs-dist [prod]',
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '["DIRECT_PACKAGE_JSON"]',
+      status: 'SHADOW_LOGGED',
+      createdAt: '2026-11-29T10:00:00Z',
+    };
+
+    const outboxHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('energy', 'EnergyAnalyzer')]}
+        status={null}
+        policies={[]}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[energyProposal]}
+        initialSubView="approvals"
+        initialHandoffs={[
+          {
+            id: 'handoff-energy-01',
+            proposalId: 'prop-energy-pdfjs',
+            traceRunId: 'trace-energy-1',
+            appSlug: 'energy',
+            category: 'UPGRADE',
+            summary: 'Direct prod CVE in pdfjs-dist',
+            logsScrubbed: '',
+            diffPatch: '+ pdfjs-dist',
+            status: 'OPEN',
+            createdAt: '2026-11-29T10:01:00Z',
+          },
+        ]}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(outboxHtml).toContain('otto-mcp-handoff-outbox');
+    expect(outboxHtml).toContain('Antigravity MCP Outbox (1 Open)');
+    expect(outboxHtml).toContain('handoff-energy-01');
+    expect(outboxHtml).toContain('Copy /otto-handoff');
+    expect(outboxHtml).toContain('Queued in MCP · Copy Prompt');
+  });
 });

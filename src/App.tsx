@@ -5242,6 +5242,7 @@ export const App: React.FC = () => {
               onQueueWshUpgradeProposal={handleQueueWshUpgradeProposal}
               onApplyBurnInPreset={handleApplyOttoBurnInPreset}
               lastAutoBurnInSweepAt={lastAutoBurnInSweepAt}
+              onNotify={(message, type) => showActionFeedback(message, type ?? 'success', 6500)}
               onAskOtto={openOttoWithContext}
               onNavigateToSettings={() =>
                 navigateTo('settings', { tab: 'security', returnFromCurrent: true })
