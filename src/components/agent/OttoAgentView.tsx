@@ -13,11 +13,13 @@ import {
   KeyRound,
   Lock,
   MessageSquare,
+  PackageCheck,
   PauseCircle,
   PlayCircle,
   Radar,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -45,13 +47,18 @@ import type {
   OttoSoakSessionRow,
   OttoStatusDto,
   OttoTraceRunRow,
+  OttoUpgradeRadarItemRow,
+  OttoUpgradeRadarSnapshot,
+  WorktreePruneSummary,
+  WorktreeStagingResult,
 } from '../../lib/types';
 import { AskOttoPanel } from './AskOttoPanel';
 import { OttoDefensePanel } from './OttoDefensePanel';
+import { OttoUpgradeRadarPanel } from './OttoUpgradeRadarPanel';
 import { OttoIcon } from './OttoAvatar';
 import { OttoTraceInspectorDrawer } from './OttoTraceInspectorDrawer';
 
-export type OttoSubView = 'ask' | 'traces' | 'defense' | 'approvals' | 'policies';
+export type OttoSubView = 'ask' | 'traces' | 'upgrades' | 'defense' | 'approvals' | 'policies';
 
 interface OttoAgentViewProps {
   apps: DiscoveredApp[];
@@ -82,6 +89,7 @@ interface OttoAgentViewProps {
   onQueueBuildKitPruneProposal?: () => Promise<void>;
   onAskOtto?: (seed: OttoContextSeed) => void;
   onNavigateToSettings?: () => void;
+  onNavigateToGuardrailsSettings?: () => void;
 }
 
 const FSM_STEPS: Array<{ key: OttoRuntimePhase; label: string }> = [
@@ -158,6 +166,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   onQueueBuildKitPruneProposal,
   onAskOtto,
   onNavigateToSettings,
+  onNavigateToGuardrailsSettings,
 }) => {
   const [subView, setSubView] = useState<OttoSubView>(initialSubView);
   const [inspectedTraceId, setInspectedTraceId] = useState<string | null>(null);
@@ -172,6 +181,118 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [expandedProposalIds, setExpandedProposalIds] = useState<Record<string, boolean>>({});
   const [confirmApproveProposal, setConfirmApproveProposal] = useState<OttoProposalRow | null>(null);
   const [isExecutingProposalId, setIsExecutingProposalId] = useState<string | null>(null);
+  const [radarSnapshot, setRadarSnapshot] = useState<OttoUpgradeRadarSnapshot | null>(null);
+  const [isLoadingRadar, setIsLoadingRadar] = useState(false);
+  const [isScanningRadar, setIsScanningRadar] = useState(false);
+  const [stagingRadarItemId, setStagingRadarItemId] = useState<string | null>(null);
+  const [lastStagingResult, setLastStagingResult] = useState<WorktreeStagingResult | null>(null);
+  const [sendingHandoffProposalId, setSendingHandoffProposalId] = useState<string | null>(null);
+
+  const loadUpgradeRadar = async () => {
+    setIsLoadingRadar(true);
+    try {
+      const snap = await invoke<OttoUpgradeRadarSnapshot>('get_otto_upgrade_radar');
+      setRadarSnapshot(snap);
+    } catch {
+      // Non-fatal in test/headless mode
+    } finally {
+      setIsLoadingRadar(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadUpgradeRadar();
+  }, []);
+
+  const handleRunUpgradeRadarScan = async (includeWshApt: boolean) => {
+    setIsScanningRadar(true);
+    setProbeFeedback(null);
+    try {
+      const snap = await invoke<OttoUpgradeRadarSnapshot>('run_otto_upgrade_radar_scan', {
+        includeWshApt,
+      });
+      setRadarSnapshot(snap);
+      setProbeFeedback({
+        ok: true,
+        text: `Upgrade Radar completed: ${snap.summary.totalOpen} open finding(s) (${snap.summary.stageablePatches} stageable, ${snap.summary.reportOnlyMinorMajor} report-only).`,
+      });
+      await onRefreshOtto();
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Upgrade Radar scan failed: ${String(err)}` });
+    } finally {
+      setIsScanningRadar(false);
+    }
+  };
+
+  const handleStageRadarItem = async (item: OttoUpgradeRadarItemRow) => {
+    setStagingRadarItemId(item.id);
+    setProbeFeedback(null);
+    try {
+      const res = await invoke<WorktreeStagingResult>('stage_otto_upgrade_worktree', {
+        input: {
+          appSlug: item.assetSlug,
+          radarItemId: item.id,
+          packageName: item.packageName,
+          currentVersion: item.currentVersion ?? null,
+          targetVersion: item.targetVersion ?? null,
+          skipVerifyLocal: false,
+        },
+      });
+      setLastStagingResult(res);
+      setProbeFeedback({
+        ok: res.status === 'VERIFIED_PROPOSAL_QUEUED' || res.status === 'NO_CHANGES',
+        text: res.summary,
+      });
+      await Promise.all([loadUpgradeRadar(), onRefreshOtto()]);
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Worktree staging error: ${String(err)}` });
+    } finally {
+      setStagingRadarItemId(null);
+    }
+  };
+
+  const handleSnoozeRadarItem = async (itemId: string, days: number) => {
+    try {
+      await invoke('snooze_otto_upgrade_radar_item', { itemId, days });
+      await loadUpgradeRadar();
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Failed to snooze radar item: ${String(err)}` });
+    }
+  };
+
+  const handlePruneWorktrees = async () => {
+    try {
+      const res = await invoke<WorktreePruneSummary>('prune_otto_worktrees_now', { forceAll: false });
+      setProbeFeedback({
+        ok: true,
+        text: `Pruned ${res.removedCount} stale worktree(s), reclaimed ${res.reclaimedMb.toFixed(1)} MB (${res.remainingCount} remaining).`,
+      });
+      await loadUpgradeRadar();
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Worktree prune failed: ${String(err)}` });
+    }
+  };
+
+  const handleSendProposalToAntigravityMcp = async (p: OttoProposalRow) => {
+    setSendingHandoffProposalId(p.id);
+    try {
+      const pkt = await invoke<{ id: string }>('create_otto_handoff_from_proposal', {
+        proposalId: p.id,
+        traceRunId: p.traceRunId ?? null,
+        appSlug: p.assetSlug,
+        category: p.classification || p.domain,
+        summary: `${p.title}: ${p.rcaSummary}`,
+      });
+      setProbeFeedback({
+        ok: true,
+        text: `Published scrubbed Antigravity MCP Handoff (${pkt.id}) to sre_agent_handoffs.`,
+      });
+    } catch (err) {
+      setProbeFeedback({ ok: false, text: `Failed to publish MCP handoff: ${String(err)}` });
+    } finally {
+      setSendingHandoffProposalId(null);
+    }
+  };
 
   useEffect(() => {
     if (initialSubViewNonce > 0) {
@@ -542,6 +663,11 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
               icon: <Activity className="w-3.5 h-3.5" />,
             },
             {
+              value: 'upgrades',
+              label: `Upgrade Radar (${radarSnapshot?.summary.totalOpen ?? 0})`,
+              icon: <PackageCheck className="w-3.5 h-3.5" />,
+            },
+            {
               value: 'defense',
               label: `Defense Plans & Leases (${defenseOverview?.activeLeases.length ?? 0})`,
               icon: <Radar className="w-3.5 h-3.5" />,
@@ -578,7 +704,27 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
         />
       )}
 
-      {/* Sub-View 2: Verbose Traces, Active 15m Post-Deploy Soaks & Shadow Mode Graduation */}
+      {/* Sub-View 2: Full-Stack Upgrade Radar & Isolated Worktree Staging */}
+      {subView === 'upgrades' && (
+        <OttoUpgradeRadarPanel
+          snapshot={radarSnapshot}
+          loading={isLoadingRadar}
+          scanning={isScanningRadar}
+          stagingItemId={stagingRadarItemId}
+          killSwitchActive={Boolean(status?.agentState.killSwitchActive)}
+          lastStagingResult={lastStagingResult}
+          onRunScan={(includeApt) => void handleRunUpgradeRadarScan(includeApt)}
+          onStageItem={(item) => void handleStageRadarItem(item)}
+          onSnoozeItem={(id, days) => void handleSnoozeRadarItem(id, days)}
+          onPruneWorktrees={() => void handlePruneWorktrees()}
+          onOpenApprovalQueue={() => setSubView('approvals')}
+          onInspectTrace={(id) => setInspectedTraceId(id)}
+          onAskOtto={(seed) => onAskOtto?.(seed)}
+          onOpenGuardrailSettings={onNavigateToGuardrailsSettings ?? onNavigateToSettings}
+        />
+      )}
+
+      {/* Sub-View 3: Dual-Perimeter Defense Plans & Active TTL WAF Leases */}
       {subView === 'defense' && (
         <OttoDefensePanel
           overview={defenseOverview}
@@ -973,6 +1119,16 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                             <span>Ask Otto</span>
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={sendingHandoffProposalId === p.id}
+                          onClick={() => void handleSendProposalToAntigravityMcp(p)}
+                          className="btn-secondary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                          title="Publish scrubbed proposal, diff & trace to sre_agent_handoffs for Antigravity IDE"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{sendingHandoffProposalId === p.id ? 'Sending...' : 'Send to Antigravity MCP'}</span>
+                        </button>
                         {p.status === 'SHADOW_LOGGED' && (
                           <>
                             <button
@@ -1049,20 +1205,30 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                       </button>
 
                       {isExpanded && (
-                        <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
-                          <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-[11px] overflow-x-auto">
-                            <div className="text-[10px] uppercase text-slate-500 mb-1">
-                              Compiled Parameters
+                        <div className="mt-2 space-y-2.5 text-xs">
+                          {p.diffPreview && (
+                            <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-[11px] overflow-x-auto max-h-64">
+                              <div className="text-[10px] uppercase text-slate-500 mb-1">
+                                Verified Unified Diff Preview
+                              </div>
+                              <pre className="whitespace-pre-wrap break-all">{p.diffPreview}</pre>
                             </div>
-                            <pre className="whitespace-pre-wrap break-all">{p.paramsJson}</pre>
-                          </div>
-                          <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-[11px] overflow-x-auto">
-                            <div className="text-[10px] uppercase text-slate-500 mb-1">
-                              {p.verificationResultJson ? 'Post-Action Verification Result' : 'Rollback / Policy Vector'}
+                          )}
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-[11px] overflow-x-auto">
+                              <div className="text-[10px] uppercase text-slate-500 mb-1">
+                                Compiled Parameters
+                              </div>
+                              <pre className="whitespace-pre-wrap break-all">{p.paramsJson}</pre>
                             </div>
-                            <pre className="whitespace-pre-wrap break-all">
-                              {p.verificationResultJson || p.rollbackPlanJson || '{}'}
-                            </pre>
+                            <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-[11px] overflow-x-auto">
+                              <div className="text-[10px] uppercase text-slate-500 mb-1">
+                                {p.verificationResultJson ? 'Post-Action Verification Result' : 'Rollback / Policy Vector'}
+                              </div>
+                              <pre className="whitespace-pre-wrap break-all">
+                                {p.verificationResultJson || p.rollbackPlanJson || '{}'}
+                              </pre>
+                            </div>
                           </div>
                         </div>
                       )}

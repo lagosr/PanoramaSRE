@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   FileCode2,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -55,6 +56,8 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
   const [isLoading, setIsLoading] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [copiedMode, setCopiedMode] = useState<'md' | 'json' | null>(null);
+  const [handoffSent, setHandoffSent] = useState(false);
+  const [sendingHandoff, setSendingHandoff] = useState(false);
 
   useEffect(() => {
     if (!isOpen || !traceRunId) return;
@@ -95,6 +98,25 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
     }
   };
 
+  const handleSendToAntigravityMcp = async () => {
+    setSendingHandoff(true);
+    try {
+      await invoke('create_otto_handoff_from_proposal', {
+        proposalId: null,
+        traceRunId,
+        appSlug: detail?.run.assetSlug || 'fleet',
+        category: detail?.run.domain || 'INCIDENT_RCA',
+        summary: detail?.run.outcomeSummary || `Operator trace handoff (${traceRunId})`,
+      });
+      setHandoffSent(true);
+      setTimeout(() => setHandoffSent(false), 3000);
+    } catch (err) {
+      setErrorText(`Failed to publish Antigravity MCP handoff: ${String(err)}`);
+    } finally {
+      setSendingHandoff(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-[85] bg-slate-900/80 backdrop-blur-sm flex justify-end"
@@ -122,6 +144,20 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={sendingHandoff}
+              onClick={() => void handleSendToAntigravityMcp()}
+              className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+              title="Publish scrubbed trace & deep-thinking bundle to sre_agent_handoffs for Antigravity IDE"
+            >
+              {handoffSent ? (
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span>{handoffSent ? 'Published to MCP' : sendingHandoff ? 'Publishing...' : 'Send to Antigravity MCP'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleCopyBundle('md')}

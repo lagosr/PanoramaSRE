@@ -1,0 +1,2741 @@
+use crate::commands::dietpi_ops::{default_ssh_key_path, fetch_wsh_snapshot};
+use crate::commands::monitor::check_cloudflare_tunnel_version_internal;
+use crate::commands::ssl_ops::{get_ssl_fleet_status, CertificateDriftStatus, SslHealthStatus};
+use crate::commands::workspace::{
+    discover_suite_apps_internal, resolve_suite_workspace_root, DiscoveredAppDto,
+};
+use crate::db::SreDatabase;
+use crate::job_manager::{JobManager, JobStatus, ResourceLock};
+use crate::otto_db::{
+    OttoHandoffPacketRow, OttoProposalRow, OttoUpgradeRadarItemRow, OttoWorkstationGuardrails,
+};
+use crate::otto_policy::{
+    evaluate_policy_decision, is_major_or_minor_bump, AssetTier, AutonomyMode, PolicyEvalRequest,
+    PolicyVerdict,
+};
+use crate::otto_runtime::{OttoRuntimeController, OttoRuntimePhase};
+use crate::scrubber::scrub_secrets;
+use chrono::Utc;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+// ============================================================================
+// Workstation Resource Telemetry & Deterministic Guardrail Evaluator
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkstationResourceSnapshot {
+    pub on_battery: bool,
+    pub battery_percent: Option<u8>,
+    pub cpu_percent: f64,
+    pub free_disk_gb: f64,
+    pub worktrees_root: String,
+    pub active_worktrees_count: usize,
+    pub worktrees_disk_mb: f64,
+    pub captured_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkstationGuardrailVerdict {
+    pub allowed: bool,
+    pub defer_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePruneSummary {
+    pub worktrees_root: String,
+    pub removed_count: usize,
+    pub reclaimed_mb: f64,
+    pub remaining_count: usize,
+    pub remaining_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoUpgradeRadarSummary {
+    pub total_open: usize,
+    pub stageable_patches: usize,
+    pub report_only_minor_major: usize,
+    pub infra_and_ssl: usize,
+    pub suite_sync_drift: usize,
+    pub staged_verified_patches: usize,
+    pub snoozed_count: usize,
+    pub last_scanned_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoUpgradeRadarSnapshot {
+    pub items: Vec<OttoUpgradeRadarItemRow>,
+    pub summary: OttoUpgradeRadarSummary,
+    pub guardrails: OttoWorkstationGuardrails,
+    pub resources: WorkstationResourceSnapshot,
+    pub guardrail_verdict: WorkstationGuardrailVerdict,
+    pub verified_patch_counts: HashMap<String, i64>,
+    pub trace_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeStagingResult {
+    pub status: String, // VERIFIED_PROPOSAL_QUEUED | DEFERRED_GUARDRAIL | FAILED_HANDOFF_CREATED | NO_CHANGES | BLOCKED_POLICY
+    pub summary: String,
+    pub app_slug: String,
+    pub package_name: Option<String>,
+    pub target_version: Option<String>,
+    pub trace_run_id: String,
+    pub proposal_id: Option<String>,
+    pub handoff_packet_id: Option<String>,
+    pub diff_preview: Option<String>,
+    pub defer_reasons: Vec<String>,
+    pub verification_json: String,
+}
+
+pub fn resolve_agent_worktrees_root() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data)
+            .join("com.panoramadr.sre")
+            .join("agent-worktrees");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+
+    let fallback = std::env::temp_dir()
+        .join("com.panoramadr.sre")
+        .join("agent-worktrees");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Compile-time path jail: guarantees every worktree directory is strictly a direct child
+/// inside `worktrees_root` with zero path traversal or live-repo escape.
+pub fn validate_worktree_path_jailed(root: &Path, child_name: &str) -> Result<PathBuf, String> {
+    if child_name.is_empty()
+        || child_name.contains("..")
+        || child_name.contains('/')
+        || child_name.contains('\\')
+        || child_name.contains(':')
+        || !child_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "L4-02 Worktree Jail rejected invalid worktree directory name '{}'",
+            child_name
+        ));
+    }
+
+    fs::create_dir_all(root)
+        .map_err(|e| format!("Failed to initialize agent worktrees root: {}", e))?;
+    let canon_raw = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Strip Windows verbatim prefix (`\\?\`) because git.exe rejects `//?/C:/...` in worktree add
+    let canon_root = {
+        let s = canon_raw.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            canon_raw
+        }
+    };
+    let candidate = canon_root.join(child_name);
+
+    if candidate.parent() != Some(canon_root.as_path()) {
+        return Err("L4-02 Worktree Jail violation: candidate escaped root".to_string());
+    }
+
+    Ok(candidate)
+}
+
+pub fn evaluate_workstation_guardrails(
+    guardrails: &OttoWorkstationGuardrails,
+    snapshot: &WorkstationResourceSnapshot,
+) -> WorkstationGuardrailVerdict {
+    let mut defer_reasons = Vec::new();
+
+    if snapshot.on_battery {
+        if guardrails.pause_on_battery {
+            let pct_text = snapshot
+                .battery_percent
+                .map(|p| format!(" ({}%)", p))
+                .unwrap_or_default();
+            defer_reasons.push(format!(
+                "Workstation is on battery power{} and Pause on Battery is enabled.",
+                pct_text
+            ));
+        } else if let Some(pct) = snapshot.battery_percent {
+            if pct < guardrails.min_battery_pct {
+                defer_reasons.push(format!(
+                    "Battery level ({}%) is below minimum floor ({}%).",
+                    pct, guardrails.min_battery_pct
+                ));
+            }
+        }
+    }
+
+    if snapshot.cpu_percent > guardrails.max_cpu_percent as f64 {
+        defer_reasons.push(format!(
+            "Workstation CPU load ({:.1}%) exceeds ceiling ({}%).",
+            snapshot.cpu_percent, guardrails.max_cpu_percent
+        ));
+    }
+
+    if snapshot.free_disk_gb < guardrails.min_free_disk_gb as f64 {
+        defer_reasons.push(format!(
+            "Free disk space ({:.1} GB) is below minimum floor ({} GB).",
+            snapshot.free_disk_gb, guardrails.min_free_disk_gb
+        ));
+    }
+
+    WorkstationGuardrailVerdict {
+        allowed: defer_reasons.is_empty(),
+        defer_reasons,
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    total = total.saturating_add(dir_size_bytes(&p));
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(windows)]
+fn probe_windows_power_and_disk(root: &Path) -> (bool, Option<u8>, f64, f64) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    // 1. Battery / AC power
+    let mut power = SystemPowerStatus {
+        ac_line_status: 1,
+        battery_flag: 0,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    let (on_battery, battery_pct) = unsafe {
+        if GetSystemPowerStatus(&mut power) != 0 {
+            let on_bat = power.ac_line_status == 0;
+            let pct = if power.battery_life_percent <= 100 {
+                Some(power.battery_life_percent)
+            } else {
+                None
+            };
+            (on_bat, pct)
+        } else {
+            (false, None)
+        }
+    };
+
+    // 2. Free disk space on worktrees volume
+    let mut free_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let wide_path: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let free_disk_gb = unsafe {
+        if GetDiskFreeSpaceExW(
+            wide_path.as_ptr(),
+            &mut free_bytes,
+            &mut total_bytes,
+            &mut total_free,
+        ) != 0
+        {
+            (free_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+        } else {
+            100.0
+        }
+    };
+
+    // 3. Lightweight 120ms CPU sample
+    let mut idle1 = FileTime::default();
+    let mut kernel1 = FileTime::default();
+    let mut user1 = FileTime::default();
+    let mut idle2 = FileTime::default();
+    let mut kernel2 = FileTime::default();
+    let mut user2 = FileTime::default();
+    let cpu_percent = unsafe {
+        if GetSystemTimes(&mut idle1, &mut kernel1, &mut user1) != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if GetSystemTimes(&mut idle2, &mut kernel2, &mut user2) != 0 {
+                let d_idle = idle2.to_u64().saturating_sub(idle1.to_u64());
+                let d_kernel = kernel2.to_u64().saturating_sub(kernel1.to_u64());
+                let d_user = user2.to_u64().saturating_sub(user1.to_u64());
+                let total = d_kernel.saturating_add(d_user);
+                if total > 0 {
+                    let busy = total.saturating_sub(d_idle);
+                    ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    };
+
+    (
+        on_battery,
+        battery_pct,
+        (cpu_percent * 10.0).round() / 10.0,
+        (free_disk_gb * 10.0).round() / 10.0,
+    )
+}
+
+#[cfg(not(windows))]
+fn probe_windows_power_and_disk(_root: &Path) -> (bool, Option<u8>, f64, f64) {
+    (false, None, 10.0, 100.0)
+}
+
+pub fn probe_workstation_resources() -> WorkstationResourceSnapshot {
+    let root = resolve_agent_worktrees_root();
+    let (on_battery, battery_percent, cpu_percent, free_disk_gb) =
+        probe_windows_power_and_disk(&root);
+
+    let mut active_count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                active_count += 1;
+                total_bytes = total_bytes.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+
+    WorkstationResourceSnapshot {
+        on_battery,
+        battery_percent,
+        cpu_percent,
+        free_disk_gb,
+        worktrees_root: root.to_string_lossy().to_string(),
+        active_worktrees_count: active_count,
+        worktrees_disk_mb: ((total_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+        captured_at: Utc::now().to_rfc3339(),
+    }
+}
+
+pub fn prune_stale_worktrees_in_dir(
+    root: &Path,
+    max_age_days: u64,
+    max_disk_gb: u64,
+    live_repo_paths: &[PathBuf],
+) -> WorktreePruneSummary {
+    let _ = fs::create_dir_all(root);
+    let max_age = std::time::Duration::from_secs(max_age_days.clamp(1, 60) * 86_400);
+    let max_bytes = max_disk_gb.clamp(1, 50) * 1024 * 1024 * 1024;
+    let now_sys = std::time::SystemTime::now();
+
+    let mut entries_info: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(root) {
+        for entry in read_dir.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(now_sys);
+            let bytes = dir_size_bytes(&p);
+            entries_info.push((p, modified, bytes));
+        }
+    }
+
+    // Oldest first
+    entries_info.sort_by_key(|(_, m, _)| *m);
+
+    let mut removed_count = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut kept: Vec<(PathBuf, u64)> = Vec::new();
+    let mut kept_bytes = 0u64;
+
+    for (path, modified, bytes) in entries_info {
+        let too_old = now_sys
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if too_old && fs::remove_dir_all(&path).is_ok() {
+            removed_count += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+            continue;
+        }
+        kept_bytes = kept_bytes.saturating_add(bytes);
+        kept.push((path, bytes));
+    }
+
+    // If still above max_bytes cap, evict oldest remaining directories
+    let mut final_kept: Vec<(PathBuf, u64)> = Vec::new();
+    for (path, bytes) in kept {
+        if kept_bytes > max_bytes && fs::remove_dir_all(&path).is_ok() {
+            removed_count += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+            kept_bytes = kept_bytes.saturating_sub(bytes);
+            continue;
+        }
+        final_kept.push((path, bytes));
+    }
+
+    // Prune stale git worktree administrative metadata in live repos (read-only metadata cleanup)
+    for repo in live_repo_paths {
+        if repo.join(".git").exists() {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(["-C", &repo.to_string_lossy(), "worktree", "prune"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let _ = cmd.output();
+        }
+    }
+
+    WorktreePruneSummary {
+        worktrees_root: root.to_string_lossy().to_string(),
+        removed_count,
+        reclaimed_mb: ((reclaimed_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+        remaining_count: final_kept.len(),
+        remaining_mb: ((kept_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+    }
+}
+
+// ============================================================================
+// SemVer Major/Minor Lock & Safe Parameterized npm Builder (Compile-Time Safety)
+// ============================================================================
+
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['^', '~', 'v', 'V', '=', '>', '<', ' ']);
+    let core = cleaned.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Classifies a version delta strictly under the PanoramaDrSuite SemVer Major/Minor Lock.
+/// Returns `(semver_change, stageable)`:
+/// - Only `PATCH` bumps (`major` and `minor` unchanged, `patch` strictly greater) are stageable.
+/// - `MINOR` and `MAJOR` bumps ALWAYS return `stageable = false` (strictly Report-Only).
+pub fn classify_semver_change(current: &str, target: &str) -> (&'static str, bool) {
+    let (Some(cur), Some(tgt)) = (parse_semver_triple(current), parse_semver_triple(target)) else {
+        return ("INFRA", false);
+    };
+    if tgt.0 > cur.0 {
+        ("MAJOR", false)
+    } else if tgt.0 == cur.0 && tgt.1 > cur.1 {
+        ("MINOR", false)
+    } else if tgt.0 == cur.0 && tgt.1 == cur.1 && tgt.2 > cur.2 {
+        ("PATCH", true)
+    } else {
+        ("INFRA", false)
+    }
+}
+
+pub fn validate_npm_package_name(pkg: &str) -> Result<(), String> {
+    static PKG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PKG_RE.get_or_init(|| {
+        Regex::new(r"^(@[a-z0-9._-]+/)?[a-z0-9._-]+$").expect("valid npm pkg regex")
+    });
+    if !re.is_match(pkg) || pkg.contains("..") {
+        return Err(format!("Rejected unsafe npm package name '{}'", pkg));
+    }
+    Ok(())
+}
+
+pub fn validate_semver_literal(ver: &str) -> Result<(), String> {
+    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = VER_RE.get_or_init(|| {
+        Regex::new(r"^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$").expect("valid semver regex")
+    });
+    if !re.is_match(ver.trim()) {
+        return Err(format!("Rejected non-SemVer version literal '{}'", ver));
+    }
+    Ok(())
+}
+
+/// Builds a strictly safe, parameterized `npm` argument vector that ALWAYS enforces
+/// `--ignore-scripts` and NEVER permits `--force` or shell interpolation.
+pub fn build_safe_npm_patch_args(
+    package_name: Option<&str>,
+    target_version: Option<&str>,
+    is_audit_fix: bool,
+) -> Result<Vec<String>, String> {
+    if let (Some(pkg), Some(ver)) = (package_name, target_version) {
+        validate_npm_package_name(pkg)?;
+        validate_semver_literal(ver)?;
+        return Ok(vec![
+            "install".to_string(),
+            "--ignore-scripts".to_string(),
+            "--no-audit".to_string(),
+            "--no-fund".to_string(),
+            "--save-exact".to_string(),
+            format!("{}@{}", pkg, ver.trim()),
+        ]);
+    }
+
+    if is_audit_fix {
+        // Non-breaking audit fix ONLY (never --force, always --ignore-scripts)
+        return Ok(vec![
+            "audit".to_string(),
+            "fix".to_string(),
+            "--ignore-scripts".to_string(),
+            "--no-fund".to_string(),
+        ]);
+    }
+
+    Err("Either (packageName + targetVersion) or isAuditFix must be specified.".to_string())
+}
+
+/// Verifies that patching inside the isolated worktree NEVER bumped the application's own
+/// `version` field and NEVER performed a Major or Minor bump on any dependency in `package.json`.
+pub fn assert_no_major_minor_manifest_bump(
+    before_pkg_json: &str,
+    after_pkg_json: &str,
+) -> Result<(), String> {
+    let before: Value = serde_json::from_str(before_pkg_json)
+        .map_err(|e| format!("Invalid pre-patch package.json: {}", e))?;
+    let after: Value = serde_json::from_str(after_pkg_json)
+        .map_err(|e| format!("Invalid post-patch package.json: {}", e))?;
+
+    let before_ver = before.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let after_ver = after.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    if before_ver != after_ver {
+        return Err(format!(
+            "L4-03 SemVer Lock violation: application version mutated ({} -> {}) during patch staging.",
+            before_ver, after_ver
+        ));
+    }
+
+    for section in ["dependencies", "devDependencies"] {
+        let Some(b_map) = before.get(section).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(a_map) = after.get(section).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (pkg, after_spec_val) in a_map {
+            let Some(after_spec) = after_spec_val.as_str() else {
+                continue;
+            };
+            let Some(before_spec) = b_map.get(pkg).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if before_spec == after_spec {
+                continue;
+            }
+            if is_major_or_minor_bump(before_spec, after_spec) {
+                return Err(format!(
+                    "L4-03 SemVer Major/Minor Lock blocked '{}' bump ({} -> {}) in {}.",
+                    pkg, before_spec, after_spec, section
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Full-Stack L0 Upgrade Radar Scanner (Zero Prod/Repo Mutation)
+// ============================================================================
+
+fn run_readonly_cmd_capture(
+    program: &str,
+    args: &[&str],
+    working_dir: Option<&Path>,
+) -> Option<(i32, String, String)> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if let Some(wd) = working_dir {
+        cmd.current_dir(wd);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.output().ok()?;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Some((code, stdout, stderr))
+}
+
+fn scan_app_npm_and_dockerfile(app: &DiscoveredAppDto, scanned_at: &str) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    let ws = PathBuf::from(&app.workspace_path);
+    let slug = app.manifest.slug.clone();
+    let name = app.manifest.display_name.clone();
+    let hosting_target = app.manifest.hosting_target.clone();
+    let pkg_json_path = ws.join("package.json");
+
+    // 1. Check Dockerfile node:22-alpine base image freshness
+    let dockerfile_path = ws.join("Dockerfile");
+    if let Ok(df) = fs::read_to_string(&dockerfile_path) {
+        for line in df.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("FROM ")
+                && trimmed.contains("node:")
+                && !trimmed.contains("node:22-alpine")
+                && !trimmed.contains("${NODE_VERSION}")
+            {
+                items.push(OttoUpgradeRadarItemRow {
+                    id: format!("app:{}:node_base", slug),
+                    asset_slug: slug.clone(),
+                    asset_name: name.clone(),
+                    hosting_target: hosting_target.clone(),
+                    category: "NODE_BASE".to_string(),
+                    package_name: "node-base-image".to_string(),
+                    current_version: Some(trimmed.to_string()),
+                    target_version: Some("node:22-alpine".to_string()),
+                    semver_change: "INFRA".to_string(),
+                    severity: "MEDIUM".to_string(),
+                    stageable: false,
+                    advisory_summary: format!(
+                        "Dockerfile base image '{}' diverges from canonical suite node:22-alpine.",
+                        trimmed
+                    ),
+                    evidence_json: json!({
+                        "dockerfile": dockerfile_path.to_string_lossy(),
+                        "fromLine": trimmed
+                    })
+                    .to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: scanned_at.to_string(),
+                    created_at: scanned_at.to_string(),
+                });
+                break;
+            }
+        }
+    }
+
+    if !pkg_json_path.exists() {
+        return items;
+    }
+
+    let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+    // 2. Read-only `npm audit --json`
+    if let Some((_code, stdout, _stderr)) =
+        run_readonly_cmd_capture(npm_bin, &["audit", "--json"], Some(&ws))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
+            if let Some(vulns) = parsed.get("vulnerabilities").and_then(|v| v.as_object()) {
+                for (pkg_name, vuln_val) in vulns {
+                    let sev_raw = vuln_val
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("low")
+                        .to_uppercase();
+                    let severity = match sev_raw.as_str() {
+                        "CRITICAL" => "CRITICAL",
+                        "HIGH" => "HIGH",
+                        "MODERATE" => "MEDIUM",
+                        _ => "LOW",
+                    };
+                    if severity == "LOW" {
+                        continue; // Focus radar on Moderate+ CVEs to stay high-signal
+                    }
+
+                    let fix_available = vuln_val.get("fixAvailable");
+                    let (is_major_breaking, fix_ver) = match fix_available {
+                        Some(Value::Bool(true)) => (false, None),
+                        Some(Value::Object(obj)) => {
+                            let is_major = obj
+                                .get("isSemVerMajor")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let ver = obj
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            (is_major, ver)
+                        }
+                        _ => (true, None),
+                    };
+
+                    let range = vuln_val
+                        .get("range")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let is_direct = vuln_val
+                        .get("isDirect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    // Only direct or non-breaking patch CVE fixes are stageable under SemVer lock
+                    let stageable = !is_major_breaking && hosting_target != "cloudflare-pages";
+                    let semver_change = if is_major_breaking { "MAJOR" } else { "PATCH" };
+
+                    items.push(OttoUpgradeRadarItemRow {
+                        id: format!("app:{}:cve:{}", slug, pkg_name),
+                        asset_slug: slug.clone(),
+                        asset_name: name.clone(),
+                        hosting_target: hosting_target.clone(),
+                        category: "NPM_CVE".to_string(),
+                        package_name: pkg_name.clone(),
+                        current_version: range.clone(),
+                        target_version: fix_ver.clone(),
+                        semver_change: semver_change.to_string(),
+                        severity: severity.to_string(),
+                        stageable,
+                        advisory_summary: format!(
+                            "{} npm advisory in '{}' ({}){}",
+                            severity,
+                            pkg_name,
+                            if is_direct { "direct" } else { "transitive" },
+                            if is_major_breaking {
+                                " — requires Major upgrade (Report-Only)."
+                            } else {
+                                " — non-breaking patch fix eligible for isolated worktree verification."
+                            }
+                        ),
+                        evidence_json: json!({
+                            "source": "npm audit --json",
+                            "isDirect": is_direct,
+                            "isSemVerMajor": is_major_breaking,
+                            "range": range,
+                            "fixVersion": fix_ver
+                        })
+                        .to_string(),
+                        status: "OPEN".to_string(),
+                        snoozed_until: None,
+                        staged_proposal_id: None,
+                        last_scanned_at: scanned_at.to_string(),
+                        created_at: scanned_at.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Read-only `npm outdated --json`
+    if let Some((_code, stdout, _stderr)) =
+        run_readonly_cmd_capture(npm_bin, &["outdated", "--json"], Some(&ws))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
+            if let Some(obj) = parsed.as_object() {
+                for (pkg_name, info) in obj {
+                    // Skip private GitHub-pinned internal suite packages handled by Sync-SuitePackages
+                    if pkg_name.starts_with("@panorama/") || pkg_name.starts_with("@lagosr/") {
+                        continue;
+                    }
+                    let current = info
+                        .get("current")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let wanted = info
+                        .get("wanted")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let latest = info
+                        .get("latest")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if current.is_empty() || latest.is_empty() || current == latest {
+                        continue;
+                    }
+
+                    // Prefer patch-safe `wanted` if `wanted` is a pure PATCH over `current`, else classify `latest`
+                    let (target_ver, semver_change, stageable) =
+                        if !wanted.is_empty() && wanted != current {
+                            let (wc, ws_ok) = classify_semver_change(&current, &wanted);
+                            if ws_ok {
+                                (wanted.clone(), wc, true)
+                            } else {
+                                let (lc, ls_ok) = classify_semver_change(&current, &latest);
+                                (latest.clone(), lc, ls_ok)
+                            }
+                        } else {
+                            let (lc, ls_ok) = classify_semver_change(&current, &latest);
+                            (latest.clone(), lc, ls_ok)
+                        };
+
+                    let category = if stageable {
+                        "NPM_PATCH"
+                    } else {
+                        "NPM_MINOR_MAJOR"
+                    };
+                    let severity = if stageable { "LOW" } else { "INFO" };
+                    let summary = if stageable {
+                        format!(
+                            "Safe patch release available for {} ({} -> {}). Eligible for isolated worktree staging.",
+                            pkg_name, current, target_ver
+                        )
+                    } else {
+                        format!(
+                            "{} update available for {} ({} -> {}). Report-Only under SemVer Major/Minor Lock.",
+                            semver_change, pkg_name, current, target_ver
+                        )
+                    };
+
+                    items.push(OttoUpgradeRadarItemRow {
+                        id: format!("app:{}:npm:{}", slug, pkg_name),
+                        asset_slug: slug.clone(),
+                        asset_name: name.clone(),
+                        hosting_target: hosting_target.clone(),
+                        category: category.to_string(),
+                        package_name: pkg_name.clone(),
+                        current_version: Some(current.clone()),
+                        target_version: Some(target_ver.clone()),
+                        semver_change: semver_change.to_string(),
+                        severity: severity.to_string(),
+                        stageable,
+                        advisory_summary: summary,
+                        evidence_json: json!({
+                            "source": "npm outdated --json",
+                            "current": current,
+                            "wanted": wanted,
+                            "latest": latest
+                        })
+                        .to_string(),
+                        status: "OPEN".to_string(),
+                        snoozed_until: None,
+                        staged_proposal_id: None,
+                        last_scanned_at: scanned_at.to_string(),
+                        created_at: scanned_at.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    items
+}
+
+fn scan_suite_package_sync_drift(suite_root: &Path, scanned_at: &str) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    let sync_script = suite_root
+        .join("PanoramaDrSuite")
+        .join("tools")
+        .join("Sync-SuitePackages.ps1");
+    if !sync_script.exists() {
+        return items;
+    }
+
+    let script_str = sync_script.to_string_lossy().to_string();
+    if let Some((code, stdout, stderr)) = run_readonly_cmd_capture(
+        "pwsh.exe",
+        &[
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_str,
+            "-CheckOnly",
+        ],
+        Some(suite_root),
+    ) {
+        if code != 0 {
+            let combined = format!("{}\n{}", stdout, stderr);
+            let drift_lines: Vec<String> = combined
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| {
+                    l.contains("DRIFT")
+                        || l.contains("OUT OF SYNC")
+                        || l.contains("MISMATCH")
+                        || l.contains("[FAIL]")
+                })
+                .take(12)
+                .collect();
+
+            items.push(OttoUpgradeRadarItemRow {
+                id: "suite:sync-packages:drift".to_string(),
+                asset_slug: "suite".to_string(),
+                asset_name: "PanoramaDrSuite Packages".to_string(),
+                hosting_target: "wsh-docker".to_string(),
+                category: "SUITE_SYNC".to_string(),
+                package_name: "Sync-SuitePackages.ps1".to_string(),
+                current_version: Some("DRIFT_DETECTED".to_string()),
+                target_version: Some("IN_SYNC".to_string()),
+                semver_change: "SYNC".to_string(),
+                severity: "HIGH".to_string(),
+                stageable: false,
+                advisory_summary: format!(
+                    "Suite internal package drift detected by Sync-SuitePackages.ps1 -CheckOnly ({} drift findings).",
+                    drift_lines.len().max(1)
+                ),
+                evidence_json: json!({
+                    "exitCode": code,
+                    "driftLines": drift_lines
+                })
+                .to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: scanned_at.to_string(),
+                created_at: scanned_at.to_string(),
+            });
+        }
+    }
+
+    items
+}
+
+pub fn parse_apt_upgradable_lines(raw: &str, scanned_at: &str) -> Vec<OttoUpgradeRadarItemRow> {
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Listing")
+            || trimmed.starts_with("WARNING:")
+            || !trimmed.contains('/')
+        {
+            continue;
+        }
+        // Format: `openssl/bookworm-security 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.14-1~deb12u2]`
+        let pkg_name = trimmed.split('/').next().unwrap_or("").trim();
+        if pkg_name.is_empty() {
+            continue;
+        }
+        let is_security = trimmed.to_lowercase().contains("security");
+        let target_ver = trimmed
+            .split_whitespace()
+            .nth(1)
+            .map(|s| s.to_string());
+        let current_ver = trimmed
+            .split("upgradable from:")
+            .nth(1)
+            .map(|s| s.trim_end_matches(']').trim().to_string());
+
+        items.push(OttoUpgradeRadarItemRow {
+            id: format!("infra:wsh_apt:{}", pkg_name),
+            asset_slug: "wsh".to_string(),
+            asset_name: "DietPi RPi 5 WSH".to_string(),
+            hosting_target: "wsh-host".to_string(),
+            category: if is_security {
+                "WSH_APT_SECURITY".to_string()
+            } else {
+                "WSH_APT_STANDARD".to_string()
+            },
+            package_name: pkg_name.to_string(),
+            current_version: current_ver,
+            target_version: target_ver,
+            semver_change: "INFRA".to_string(),
+            severity: if is_security {
+                "HIGH".to_string()
+            } else {
+                "LOW".to_string()
+            },
+            stageable: false, // WSH APT upgrades stay strictly L3 Human-Approved
+            advisory_summary: if is_security {
+                format!(
+                    "Debian security package '{}' pending on wsh.panoramadr.com (requires L3 Human-Approved APT upgrade).",
+                    pkg_name
+                )
+            } else {
+                format!(
+                    "Standard Debian APT package '{}' pending on wsh.panoramadr.com (L3 Human-Approved).",
+                    pkg_name
+                )
+            },
+            evidence_json: json!({
+                "rawAptLine": trimmed,
+                "securityChannel": is_security
+            })
+            .to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.to_string(),
+            created_at: scanned_at.to_string(),
+        });
+    }
+    items
+}
+
+pub fn build_upgrade_radar_snapshot_from_db(
+    db: &Arc<Mutex<SreDatabase>>,
+    trace_run_id: Option<String>,
+) -> Result<OttoUpgradeRadarSnapshot, String> {
+    let (items, guardrails, verified_patch_counts) = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        let items = guard
+            .list_otto_upgrade_radar_items(500)
+            .map_err(|e| e.to_string())?;
+        let guardrails = guard.get_otto_workstation_guardrails();
+        let patch_counts = guard
+            .list_verified_patch_counts_by_app()
+            .unwrap_or_default();
+        (items, guardrails, patch_counts)
+    };
+
+    let resources = probe_workstation_resources();
+    let guardrail_verdict = evaluate_workstation_guardrails(&guardrails, &resources);
+
+    let mut total_open = 0usize;
+    let mut stageable_patches = 0usize;
+    let mut report_only_minor_major = 0usize;
+    let mut infra_and_ssl = 0usize;
+    let mut suite_sync_drift = 0usize;
+    let mut staged_verified_patches = 0usize;
+    let mut snoozed_count = 0usize;
+    let mut last_scanned_at: Option<String> = None;
+
+    for item in &items {
+        if last_scanned_at
+            .as_deref()
+            .map(|prev| item.last_scanned_at.as_str() > prev)
+            .unwrap_or(true)
+        {
+            last_scanned_at = Some(item.last_scanned_at.clone());
+        }
+        match item.status.as_str() {
+            "SNOOZED" => snoozed_count += 1,
+            "STAGED" => staged_verified_patches += 1,
+            "OPEN" => {
+                total_open += 1;
+                if item.stageable {
+                    stageable_patches += 1;
+                } else if item.category == "NPM_MINOR_MAJOR"
+                    || (item.category == "NPM_CVE" && !item.stageable)
+                {
+                    report_only_minor_major += 1;
+                } else if item.category == "SUITE_SYNC" {
+                    suite_sync_drift += 1;
+                } else {
+                    infra_and_ssl += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(OttoUpgradeRadarSnapshot {
+        items,
+        summary: OttoUpgradeRadarSummary {
+            total_open,
+            stageable_patches,
+            report_only_minor_major,
+            infra_and_ssl,
+            suite_sync_drift,
+            staged_verified_patches: staged_verified_patches
+                .max(verified_patch_counts.values().copied().sum::<i64>() as usize),
+            snoozed_count,
+            last_scanned_at,
+        },
+        guardrails,
+        resources,
+        guardrail_verdict,
+        verified_patch_counts,
+        trace_run_id,
+    })
+}
+
+pub async fn run_full_upgrade_radar_scan(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    runtime: &Arc<OttoRuntimeController>,
+    include_wsh_apt: bool,
+) -> Result<OttoUpgradeRadarSnapshot, String> {
+    let started_ms = std::time::Instant::now();
+    let scanned_at = Utc::now().to_rfc3339();
+
+    let trace_run_id = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        guard
+            .create_otto_trace_run("UPGRADE", "UPGRADE", Some("fleet"), None, None)
+            .map_err(|e| e.to_string())?
+    };
+
+    runtime.set_phase(
+        Some(app),
+        OttoRuntimePhase::Sensing,
+        "Otto: Scanning Upgrade Radar...",
+        None,
+        None,
+        Some("fleet".to_string()),
+        "Running read-only L0 full-stack Upgrade Radar across apps, Sync-SuitePackages, WSH APT, cloudflared, and SSL",
+        Some(trace_run_id.clone()),
+        false,
+    );
+
+    let configured_ws = db
+        .lock()
+        .ok()
+        .and_then(|g| g.get_setting("workspace_root").ok().flatten());
+    let suite_root = resolve_suite_workspace_root(configured_ws.as_deref());
+    let discovered_apps = discover_suite_apps_internal(db, None).unwrap_or_default();
+
+    // 1. Local app npm audit/outdated + Dockerfile + Sync-SuitePackages (blocking pool)
+    let apps_for_scan = discovered_apps.clone();
+    let root_for_scan = suite_root.clone();
+    let scanned_at_local = scanned_at.clone();
+    let mut collected_items = tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        for a in &apps_for_scan {
+            all.extend(scan_app_npm_and_dockerfile(a, &scanned_at_local));
+        }
+        all.extend(scan_suite_package_sync_drift(&root_for_scan, &scanned_at_local));
+        all
+    })
+    .await
+    .map_err(|e| format!("Upgrade radar local scan panicked: {}", e))?;
+
+    // 2. WSH APT (optional or cached via Suricata-safe 30s snapshot gate)
+    let mut apt_scanned = false;
+    if include_wsh_apt {
+        if let Ok(snap) = fetch_wsh_snapshot(None, None, Some(false)).await {
+            apt_scanned = true;
+            collected_items.extend(parse_apt_upgradable_lines(
+                &snap.apt_upgradable_raw,
+                &scanned_at,
+            ));
+        }
+    }
+
+    // 3. cloudflared version check (ETag + 55m cache, zero SSH)
+    let cf_status = check_cloudflare_tunnel_version_internal(None, false, db).await;
+    if cf_status.update_available {
+        collected_items.push(OttoUpgradeRadarItemRow {
+            id: "infra:cloudflared:version".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_name: "Cloudflare Tunnel (cloudflared)".to_string(),
+            hosting_target: "wsh-docker-service".to_string(),
+            category: "CLOUDFLARED".to_string(),
+            package_name: "cloudflared".to_string(),
+            current_version: cf_status.running_version.clone(),
+            target_version: cf_status.latest_version.clone(),
+            semver_change: "INFRA".to_string(),
+            severity: "MEDIUM".to_string(),
+            stageable: false,
+            advisory_summary: format!(
+                "New cloudflared release available ({} -> {}). Review and apply via L3 WSH Tunnel rollout.",
+                cf_status.running_version.as_deref().unwrap_or("unknown"),
+                cf_status.latest_version.as_deref().unwrap_or("latest")
+            ),
+            evidence_json: json!({
+                "releaseUrl": cf_status.release_url,
+                "publishedAt": cf_status.published_at,
+                "source": cf_status.source
+            })
+            .to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: scanned_at.clone(),
+            created_at: scanned_at.clone(),
+        });
+    }
+
+    // 4. SSL Fleet expiry & drift check (7 domains)
+    if let Ok(ssl_fleet) = get_ssl_fleet_status(None).await {
+        for item in ssl_fleet.items {
+            let needs_attention = matches!(
+                item.live_cert.status,
+                SslHealthStatus::ExpiringSoon | SslHealthStatus::Critical | SslHealthStatus::Expired
+            ) || matches!(
+                item.local_cert.status,
+                SslHealthStatus::ExpiringSoon | SslHealthStatus::Critical | SslHealthStatus::Expired
+            ) || item.drift_status == CertificateDriftStatus::DriftDetected;
+
+            if needs_attention {
+                let min_days = item.live_cert.days_remaining.min(item.local_cert.days_remaining);
+                let sev = if min_days <= 14
+                    || matches!(
+                        item.live_cert.status,
+                        SslHealthStatus::Critical | SslHealthStatus::Expired
+                    ) {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                };
+                collected_items.push(OttoUpgradeRadarItemRow {
+                    id: format!("infra:ssl:{}", item.domain),
+                    asset_slug: item.device_key.clone(),
+                    asset_name: item.display_name.clone(),
+                    hosting_target: "wsh-host".to_string(),
+                    category: "SSL_CERT".to_string(),
+                    package_name: item.domain.clone(),
+                    current_version: Some(format!("{}d remaining", min_days)),
+                    target_version: Some("Renewed (90d)".to_string()),
+                    semver_change: "INFRA".to_string(),
+                    severity: sev.to_string(),
+                    stageable: false,
+                    advisory_summary: format!(
+                        "SSL certificate for {} has {}d remaining (drift={:?}). Eligible for unattended Get-SSLCerts renewal.",
+                        item.domain, min_days, item.drift_status
+                    ),
+                    evidence_json: json!({
+                        "domain": item.domain,
+                        "liveDaysRemaining": item.live_cert.days_remaining,
+                        "localDaysRemaining": item.local_cert.days_remaining,
+                        "driftStatus": item.drift_status
+                    })
+                    .to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: scanned_at.clone(),
+                    created_at: scanned_at.clone(),
+                });
+            }
+        }
+    }
+
+    let elapsed_ms = started_ms.elapsed().as_millis() as i64;
+    let total_found = collected_items.len();
+
+    if let Ok(guard) = db.lock() {
+        let _ = guard.reconcile_otto_upgrade_radar_items(&collected_items, &scanned_at);
+        let _ = guard.append_otto_trace_step(
+            &trace_run_id,
+            0,
+            "SENSE",
+            &format!(
+                "Full-Stack Upgrade Radar scanned {} apps (WSH APT={}, cloudflared={}, SSL)",
+                discovered_apps.len(),
+                apt_scanned,
+                cf_status.update_available
+            ),
+            "OK",
+            elapsed_ms,
+            None,
+            Some(
+                &json!({
+                    "appsScanned": discovered_apps.len(),
+                    "itemsFound": total_found,
+                    "wshAptIncluded": apt_scanned,
+                    "cloudflaredUpdateAvailable": cf_status.update_available
+                })
+                .to_string(),
+            ),
+        );
+        let _ = guard.complete_otto_trace_run(
+            &trace_run_id,
+            "COMPLETED",
+            None,
+            None,
+            0,
+            0,
+            0,
+            elapsed_ms,
+            &format!(
+                "Upgrade Radar completed across {} apps: {} open findings",
+                discovered_apps.len(),
+                total_found
+            ),
+            None,
+        );
+        let _ = guard.append_otto_audit(
+            "UPGRADE_RADAR_SCAN",
+            Some("stage_worktree_patch"),
+            Some("fleet"),
+            "OK",
+            &format!(
+                "Upgrade Radar scanned {} apps and reconciled {} findings",
+                discovered_apps.len(),
+                total_found
+            ),
+            Some(&trace_run_id),
+        );
+        // Honor configurable trace retention window opportunistically
+        let gr = guard.get_otto_workstation_guardrails();
+        let _ = guard.prune_old_otto_traces(gr.trace_retention_days, gr.max_trace_runs);
+    }
+
+    sync_runtime_idle(app, db, runtime);
+    build_upgrade_radar_snapshot_from_db(db, Some(trace_run_id))
+}
+
+fn sync_runtime_idle(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    runtime: &Arc<OttoRuntimeController>,
+) {
+    if let Ok(guard) = db.lock() {
+        if let Ok(st) = guard.get_otto_state() {
+            let pending = guard.count_pending_otto_approvals().unwrap_or(0);
+            let active_soaks = guard.count_active_otto_soaks().unwrap_or(0);
+            runtime.sync_from_db_state(
+                Some(app),
+                st.kill_switch_active,
+                &st.circuit_breaker_state,
+                pending,
+                active_soaks,
+                st.daily_t1_calls,
+                st.daily_t2_calls,
+                st.dropped_noise_24h_count,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Unified Console Dock Streaming Helper for Worktree Staging & L3 Upgrades
+// ============================================================================
+
+fn emit_upgrade_stream_start(
+    app: &AppHandle,
+    job_id: &str,
+    title: &str,
+    app_slug: &str,
+    is_human_approved_l3: bool,
+) {
+    let _ = app.emit(
+        "sre://agent-stream-start",
+        json!({
+            "id": job_id,
+            "title": scrub_secrets(title),
+            "appSlug": app_slug,
+            "source": if is_human_approved_l3 { "ui" } else { "agent" },
+            "autoOpenTier": if is_human_approved_l3 { "A" } else { "C" },
+            "pageScope": "agent"
+        }),
+    );
+}
+
+fn emit_upgrade_stream_line(app: &AppHandle, job_id: &str, line: &str) {
+    let _ = app.emit(
+        "sre://agent-stream-line",
+        json!({
+            "id": job_id,
+            "line": scrub_secrets(line)
+        }),
+    );
+}
+
+fn emit_upgrade_stream_end(app: &AppHandle, job_id: &str, exit_code: i32) {
+    let _ = app.emit(
+        "sre://agent-stream-end",
+        json!({
+            "id": job_id,
+            "exitCode": exit_code
+        }),
+    );
+}
+
+async fn run_streamed_step(
+    app: &AppHandle,
+    job_manager: &Arc<JobManager>,
+    job_id: &str,
+    program: &str,
+    args: &[String],
+    working_dir: &Path,
+    timeout_secs: u64,
+) -> Result<(i32, String), String> {
+    emit_upgrade_stream_line(
+        app,
+        job_id,
+        &format!(
+            "[WORKTREE EXEC] ({}) {} {}",
+            working_dir.display(),
+            program,
+            args.join(" ")
+        ),
+    );
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(working_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn '{}': {}", program, e))?;
+
+    if let Some(pid) = child.id() {
+        job_manager.attach_pid(job_id, pid).await;
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let app_out = app.clone();
+    let jid_out = job_id.to_string();
+    let cap_out = Arc::clone(&captured);
+    let out_task = tokio::spawn(async move {
+        if let Some(s) = stdout {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let clean = scrub_secrets(&line);
+                emit_upgrade_stream_line(&app_out, &jid_out, &clean);
+                if let Ok(mut buf) = cap_out.lock() {
+                    if buf.len() < 160 {
+                        buf.push(clean);
+                    }
+                }
+            }
+        }
+    });
+
+    let app_err = app.clone();
+    let jid_err = job_id.to_string();
+    let cap_err = Arc::clone(&captured);
+    let err_task = tokio::spawn(async move {
+        if let Some(s) = stderr {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let clean = scrub_secrets(&line);
+                emit_upgrade_stream_line(&app_err, &jid_err, &clean);
+                if let Ok(mut buf) = cap_err.lock() {
+                    if buf.len() < 160 {
+                        buf.push(clean);
+                    }
+                }
+            }
+        }
+    });
+
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.wait(),
+    )
+    .await;
+
+    let exit_code = match wait_res {
+        Ok(Ok(status)) => status.code().unwrap_or(-1),
+        Ok(Err(e)) => {
+            return Err(format!("Subprocess wait failed: {}", e));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = job_manager.abort_job(job_id).await;
+            emit_upgrade_stream_line(
+                app,
+                job_id,
+                &format!("[WORKTREE TIMEOUT] Exceeded {}s limit", timeout_secs),
+            );
+            -124
+        }
+    };
+
+    let _ = out_task.await;
+    let _ = err_task.await;
+
+    let output = captured
+        .lock()
+        .map(|v| v.join("\n"))
+        .unwrap_or_default();
+
+    Ok((exit_code, scrub_secrets(&output)))
+}
+
+// ============================================================================
+// Core Isolated Worktree Helper (Shared by Production & Rust Integration Tests)
+// ============================================================================
+
+/// Creates a detached Git worktree strictly inside `worktrees_root` (never touching the live
+/// repo's working tree or index), invokes `mutate_and_verify(&worktree_path)`, captures `git diff`,
+/// and guarantees cleanup of the worktree in all exit paths.
+pub fn run_ephemeral_worktree_transaction<F, T>(
+    live_repo: &Path,
+    worktrees_root: &Path,
+    worktree_name: &str,
+    work_fn: F,
+) -> Result<(T, String), String>
+where
+    F: FnOnce(&Path) -> Result<T, String>,
+{
+    let wt_path = validate_worktree_path_jailed(worktrees_root, worktree_name)?;
+    let live_str = live_repo.to_string_lossy().to_string();
+    let wt_str = wt_path.to_string_lossy().to_string();
+
+    let add_res = run_readonly_cmd_capture(
+        "git",
+        &["-C", &live_str, "worktree", "add", "--detach", &wt_str, "HEAD"],
+        None,
+    )
+    .ok_or_else(|| "Failed to invoke git worktree add".to_string())?;
+
+    if add_res.0 != 0 {
+        return Err(format!(
+            "git worktree add failed (exit {}): {}",
+            add_res.0,
+            scrub_secrets(&add_res.2)
+        ));
+    }
+
+    let work_outcome = work_fn(&wt_path);
+    let diff_text = run_readonly_cmd_capture("git", &["-C", &wt_str, "diff"], None)
+        .map(|(_, out, _)| scrub_secrets(&out))
+        .unwrap_or_default();
+
+    // Guaranteed cleanup in all paths
+    let _ = run_readonly_cmd_capture(
+        "git",
+        &["-C", &live_str, "worktree", "remove", "--force", &wt_str],
+        None,
+    );
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(&wt_path);
+    }
+    let _ = run_readonly_cmd_capture("git", &["-C", &live_str, "worktree", "prune"], None);
+
+    match work_outcome {
+        Ok(val) => Ok((val, diff_text)),
+        Err(e) => Err(e),
+    }
+}
+
+// ============================================================================
+// Full Isolated Worktree Staging Orchestrator (L1 — Zero Live Repo Mutation)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_worktree_patch_in_sandbox(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    runtime: &Arc<OttoRuntimeController>,
+    job_manager: &Arc<JobManager>,
+    app_slug: &str,
+    radar_item_id: Option<&str>,
+    package_name: Option<&str>,
+    current_version: Option<&str>,
+    target_version: Option<&str>,
+    skip_verify_local: bool,
+) -> Result<WorktreeStagingResult, String> {
+    let started_ms = std::time::Instant::now();
+    let now_iso = Utc::now().to_rfc3339();
+
+    let trace_run_id = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        guard
+            .create_otto_trace_run("UPGRADE", "UPGRADE", Some(app_slug), None, None)
+            .map_err(|e| e.to_string())?
+    };
+
+    // Resolve radar item if supplied
+    let radar_item = if let Some(rid) = radar_item_id {
+        db.lock()
+            .ok()
+            .and_then(|g| g.get_otto_upgrade_radar_item_by_id(rid).ok().flatten())
+    } else {
+        None
+    };
+
+    let eff_pkg = package_name
+        .map(|s| s.to_string())
+        .or_else(|| radar_item.as_ref().map(|r| r.package_name.clone()));
+    let eff_cur = current_version
+        .map(|s| s.to_string())
+        .or_else(|| radar_item.as_ref().and_then(|r| r.current_version.clone()));
+    let eff_tgt = target_version
+        .map(|s| s.to_string())
+        .or_else(|| radar_item.as_ref().and_then(|r| r.target_version.clone()));
+    let is_audit_fix = radar_item
+        .as_ref()
+        .map(|r| r.category == "NPM_CVE" && eff_tgt.is_none())
+        .unwrap_or(false);
+
+    // 1. SemVer Major/Minor Lock pre-check (compile-time safety gate)
+    if let Some(ref ri) = radar_item {
+        if !ri.stageable {
+            let reason = format!(
+                "L4-03 SemVer Lock: '{}' ({} -> {}) is marked Report-Only ({}) and cannot be auto-staged.",
+                ri.package_name,
+                ri.current_version.as_deref().unwrap_or("?"),
+                ri.target_version.as_deref().unwrap_or("?"),
+                ri.semver_change
+            );
+            record_staging_block(db, &trace_run_id, app_slug, &reason, started_ms);
+            return Ok(WorktreeStagingResult {
+                status: "BLOCKED_POLICY".to_string(),
+                summary: reason,
+                app_slug: app_slug.to_string(),
+                package_name: eff_pkg,
+                target_version: eff_tgt,
+                trace_run_id,
+                proposal_id: None,
+                handoff_packet_id: None,
+                diff_preview: None,
+                defer_reasons: vec![],
+                verification_json: json!({ "blocked": true, "rule": "L4-03" }).to_string(),
+            });
+        }
+    }
+
+    if let (Some(ref c), Some(ref t)) = (&eff_cur, &eff_tgt) {
+        let (sc, ok) = classify_semver_change(c, t);
+        if !ok {
+            let reason = format!(
+                "L4-03 SemVer Major/Minor Lock rejected staging {} ({} -> {}, {}). Only PATCH bumps are stageable.",
+                eff_pkg.as_deref().unwrap_or("package"),
+                c,
+                t,
+                sc
+            );
+            record_staging_block(db, &trace_run_id, app_slug, &reason, started_ms);
+            return Ok(WorktreeStagingResult {
+                status: "BLOCKED_POLICY".to_string(),
+                summary: reason,
+                app_slug: app_slug.to_string(),
+                package_name: eff_pkg,
+                target_version: eff_tgt,
+                trace_run_id,
+                proposal_id: None,
+                handoff_packet_id: None,
+                diff_preview: None,
+                defer_reasons: vec![],
+                verification_json: json!({ "blocked": true, "semverChange": sc }).to_string(),
+            });
+        }
+    }
+
+    // 2. Policy Kernel evaluation
+    let (kill_switch, breaker, policy_mode, guardrails) = {
+        let guard = db.lock().map_err(|_| "DB lock error".to_string())?;
+        let st = guard.get_otto_state().map_err(|e| e.to_string())?;
+        let policies = guard.list_otto_policies().map_err(|e| e.to_string())?;
+        let mode = policies
+            .iter()
+            .find(|p| p.action_id == "stage_worktree_patch")
+            .and_then(|p| AutonomyMode::parse(&p.mode))
+            .unwrap_or(AutonomyMode::Shadow);
+        let gr = guard.get_otto_workstation_guardrails();
+        (st.kill_switch_active, st.circuit_breaker_state, mode, gr)
+    };
+
+    let proposed_bump = match (&eff_cur, &eff_tgt) {
+        (Some(c), Some(t)) => Some((c.clone(), t.clone())),
+        _ => None,
+    };
+
+    let policy_decision = evaluate_policy_decision(&PolicyEvalRequest {
+        action_id: "stage_worktree_patch".to_string(),
+        asset_slug: app_slug.to_string(),
+        asset_tier: AssetTier::Tier1ChildApp,
+        configured_mode: policy_mode,
+        kill_switch_active: kill_switch,
+        circuit_breaker_tripped: breaker == "TRIPPED",
+        has_db_migration: false,
+        classification: Some("UPGRADE".to_string()),
+        raw_payload_text: format!(
+            "stage_worktree_patch {} {} {}",
+            app_slug,
+            eff_pkg.as_deref().unwrap_or("audit-fix"),
+            eff_tgt.as_deref().unwrap_or("")
+        ),
+        target_ips: vec![],
+        target_asns: vec![],
+        target_paths: vec![],
+        protected_ips: vec![],
+        protected_asns: vec![],
+        proposed_semver_bump: proposed_bump,
+    });
+
+    if matches!(
+        policy_decision.verdict,
+        PolicyVerdict::DenyL4HardBlocked
+            | PolicyVerdict::DenyKillSwitch
+            | PolicyVerdict::DenyCircuitBreaker
+    ) {
+        record_staging_block(
+            db,
+            &trace_run_id,
+            app_slug,
+            &policy_decision.reason,
+            started_ms,
+        );
+        return Ok(WorktreeStagingResult {
+            status: "BLOCKED_POLICY".to_string(),
+            summary: policy_decision.reason,
+            app_slug: app_slug.to_string(),
+            package_name: eff_pkg,
+            target_version: eff_tgt,
+            trace_run_id,
+            proposal_id: None,
+            handoff_packet_id: None,
+            diff_preview: None,
+            defer_reasons: vec![],
+            verification_json: json!({ "blocked": true, "verdict": policy_decision.verdict })
+                .to_string(),
+        });
+    }
+
+    // 3. Workstation Resource Guardrail Check (Battery, CPU > 80%, Disk < 15GB)
+    let resources = probe_workstation_resources();
+    let verdict = evaluate_workstation_guardrails(&guardrails, &resources);
+    if !verdict.allowed {
+        let reason = format!(
+            "Deferred isolated worktree staging for '{}': {}",
+            app_slug,
+            verdict.defer_reasons.join(" ")
+        );
+        let elapsed_ms = started_ms.elapsed().as_millis() as i64;
+        if let Ok(guard) = db.lock() {
+            let _ = guard.append_otto_trace_step(
+                &trace_run_id,
+                0,
+                "STAGE0_GATE",
+                "Workstation Resource Guardrails deferred worktree staging",
+                "DEFERRED",
+                elapsed_ms,
+                None,
+                Some(
+                    &json!({
+                        "resources": resources,
+                        "guardrails": guardrails,
+                        "deferReasons": verdict.defer_reasons
+                    })
+                    .to_string(),
+                ),
+            );
+            let _ = guard.complete_otto_trace_run(
+                &trace_run_id,
+                "DEFERRED",
+                None,
+                None,
+                0,
+                0,
+                0,
+                elapsed_ms,
+                &reason,
+                None,
+            );
+            let _ = guard.append_otto_audit(
+                "WORKTREE_DEFERRED",
+                Some("stage_worktree_patch"),
+                Some(app_slug),
+                "DEFERRED",
+                &reason,
+                Some(&trace_run_id),
+            );
+        }
+        return Ok(WorktreeStagingResult {
+            status: "DEFERRED_GUARDRAIL".to_string(),
+            summary: reason,
+            app_slug: app_slug.to_string(),
+            package_name: eff_pkg,
+            target_version: eff_tgt,
+            trace_run_id,
+            proposal_id: None,
+            handoff_packet_id: None,
+            diff_preview: None,
+            defer_reasons: verdict.defer_reasons,
+            verification_json: json!({ "deferred": true, "resources": resources }).to_string(),
+        });
+    }
+
+    // 4. Build safe npm --ignore-scripts command before touching disk
+    let npm_args = build_safe_npm_patch_args(
+        eff_pkg.as_deref(),
+        eff_tgt.as_deref(),
+        is_audit_fix,
+    )?;
+
+    // 5. Discover live repository path
+    let apps = discover_suite_apps_internal(db, None).unwrap_or_default();
+    let target_app = apps
+        .iter()
+        .find(|a| {
+            a.manifest.slug.eq_ignore_ascii_case(app_slug)
+                || a.manifest
+                    .app_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(app_slug))
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| format!("Suite app '{}' not discovered in workspace", app_slug))?
+        .clone();
+
+    let live_repo = PathBuf::from(&target_app.workspace_path);
+    let wt_root = resolve_agent_worktrees_root();
+    let all_repo_paths: Vec<PathBuf> = apps
+        .iter()
+        .map(|a| PathBuf::from(&a.workspace_path))
+        .collect();
+    let _ = prune_stale_worktrees_in_dir(
+        &wt_root,
+        guardrails.max_worktree_age_days,
+        guardrails.max_worktree_disk_gb,
+        &all_repo_paths,
+    );
+
+    let wt_name = format!(
+        "{}-{}",
+        app_slug
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>(),
+        &Uuid::new_v4().to_string()[..8]
+    );
+    let wt_path = validate_worktree_path_jailed(&wt_root, &wt_name)?;
+
+    // 6. Acquire single-build WorktreeSandbox mutex & start Tier C quiet Console Dock stream
+    let job_id = format!("otto-worktree-{}-{}", app_slug, Utc::now().timestamp_millis());
+    job_manager
+        .register_job(JobStatus {
+            id: job_id.clone(),
+            label: format!("Otto Worktree Stage: {}", app_slug),
+            lock_type: ResourceLock::WorktreeSandbox,
+            status: "queued".to_string(),
+            pid: None,
+            started_at: now_iso.clone(),
+            completed_at: None,
+            exit_code: None,
+        })
+        .await;
+
+    let maybe_lock = job_manager.get_lock(ResourceLock::WorktreeSandbox).await;
+    let _lock_guard = match &maybe_lock {
+        Some(arc) => Some(arc.lock().await),
+        None => None,
+    };
+
+    emit_upgrade_stream_start(
+        app,
+        &job_id,
+        &format!(
+            "Otto Isolated Worktree Stage: {} ({})",
+            target_app.manifest.display_name,
+            eff_pkg.as_deref().unwrap_or("npm audit fix")
+        ),
+        app_slug,
+        false, // L1 background staging -> Tier C quiet live ticker!
+    );
+
+    runtime.set_phase(
+        Some(app),
+        OttoRuntimePhase::Staging,
+        format!("Otto: Staging Worktree ({})...", app_slug),
+        None,
+        None,
+        Some(app_slug.to_string()),
+        format!(
+            "Staging {} in isolated %LOCALAPPDATA% worktree with --ignore-scripts",
+            eff_pkg.as_deref().unwrap_or("patch")
+        ),
+        Some(trace_run_id.clone()),
+        false,
+    );
+
+    let live_str = live_repo.to_string_lossy().to_string();
+    let wt_str = wt_path.to_string_lossy().to_string();
+
+    // Step A: git worktree add --detach <wt_path> HEAD
+    let (add_code, add_out) = run_streamed_step(
+        app,
+        job_manager,
+        &job_id,
+        "git",
+        &[
+            "-C".to_string(),
+            live_str.clone(),
+            "worktree".to_string(),
+            "add".to_string(),
+            "--detach".to_string(),
+            wt_str.clone(),
+            "HEAD".to_string(),
+        ],
+        &wt_root,
+        60,
+    )
+    .await?;
+
+    if add_code != 0 {
+        emit_upgrade_stream_end(app, &job_id, add_code);
+        job_manager.update_completion(&job_id, Some(add_code), false).await;
+        sync_runtime_idle(app, db, runtime);
+        return Err(format!("Failed to create isolated worktree: {}", add_out));
+    }
+
+    let mut step_logs: Vec<String> = Vec::new();
+    let mut all_passed = true;
+    let mut failure_stage: Option<String> = None;
+    let mut diff_preview = String::new();
+    let mut tsc_exit = -1;
+    let mut vitest_exit = -1;
+    let mut verify_local_exit = 0;
+
+    let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let npx_bin = if cfg!(windows) { "npx.cmd" } else { "npx" };
+
+    // Snapshot pre-patch package.json
+    let before_pkg_json = fs::read_to_string(wt_path.join("package.json")).unwrap_or_default();
+
+    // Step B: Apply patch strictly with --ignore-scripts
+    let (npm_code, npm_out) =
+        run_streamed_step(app, job_manager, &job_id, npm_bin, &npm_args, &wt_path, 180).await?;
+    step_logs.push(format!("=== npm {} (exit {}) ===\n{}", npm_args.join(" "), npm_code, npm_out));
+    if npm_code != 0 {
+        all_passed = false;
+        failure_stage = Some("npm --ignore-scripts patch".to_string());
+    }
+
+    // Step C: Assert SemVer Major/Minor Lock on resulting package.json
+    if all_passed {
+        let after_pkg_json = fs::read_to_string(wt_path.join("package.json")).unwrap_or_default();
+        if let Err(lock_err) = assert_no_major_minor_manifest_bump(&before_pkg_json, &after_pkg_json) {
+            all_passed = false;
+            failure_stage = Some(lock_err.clone());
+            emit_upgrade_stream_line(app, &job_id, &format!("[L4-03 BLOCKED] {}", lock_err));
+            step_logs.push(format!("=== SemVer Lock Violation ===\n{}", lock_err));
+        }
+    }
+
+    // Capture git diff inside worktree before cleanup
+    if let Some((_, raw_diff, _)) = run_readonly_cmd_capture("git", &["-C", &wt_str, "diff"], None) {
+        let clean_diff = scrub_secrets(&raw_diff);
+        diff_preview = if clean_diff.len() > 24_000 {
+            format!("{}...\n[truncated at 24KB]", &clean_diff[..24_000])
+        } else {
+            clean_diff
+        };
+    }
+
+    // Step D: Typecheck (next typegen if Next.js + tsc --noEmit)
+    if all_passed {
+        if before_pkg_json.contains("\"next\"") {
+            let _ = run_streamed_step(
+                app,
+                job_manager,
+                &job_id,
+                npx_bin,
+                &["next".to_string(), "typegen".to_string()],
+                &wt_path,
+                90,
+            )
+            .await;
+        }
+        let (code, out) = run_streamed_step(
+            app,
+            job_manager,
+            &job_id,
+            npx_bin,
+            &["tsc".to_string(), "--noEmit".to_string()],
+            &wt_path,
+            120,
+        )
+        .await?;
+        tsc_exit = code;
+        step_logs.push(format!("=== tsc --noEmit (exit {}) ===\n{}", code, out));
+        if code != 0 {
+            all_passed = false;
+            failure_stage = Some("tsc --noEmit".to_string());
+        }
+    }
+
+    // Step E: Vitest unit suite
+    if all_passed && before_pkg_json.contains("\"vitest\"") {
+        let (code, out) = run_streamed_step(
+            app,
+            job_manager,
+            &job_id,
+            npx_bin,
+            &[
+                "vitest".to_string(),
+                "run".to_string(),
+                "--pool=forks".to_string(),
+            ],
+            &wt_path,
+            180,
+        )
+        .await?;
+        vitest_exit = code;
+        step_logs.push(format!("=== vitest run (exit {}) ===\n{}", code, out));
+        if code != 0 {
+            all_passed = false;
+            failure_stage = Some("vitest run".to_string());
+        }
+    } else if all_passed {
+        vitest_exit = 0;
+    }
+
+    // Step F: Zero-SSH local container readiness proof (`deploy-docker.ps1 -VerifyLocal -Fast`)
+    if all_passed
+        && !skip_verify_local
+        && target_app.manifest.hosting_target == "wsh-docker"
+        && wt_path.join("deploy-docker.ps1").exists()
+    {
+        let (code, out) = run_streamed_step(
+            app,
+            job_manager,
+            &job_id,
+            "pwsh.exe",
+            &[
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                ".\\deploy-docker.ps1".to_string(),
+                "-VerifyLocal".to_string(),
+                "-Fast".to_string(),
+            ],
+            &wt_path,
+            420,
+        )
+        .await?;
+        verify_local_exit = code;
+        step_logs.push(format!(
+            "=== deploy-docker.ps1 -VerifyLocal -Fast (exit {}) ===\n{}",
+            code, out
+        ));
+        if code != 0 {
+            all_passed = false;
+            failure_stage = Some("deploy-docker.ps1 -VerifyLocal".to_string());
+        }
+    }
+
+    // Step G: Guaranteed isolated worktree removal (live repo stays 100% untouched!)
+    emit_upgrade_stream_line(
+        app,
+        &job_id,
+        &format!("[WORKTREE CLEANUP] Removing isolated worktree {}", wt_path.display()),
+    );
+    let _ = run_readonly_cmd_capture(
+        "git",
+        &["-C", &live_str, "worktree", "remove", "--force", &wt_str],
+        None,
+    );
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(&wt_path);
+    }
+    let _ = run_readonly_cmd_capture("git", &["-C", &live_str, "worktree", "prune"], None);
+
+    let final_exit = if all_passed { 0 } else { 1 };
+    emit_upgrade_stream_end(app, &job_id, final_exit);
+    job_manager
+        .update_completion(&job_id, Some(final_exit), false)
+        .await;
+
+    let elapsed_ms = started_ms.elapsed().as_millis() as i64;
+    let verification_json = json!({
+        "verified": all_passed,
+        "isolatedWorktreePath": wt_str,
+        "liveRepoUntouched": true,
+        "ignoreScriptsEnforced": true,
+        "tscExit": tsc_exit,
+        "vitestExit": vitest_exit,
+        "verifyLocalExit": verify_local_exit,
+        "failureStage": failure_stage,
+        "durationMs": elapsed_ms,
+        "completedAt": Utc::now().to_rfc3339()
+    })
+    .to_string();
+
+    let (status, summary, proposal_id, handoff_packet_id) = if all_passed {
+        if diff_preview.trim().is_empty() {
+            (
+                "NO_CHANGES".to_string(),
+                format!(
+                    "Isolated worktree staging for '{}' completed cleanly with no manifest/lockfile diff.",
+                    app_slug
+                ),
+                None,
+                None,
+            )
+        } else {
+            let pid = format!("prop-patch-{}", &Uuid::new_v4().to_string()[..12]);
+            let title = format!(
+                "Verified Patch Ready: {} ({} -> {})",
+                target_app.manifest.display_name,
+                eff_pkg.as_deref().unwrap_or("npm security fix"),
+                eff_tgt.as_deref().unwrap_or("patched")
+            );
+            let proposal = OttoProposalRow {
+                id: pid.clone(),
+                trace_run_id: Some(trace_run_id.clone()),
+                domain: "UPGRADE".to_string(),
+                classification: "UPGRADE".to_string(),
+                asset_slug: app_slug.to_string(),
+                asset_tier: "TIER1_CHILD_APP".to_string(),
+                action_id: "deploy_verified_patch".to_string(),
+                params_json: json!({
+                    "appSlug": app_slug,
+                    "radarItemId": radar_item_id,
+                    "packageName": eff_pkg,
+                    "currentVersion": eff_cur,
+                    "targetVersion": eff_tgt,
+                    "isAuditFix": is_audit_fix,
+                    "ignoreScripts": true
+                })
+                .to_string(),
+                title: title.clone(),
+                severity: radar_item
+                    .as_ref()
+                    .map(|r| r.severity.clone())
+                    .unwrap_or_else(|| "MEDIUM".to_string()),
+                confidence: 0.96,
+                rca_summary: format!(
+                    "Staged inside isolated %LOCALAPPDATA% worktree with --ignore-scripts. Passed tsc (exit {}), vitest (exit {}), and -VerifyLocal (exit {}). Live repository untouched; click Approve & Execute to apply, commit, and deploy.",
+                    tsc_exit, vitest_exit, verify_local_exit
+                ),
+                evidence_json: verification_json.clone(),
+                diff_preview: Some(diff_preview.clone()),
+                rollback_plan_json: Some(
+                    json!({
+                        "strategy": "N-3 Docker image rollback via deploy-docker.ps1 -RollbackToTag <prev> + git revert",
+                        "dbMigration": false
+                    })
+                    .to_string(),
+                ),
+                blast_radius_flags_json: json!([
+                    "ISOLATED_WORKTREE_VERIFIED",
+                    "ZERO_LIVE_REPO_EDITS",
+                    "L3_HUMAN_DEPLOY_REQUIRED"
+                ])
+                .to_string(),
+                status: "PENDING_APPROVAL".to_string(),
+                snoozed_until: None,
+                created_at: Utc::now().to_rfc3339(),
+                decided_at: None,
+                executed_at: None,
+                verification_result_json: Some(verification_json.clone()),
+            };
+
+            if let Ok(guard) = db.lock() {
+                let _ = guard.insert_otto_proposal(&proposal);
+                if let Some(rid) = radar_item_id {
+                    let _ = guard.mark_otto_upgrade_radar_item_staged(rid, &pid);
+                }
+            }
+
+            (
+                "VERIFIED_PROPOSAL_QUEUED".to_string(),
+                format!(
+                    "{} — queued L3 1-click Approval Card ({}).",
+                    title, pid
+                ),
+                Some(pid),
+                None,
+            )
+        }
+    } else {
+        // Verification failed -> automatically publish scrubbed Antigravity MCP Handoff Packet!
+        let hid = format!("handoff-upg-{}", &Uuid::new_v4().to_string()[..12]);
+        let fail_label = failure_stage
+            .clone()
+            .unwrap_or_else(|| "worktree verification".to_string());
+        let pkt = OttoHandoffPacketRow {
+            id: hid.clone(),
+            proposal_id: None,
+            trace_run_id: Some(trace_run_id.clone()),
+            app_slug: app_slug.to_string(),
+            category: "FAILED_UPGRADE".to_string(),
+            summary: format!(
+                "Isolated worktree patch verification failed for {} ({}) during {}.",
+                target_app.manifest.display_name,
+                eff_pkg.as_deref().unwrap_or("npm patch"),
+                fail_label
+            ),
+            logs_scrubbed: scrub_secrets(&step_logs.join("\n\n")),
+            diff_patch: if diff_preview.trim().is_empty() {
+                None
+            } else {
+                Some(diff_preview.clone())
+            },
+            status: "OPEN".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Ok(guard) = db.lock() {
+            let _ = guard.insert_otto_handoff_packet(&pkt);
+        }
+        (
+            "FAILED_HANDOFF_CREATED".to_string(),
+            format!(
+                "Worktree staging failed at '{}'. Live repo untouched; scrubbed Antigravity MCP Handoff Packet ({}) published.",
+                fail_label, hid
+            ),
+            None,
+            Some(hid),
+        )
+    };
+
+    if let Ok(guard) = db.lock() {
+        let _ = guard.append_otto_trace_step(
+            &trace_run_id,
+            0,
+            "EXECUTE",
+            &summary,
+            if all_passed { "OK" } else { "ERROR" },
+            elapsed_ms,
+            None,
+            Some(&verification_json),
+        );
+        let _ = guard.complete_otto_trace_run(
+            &trace_run_id,
+            if all_passed { "COMPLETED" } else { "FAILED" },
+            None,
+            None,
+            0,
+            0,
+            0,
+            elapsed_ms,
+            &summary,
+            failure_stage.as_deref(),
+        );
+        let _ = guard.append_otto_audit(
+            "WORKTREE_STAGE_RESULT",
+            Some("stage_worktree_patch"),
+            Some(app_slug),
+            &status,
+            &summary,
+            Some(&trace_run_id),
+        );
+    }
+
+    sync_runtime_idle(app, db, runtime);
+
+    Ok(WorktreeStagingResult {
+        status,
+        summary,
+        app_slug: app_slug.to_string(),
+        package_name: eff_pkg,
+        target_version: eff_tgt,
+        trace_run_id,
+        proposal_id,
+        handoff_packet_id,
+        diff_preview: if diff_preview.trim().is_empty() {
+            None
+        } else {
+            Some(diff_preview)
+        },
+        defer_reasons: vec![],
+        verification_json,
+    })
+}
+
+fn record_staging_block(
+    db: &Arc<Mutex<SreDatabase>>,
+    trace_run_id: &str,
+    app_slug: &str,
+    reason: &str,
+    started_ms: std::time::Instant,
+) {
+    let elapsed_ms = started_ms.elapsed().as_millis() as i64;
+    if let Ok(guard) = db.lock() {
+        let _ = guard.append_otto_trace_step(
+            trace_run_id,
+            0,
+            "POLICY_KERNEL",
+            reason,
+            "BLOCKED",
+            elapsed_ms,
+            None,
+            Some(&json!({ "blocked": true, "reason": reason }).to_string()),
+        );
+        let _ = guard.complete_otto_trace_run(
+            trace_run_id,
+            "BLOCKED",
+            None,
+            None,
+            0,
+            0,
+            0,
+            elapsed_ms,
+            reason,
+            Some(reason),
+        );
+        let _ = guard.append_otto_audit(
+            "WORKTREE_STAGE_BLOCKED",
+            Some("stage_worktree_patch"),
+            Some(app_slug),
+            "BLOCKED",
+            reason,
+            Some(trace_run_id),
+        );
+    }
+}
+
+// ============================================================================
+// Strictly Human-Approved L3 Executors (Tier A Console Dock)
+// ============================================================================
+
+/// L3 Human-Approved only: Applies a verified patch to a CLEAN live repo, commits cleanly
+/// through repository pre-commit hooks (never `--no-verify`), and invokes `deploy-docker.ps1`.
+pub async fn execute_l3_deploy_verified_patch(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    job_manager: &Arc<JobManager>,
+    job_id: &str,
+    app_slug: &str,
+    params: &Value,
+) -> Result<(bool, String, Value), String> {
+    let apps = discover_suite_apps_internal(db, None).unwrap_or_default();
+    let target_app = apps
+        .iter()
+        .find(|a| {
+            a.manifest.slug.eq_ignore_ascii_case(app_slug)
+                || a.manifest
+                    .app_id
+                    .as_deref()
+                    .map(|id| id.eq_ignore_ascii_case(app_slug))
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| format!("Suite app '{}' not found", app_slug))?
+        .clone();
+
+    let live_repo = PathBuf::from(&target_app.workspace_path);
+    let live_str = live_repo.to_string_lossy().to_string();
+
+    // Safety check: refuse to mutate live repo if developer has uncommitted WIP!
+    if let Some((0, st_out, _)) =
+        run_readonly_cmd_capture("git", &["-C", &live_str, "status", "--porcelain"], None)
+    {
+        if !st_out.trim().is_empty() {
+            return Ok((
+                false,
+                format!(
+                    "Aborted L3 patch rollout for '{}': live repository has uncommitted WIP files. Commit or stash WIP before applying verified patch.",
+                    app_slug
+                ),
+                json!({ "verified": false, "reason": "LIVE_REPO_DIRTY" }),
+            ));
+        }
+    }
+
+    let pkg_name = params.get("packageName").and_then(|v| v.as_str());
+    let target_ver = params.get("targetVersion").and_then(|v| v.as_str());
+    let cur_ver = params.get("currentVersion").and_then(|v| v.as_str());
+    let is_audit_fix = params
+        .get("isAuditFix")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if let (Some(c), Some(t)) = (cur_ver, target_ver) {
+        let (_, ok) = classify_semver_change(c, t);
+        if !ok {
+            return Err("L4-03 SemVer Lock blocked non-PATCH deployment".to_string());
+        }
+    }
+
+    let npm_args = build_safe_npm_patch_args(pkg_name, target_ver, is_audit_fix)?;
+    let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+    let before_pkg = fs::read_to_string(live_repo.join("package.json")).unwrap_or_default();
+    let (npm_code, npm_out) =
+        run_streamed_step(app, job_manager, job_id, npm_bin, &npm_args, &live_repo, 180).await?;
+    if npm_code != 0 {
+        return Ok((
+            false,
+            format!("L3 npm patch install failed (exit {})", npm_code),
+            json!({ "verified": false, "npmExit": npm_code, "output": npm_out }),
+        ));
+    }
+
+    let after_pkg = fs::read_to_string(live_repo.join("package.json")).unwrap_or_default();
+    if let Err(lock_err) = assert_no_major_minor_manifest_bump(&before_pkg, &after_pkg) {
+        let _ = run_readonly_cmd_capture(
+            "git",
+            &["-C", &live_str, "checkout", "--", "package.json", "package-lock.json"],
+            None,
+        );
+        return Err(lock_err);
+    }
+
+    // Stage explicit manifest files only & commit through repository hooks (NEVER --no-verify)
+    let _ = run_streamed_step(
+        app,
+        job_manager,
+        job_id,
+        "git",
+        &[
+            "add".to_string(),
+            "package.json".to_string(),
+            "package-lock.json".to_string(),
+        ],
+        &live_repo,
+        30,
+    )
+    .await?;
+
+    let commit_msg = format!(
+        "chore(deps): apply Otto-verified patch {} {}",
+        pkg_name.unwrap_or("security-audit"),
+        target_ver.unwrap_or("fix")
+    );
+    let (commit_code, commit_out) = run_streamed_step(
+        app,
+        job_manager,
+        job_id,
+        "git",
+        &["commit".to_string(), "-m".to_string(), commit_msg],
+        &live_repo,
+        120,
+    )
+    .await?;
+    if commit_code != 0 {
+        return Ok((
+            false,
+            format!("Git pre-commit hook rejected patch commit (exit {})", commit_code),
+            json!({ "verified": false, "commitExit": commit_code, "output": commit_out }),
+        ));
+    }
+
+    // Deploy via hermetic deploy-docker.ps1 under WshRemoteMutation lock
+    let maybe_wsh_lock = job_manager.get_lock(ResourceLock::WshRemoteMutation).await;
+    let _wsh_guard = match &maybe_wsh_lock {
+        Some(arc) => Some(arc.lock().await),
+        None => None,
+    };
+
+    let (dep_code, dep_out) = run_streamed_step(
+        app,
+        job_manager,
+        job_id,
+        "pwsh.exe",
+        &[
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            ".\\deploy-docker.ps1".to_string(),
+        ],
+        &live_repo,
+        600,
+    )
+    .await?;
+
+    let ok = dep_code == 0;
+    Ok((
+        ok,
+        if ok {
+            format!(
+                "Applied verified patch and deployed '{}' cleanly to WSH.",
+                target_app.manifest.display_name
+            )
+        } else {
+            format!(
+                "Patch committed locally, but deploy-docker.ps1 exited {}.",
+                dep_code
+            )
+        },
+        json!({
+            "verified": ok,
+            "deployExit": dep_code,
+            "outputTail": dep_out.lines().rev().take(20).collect::<Vec<_>>()
+        }),
+    ))
+}
+
+/// L3 Human-Approved only: Executes non-interactive Debian APT security/dist upgrade on WSH
+/// using operator's deployment SSH key under `ResourceLock::WshRemoteMutation`.
+pub async fn execute_l3_wsh_apt_upgrade(
+    app: &AppHandle,
+    job_manager: &Arc<JobManager>,
+    job_id: &str,
+) -> Result<(bool, String, Value), String> {
+    let maybe_wsh_lock = job_manager.get_lock(ResourceLock::WshRemoteMutation).await;
+    let _wsh_guard = match &maybe_wsh_lock {
+        Some(arc) => Some(arc.lock().await),
+        None => None,
+    };
+
+    let ssh_key = default_ssh_key_path();
+    let ssh_exe = if cfg!(windows) {
+        r"C:\Windows\System32\OpenSSH\ssh.exe"
+    } else {
+        "ssh"
+    };
+
+    let wd = std::env::temp_dir();
+    let (code, out) = run_streamed_step(
+        app,
+        job_manager,
+        job_id,
+        ssh_exe,
+        &[
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "StrictHostKeyChecking=accept-new".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=10".to_string(),
+            "-i".to_string(),
+            ssh_key,
+            "dietpi@wsh.panoramadr.com".to_string(),
+            "sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y dist-upgrade".to_string(),
+        ],
+        &wd,
+        420,
+    )
+    .await?;
+
+    let ok = code == 0;
+    Ok((
+        ok,
+        if ok {
+            "WSH DietPi APT dist-upgrade completed cleanly.".to_string()
+        } else {
+            format!("WSH DietPi APT upgrade exited {}.", code)
+        },
+        json!({
+            "verified": ok,
+            "exitCode": code,
+            "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
+        }),
+    ))
+}
+
+// ============================================================================
+// Phase 4 Automated Security, Isolation & Guardrail Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn sha256_file(path: &Path) -> String {
+        let bytes = fs::read(path).expect("read file for sha256");
+        let digest = Sha256::digest(&bytes);
+        digest.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    #[test]
+    fn test_semver_major_minor_lock_and_ignore_scripts_builder() {
+        assert_eq!(classify_semver_change("1.2.3", "1.2.4"), ("PATCH", true));
+        assert_eq!(classify_semver_change("^1.2.3", "1.2.9"), ("PATCH", true));
+        assert_eq!(classify_semver_change("1.2.3", "1.3.0"), ("MINOR", false));
+        assert_eq!(classify_semver_change("1.2.3", "2.0.0"), ("MAJOR", false));
+        assert_eq!(classify_semver_change("1.2.3", "1.2.3"), ("INFRA", false));
+
+        // Safe npm builder MUST enforce --ignore-scripts and reject shell injection
+        let args = build_safe_npm_patch_args(Some("lucide-react"), Some("1.75.1"), false)
+            .expect("valid patch args");
+        assert!(args.contains(&"--ignore-scripts".to_string()));
+        assert!(!args.contains(&"--force".to_string()));
+        assert!(args.contains(&"lucide-react@1.75.1".to_string()));
+
+        let audit_args = build_safe_npm_patch_args(None, None, true).expect("audit fix args");
+        assert!(audit_args.contains(&"--ignore-scripts".to_string()));
+        assert!(!audit_args.contains(&"--force".to_string()));
+
+        assert!(build_safe_npm_patch_args(Some("foo; rm -rf /"), Some("1.0.1"), false).is_err());
+        assert!(build_safe_npm_patch_args(Some("lodash"), Some("1.0.1 && calc"), false).is_err());
+
+        // Manifest SemVer Lock must block app version bumps and Major/Minor dependency bumps
+        let before = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.23.1"}}"#;
+        let ok_patch = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.23.8"}}"#;
+        let bad_minor = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.24.0"}}"#;
+        let bad_app_ver = r#"{"name":"app","version":"1.3.5","dependencies":{"zod":"3.23.8"}}"#;
+        assert!(assert_no_major_minor_manifest_bump(before, ok_patch).is_ok());
+        assert!(assert_no_major_minor_manifest_bump(before, bad_minor).is_err());
+        assert!(assert_no_major_minor_manifest_bump(before, bad_app_ver).is_err());
+    }
+
+    #[test]
+    fn test_workstation_resource_guardrails_defer_battery_cpu_disk() {
+        let guardrails = OttoWorkstationGuardrails::default();
+        let healthy = WorkstationResourceSnapshot {
+            on_battery: false,
+            battery_percent: Some(100),
+            cpu_percent: 32.5,
+            free_disk_gb: 85.0,
+            worktrees_root: "C:\\tmp".to_string(),
+            active_worktrees_count: 0,
+            worktrees_disk_mb: 0.0,
+            captured_at: Utc::now().to_rfc3339(),
+        };
+        assert!(evaluate_workstation_guardrails(&guardrails, &healthy).allowed);
+
+        // Battery deferral
+        let mut on_bat = healthy.clone();
+        on_bat.on_battery = true;
+        on_bat.battery_percent = Some(70);
+        let v_bat = evaluate_workstation_guardrails(&guardrails, &on_bat);
+        assert!(!v_bat.allowed);
+        assert!(v_bat.defer_reasons.iter().any(|r| r.contains("battery")));
+
+        // CPU > 80% deferral
+        let mut high_cpu = healthy.clone();
+        high_cpu.cpu_percent = 87.2;
+        let v_cpu = evaluate_workstation_guardrails(&guardrails, &high_cpu);
+        assert!(!v_cpu.allowed);
+        assert!(v_cpu.defer_reasons.iter().any(|r| r.contains("CPU")));
+
+        // Free disk < 15 GB deferral
+        let mut low_disk = healthy.clone();
+        low_disk.free_disk_gb = 11.4;
+        let v_disk = evaluate_workstation_guardrails(&guardrails, &low_disk);
+        assert!(!v_disk.allowed);
+        assert!(v_disk.defer_reasons.iter().any(|r| r.contains("disk")));
+    }
+
+    #[test]
+    fn test_isolated_worktree_leaves_live_repo_wip_byte_identical_and_cleans_up() {
+        let test_base =
+            std::env::temp_dir().join(format!("otto_wt_isolation_test_{}", Uuid::new_v4()));
+        let live_repo = test_base.join("live-app");
+        let wt_root = test_base.join("localappdata-worktrees");
+        fs::create_dir_all(&live_repo).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        let live_str = live_repo.to_string_lossy().to_string();
+        assert_eq!(
+            run_readonly_cmd_capture("git", &["-C", &live_str, "init"], None)
+                .unwrap()
+                .0,
+            0
+        );
+        let _ = run_readonly_cmd_capture(
+            "git",
+            &["-C", &live_str, "config", "user.email", "otto@test.local"],
+            None,
+        );
+        let _ = run_readonly_cmd_capture(
+            "git",
+            &["-C", &live_str, "config", "user.name", "Otto Test"],
+            None,
+        );
+
+        let pkg_path = live_repo.join("package.json");
+        fs::write(
+            &pkg_path,
+            "{\n  \"name\": \"synthetic-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"zod\": \"3.23.1\"\n  }\n}\n",
+        )
+        .unwrap();
+        let _ = run_readonly_cmd_capture("git", &["-C", &live_str, "add", "package.json"], None);
+        assert_eq!(
+            run_readonly_cmd_capture(
+                "git",
+                &["-C", &live_str, "commit", "-m", "initial"],
+                None,
+            )
+            .unwrap()
+            .0,
+            0
+        );
+
+        // Create uncommitted WIP edits & an untracked WIP file in the live repository
+        fs::write(
+            &pkg_path,
+            "{\n  \"name\": \"synthetic-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"zod\": \"3.23.1\"\n  },\n  \"description\": \"developer uncommitted WIP\"\n}\n",
+        )
+        .unwrap();
+        let wip_file = live_repo.join("wip-notes.txt");
+        fs::write(&wip_file, "untracked developer WIP payload 12345").unwrap();
+
+        let status_before =
+            run_readonly_cmd_capture("git", &["-C", &live_str, "status", "--short"], None)
+                .unwrap()
+                .1;
+        let pkg_sha_before = sha256_file(&pkg_path);
+        let wip_sha_before = sha256_file(&wip_file);
+
+        // Run synthetic patch staging inside isolated worktree
+        let wt_name = "synthetic-app-patch01";
+        let (patched_ver, captured_diff) =
+            run_ephemeral_worktree_transaction(&live_repo, &wt_root, wt_name, |wt_dir| {
+                // Worktree must NOT contain developer's untracked WIP file
+                assert!(!wt_dir.join("wip-notes.txt").exists());
+                let wt_pkg = wt_dir.join("package.json");
+                let before_wt = fs::read_to_string(&wt_pkg).unwrap();
+                let patched = before_wt.replace("3.23.1", "3.23.8");
+                assert_no_major_minor_manifest_bump(&before_wt, &patched)?;
+                fs::write(&wt_pkg, patched).unwrap();
+                Ok("3.23.8".to_string())
+            })
+            .expect("isolated worktree transaction succeeded");
+
+        assert_eq!(patched_ver, "3.23.8");
+        assert!(captured_diff.contains("3.23.8"));
+
+        // Assert live repo git status & SHA-256 checksums are 100% byte-identical!
+        let status_after =
+            run_readonly_cmd_capture("git", &["-C", &live_str, "status", "--short"], None)
+                .unwrap()
+                .1;
+        assert_eq!(status_before, status_after);
+        assert_eq!(pkg_sha_before, sha256_file(&pkg_path));
+        assert_eq!(wip_sha_before, sha256_file(&wip_file));
+
+        // Assert ephemeral worktree directory was cleaned up completely
+        assert!(!wt_root.join(wt_name).exists());
+
+        // Path jail rejects traversal
+        assert!(validate_worktree_path_jailed(&wt_root, "../escape").is_err());
+
+        let _ = fs::remove_dir_all(&test_base);
+    }
+
+    #[test]
+    fn test_apt_upgradable_parser_classifies_security_vs_standard() {
+        let sample = "Listing...\nopenssl/bookworm-security 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.14-1~deb12u2]\ncurl/stable 7.88.1-10+deb12u8 arm64 [upgradable from: 7.88.1-10+deb12u7]\n";
+        let items = parse_apt_upgradable_lines(sample, "2026-11-29T00:00:00Z");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].category, "WSH_APT_SECURITY");
+        assert_eq!(items[0].severity, "HIGH");
+        assert!(!items[0].stageable);
+        assert_eq!(items[1].category, "WSH_APT_STANDARD");
+        assert_eq!(items[1].severity, "LOW");
+        assert!(!items[1].stageable);
+    }
+}

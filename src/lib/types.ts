@@ -900,6 +900,8 @@ export interface McpBridgeStatus {
   lastAction?: AgentActionSummary | null;
   siblingInstances: number;
   isPrimaryElected: boolean;
+  pendingHandoffsCount?: number;
+  recentHandoffs?: OttoHandoffPacketRow[];
 }
 
 export interface SmokeCheckResult {
@@ -1847,6 +1849,7 @@ export interface OttoContextSeed {
     | 'telemetry_alert'
     | 'dietpi_host'
     | 'backup_failure'
+    | 'upgrade_item'
     | 'general';
   entityId: string;
   originView: NavSectionId;
@@ -2016,6 +2019,133 @@ export interface WafLeaseReconcileReportDto {
   revertedCount: number;
   failedCount: number;
   details: string[];
+}
+
+export interface OttoHandoffPacketRow {
+  id: string;
+  proposalId?: string | null;
+  traceRunId?: string | null;
+  appSlug: string;
+  category: string;
+  summary: string;
+  logsScrubbed: string;
+  diffPatch?: string | null;
+  status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED' | string;
+  createdAt: string;
+}
+
+export interface OttoUpgradeRadarItemRow {
+  id: string;
+  assetSlug: string;
+  assetName: string;
+  hostingTarget: string;
+  category:
+    | 'NPM_CVE'
+    | 'NPM_PATCH'
+    | 'NPM_MINOR_MAJOR'
+    | 'SUITE_SYNC'
+    | 'NODE_BASE'
+    | 'WSH_APT_SECURITY'
+    | 'WSH_APT_STANDARD'
+    | 'CLOUDFLARED'
+    | 'SSL_CERT'
+    | string;
+  packageName: string;
+  currentVersion?: string | null;
+  targetVersion?: string | null;
+  semverChange: 'PATCH' | 'MINOR' | 'MAJOR' | 'INFRA' | 'SYNC' | string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO' | string;
+  stageable: boolean;
+  advisorySummary: string;
+  evidenceJson: string;
+  status: 'OPEN' | 'STAGED' | 'SNOOZED' | 'RESOLVED' | string;
+  snoozedUntil?: string | null;
+  stagedProposalId?: string | null;
+  lastScannedAt: string;
+  createdAt: string;
+}
+
+export interface OttoWorkstationGuardrails {
+  pauseOnBattery: boolean;
+  minBatteryPct: number;
+  maxCpuPercent: number;
+  minFreeDiskGb: number;
+  maxConcurrentWorktreeBuilds: number;
+  maxWorktreeDiskGb: number;
+  maxWorktreeAgeDays: number;
+  traceRetentionDays: number;
+  maxTraceRuns: number;
+}
+
+export interface WorkstationResourceSnapshot {
+  onBattery: boolean;
+  batteryPercent?: number | null;
+  cpuPercent: number;
+  freeDiskGb: number;
+  worktreesRoot: string;
+  activeWorktreesCount: number;
+  worktreesDiskMb: number;
+  capturedAt: string;
+}
+
+export interface WorkstationGuardrailVerdict {
+  allowed: boolean;
+  deferReasons: string[];
+}
+
+export interface WorktreePruneSummary {
+  worktreesRoot: string;
+  removedCount: number;
+  reclaimedMb: number;
+  remainingCount: number;
+  remainingMb: number;
+}
+
+export interface OttoUpgradeRadarSummary {
+  totalOpen: number;
+  stageablePatches: number;
+  reportOnlyMinorMajor: number;
+  infraAndSsl: number;
+  suiteSyncDrift: number;
+  stagedVerifiedPatches: number;
+  snoozedCount: number;
+  lastScannedAt?: string | null;
+}
+
+export interface OttoUpgradeRadarSnapshot {
+  items: OttoUpgradeRadarItemRow[];
+  summary: OttoUpgradeRadarSummary;
+  guardrails: OttoWorkstationGuardrails;
+  resources: WorkstationResourceSnapshot;
+  guardrailVerdict: WorkstationGuardrailVerdict;
+  verifiedPatchCounts: Record<string, number>;
+  traceRunId?: string | null;
+}
+
+export interface WorktreeStagingResult {
+  status:
+    | 'VERIFIED_PROPOSAL_QUEUED'
+    | 'DEFERRED_GUARDRAIL'
+    | 'FAILED_HANDOFF_CREATED'
+    | 'NO_CHANGES'
+    | 'BLOCKED_POLICY'
+    | string;
+  summary: string;
+  appSlug: string;
+  packageName?: string | null;
+  targetVersion?: string | null;
+  traceRunId: string;
+  proposalId?: string | null;
+  handoffPacketId?: string | null;
+  diffPreview?: string | null;
+  deferReasons: string[];
+  verificationJson: string;
+}
+
+export interface OttoWorkstationGuardrailsStatusDto {
+  guardrails: OttoWorkstationGuardrails;
+  resources: WorkstationResourceSnapshot;
+  verdict: WorkstationGuardrailVerdict;
 }
 
 

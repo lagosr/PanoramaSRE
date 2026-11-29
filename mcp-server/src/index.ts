@@ -3,6 +3,7 @@ import { instancesDomain } from './domains/instances.ts';
 import { devServersDomain } from './domains/devServers.ts';
 import { compositionDomain } from './domains/composition.ts';
 import { diagnosticsDomain } from './domains/diagnostics.ts';
+import { agentDomain } from './domains/agent.ts';
 import type { McpToolDefinition, SreToolDomain } from './types/ipc.ts';
 
 /**
@@ -14,6 +15,7 @@ export const REGISTERED_DOMAINS: SreToolDomain[] = [
   devServersDomain,
   compositionDomain,
   diagnosticsDomain,
+  agentDomain,
 ];
 
 export function getAllRegisteredTools(): McpToolDefinition[] {

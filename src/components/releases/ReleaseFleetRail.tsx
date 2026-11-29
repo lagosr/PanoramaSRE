@@ -43,6 +43,7 @@ interface ReleaseFleetRailProps {
   networkPosture: NetworkPosture;
   isDeployingAll?: boolean;
   ottoSoaks?: OttoSoakSessionRow[];
+  verifiedPatchCountsBySlug?: Record<string, number>;
 }
 
 export const ReleaseFleetRail: React.FC<ReleaseFleetRailProps> = ({
@@ -61,6 +62,7 @@ export const ReleaseFleetRail: React.FC<ReleaseFleetRailProps> = ({
   networkPosture,
   isDeployingAll = false,
   ottoSoaks = [],
+  verifiedPatchCountsBySlug = {},
 }) => {
   const [filterMode, setFilterMode] = useState<'all' | 'behind'>('all');
 
@@ -262,6 +264,15 @@ export const ReleaseFleetRail: React.FC<ReleaseFleetRailProps> = ({
                             title={`Otto 15m Post-Deploy Soak active until ${activeSoak.endsAt}`}
                           >
                             SOAK
+                          </span>
+                        )}
+                        {(verifiedPatchCountsBySlug[app.manifest.slug.toLowerCase()] ?? 0) > 0 && (
+                          <span
+                            data-testid={`rail-patch-badge-${app.manifest.slug}`}
+                            className="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 shrink-0 tabular-nums"
+                            title="Otto Verified Patch ready in Approval Queue"
+                          >
+                            {verifiedPatchCountsBySlug[app.manifest.slug.toLowerCase()]} PATCH
                           </span>
                         )}
                       </div>

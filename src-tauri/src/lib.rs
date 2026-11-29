@@ -27,6 +27,7 @@ pub mod otto_defense;
 pub mod otto_policy;
 pub mod otto_runtime;
 pub mod otto_soak;
+pub mod otto_upgrade;
 pub mod pushover;
 pub mod scheduler;
 pub mod scrubber;
@@ -98,6 +99,7 @@ pub fn run() {
     let scheduler = Arc::new(TelemetryScheduler::new());
     let scheduler_clone = Arc::clone(&scheduler);
     let otto_runtime = Arc::new(OttoRuntimeController::new());
+    let otto_runtime_ipc = Arc::clone(&otto_runtime);
 
     // Initialize SQLite DB in resolved persistent path
     let db_path = resolve_sre_db_path();
@@ -259,7 +261,17 @@ pub fn run() {
             run_otto_fast_edge_sweep,
             stage_otto_waf_defense_proposal,
             revert_otto_waf_lease,
-            reconcile_otto_waf_leases
+            reconcile_otto_waf_leases,
+            get_otto_upgrade_radar,
+            run_otto_upgrade_radar_scan,
+            snooze_otto_upgrade_radar_item,
+            stage_otto_upgrade_worktree,
+            get_otto_workstation_guardrails,
+            save_otto_workstation_guardrails,
+            prune_otto_worktrees_now,
+            get_otto_handoff_packets,
+            create_otto_handoff_from_proposal,
+            resolve_otto_handoff_packet
         ])
         .setup(move |app| {
             // Setup System Tray
@@ -282,6 +294,7 @@ pub fn run() {
                 app.handle().clone(),
                 Arc::clone(&dev_supervisor_ipc),
                 Arc::clone(&sre_db_clone),
+                Arc::clone(&otto_runtime_ipc),
             );
 
             // Window close-to-tray handler per ADR-01

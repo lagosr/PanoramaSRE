@@ -18,6 +18,8 @@ use crate::dev_supervisor::DevSupervisor;
 use crate::ipc_security::{
     self, CallerAttestation, ReplayGuard, validate_dev_command, validate_slug,
 };
+use crate::otto_db::OttoHandoffPacketRow;
+use crate::otto_runtime::OttoRuntimeController;
 use crate::scrubber::scrub_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +64,8 @@ pub struct McpBridgeStatus {
     pub last_action: Option<AgentActionSummary>,
     pub sibling_instances: usize,
     pub is_primary_elected: bool,
+    pub pending_handoffs_count: i64,
+    pub recent_handoffs: Vec<OttoHandoffPacketRow>,
 }
 
 pub fn get_bridge_telemetry() -> Arc<Mutex<McpBridgeTelemetry>> {
@@ -131,6 +135,7 @@ pub fn list_live_leases(lease_dir: &Path) -> Vec<SreInstanceLease> {
 #[tauri::command]
 pub async fn get_mcp_bridge_status(
     dev_supervisor: tauri::State<'_, Arc<DevSupervisor>>,
+    sre_db: tauri::State<'_, Arc<Mutex<SreDatabase>>>,
 ) -> Result<McpBridgeStatus, String> {
     let current_pid = std::process::id();
     let lease_dir = resolve_ipc_lease_dir();
@@ -178,6 +183,18 @@ pub async fn get_mcp_bridge_status(
         }
     };
 
+    let (pending_handoffs_count, recent_handoffs) = sre_db
+        .lock()
+        .ok()
+        .map(|g| {
+            let open_cnt = g.count_open_otto_handoff_packets().unwrap_or(0);
+            let pkts = g
+                .list_otto_handoff_packets_filtered(None, None, None, 12)
+                .unwrap_or_default();
+            (open_cnt, pkts)
+        })
+        .unwrap_or((0, Vec::new()));
+
     Ok(McpBridgeStatus {
         is_online: true,
         instance_id,
@@ -190,6 +207,8 @@ pub async fn get_mcp_bridge_status(
         last_action,
         sibling_instances,
         is_primary_elected,
+        pending_handoffs_count,
+        recent_handoffs,
     })
 }
 
@@ -347,6 +366,7 @@ pub fn start_control_server(
     app_handle: AppHandle,
     dev_supervisor: Arc<DevSupervisor>,
     sre_db: Arc<Mutex<SreDatabase>>,
+    otto_runtime: Arc<OttoRuntimeController>,
 ) {
     let pid = std::process::id();
     let exe_path = std::env::current_exe()
@@ -413,6 +433,7 @@ pub fn start_control_server(
             lease,
             dev_supervisor,
             sre_db,
+            otto_runtime,
             replay_guard,
         )
         .await;
@@ -425,6 +446,7 @@ pub async fn run_pipe_accept_loop(
     lease: SreInstanceLease,
     dev_supervisor: Arc<DevSupervisor>,
     sre_db: Arc<Mutex<SreDatabase>>,
+    otto_runtime: Arc<OttoRuntimeController>,
     replay_guard: Arc<ReplayGuard>,
 ) {
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
@@ -490,6 +512,7 @@ pub async fn run_pipe_accept_loop(
         let lease_clone = lease.clone();
         let ds_clone = Arc::clone(&dev_supervisor);
         let db_clone = Arc::clone(&sre_db);
+        let otto_clone = Arc::clone(&otto_runtime);
         let rg_clone = Arc::clone(&replay_guard);
 
         tokio::spawn(async move {
@@ -499,6 +522,7 @@ pub async fn run_pipe_accept_loop(
                 lease_clone,
                 ds_clone,
                 db_clone,
+                otto_clone,
                 rg_clone,
             )
             .await;
@@ -513,6 +537,7 @@ async fn handle_pipe_connection(
     lease: SreInstanceLease,
     dev_supervisor: Arc<DevSupervisor>,
     sre_db: Arc<Mutex<SreDatabase>>,
+    otto_runtime: Arc<OttoRuntimeController>,
     replay_guard: Arc<ReplayGuard>,
 ) {
     use std::os::windows::io::AsRawHandle;
@@ -571,6 +596,7 @@ async fn handle_pipe_connection(
         &lease,
         &dev_supervisor,
         &sre_db,
+        &otto_runtime,
         &replay_guard,
     )
     .await;
@@ -582,6 +608,7 @@ async fn handle_pipe_connection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn process_ipc_message(
     raw_line: &str,
     attestation: &CallerAttestation,
@@ -589,6 +616,7 @@ pub async fn process_ipc_message(
     lease: &SreInstanceLease,
     dev_supervisor: &Arc<DevSupervisor>,
     sre_db: &Arc<Mutex<SreDatabase>>,
+    otto_runtime: &Arc<OttoRuntimeController>,
     replay_guard: &Arc<ReplayGuard>,
 ) -> IpcResponse {
     let req: IpcRequest = match serde_json::from_str(raw_line) {
@@ -1522,6 +1550,274 @@ pub async fn process_ipc_message(
             }
         }
 
+        // ====================================================================
+        // Phase 4: Strictly Read-Only Otto AI SRE Observability & Handoff IPC
+        // (Zero write, L3 approval, or policy-mutation endpoints permitted!)
+        // ====================================================================
+        "agent.status" => {
+            let lifecycle = otto_runtime.snapshot();
+            let suricata_budget = otto_runtime.ssh_budget.snapshot();
+            let guard = match sre_db.lock() {
+                Ok(g) => g,
+                Err(_) => return IpcResponse::err(&req.id, "DB_LOCK_ERROR", "SQLite mutex poisoned"),
+            };
+            let agent_state = guard.get_otto_state().ok();
+            let pending_approvals = guard.count_pending_otto_approvals().unwrap_or(0);
+            let active_soaks = guard.count_active_otto_soaks().unwrap_or(0);
+            let open_handoffs = guard.count_open_otto_handoff_packets().unwrap_or(0);
+            let verified_patches = guard.list_verified_patch_counts_by_app().unwrap_or_default();
+            let guardrails = guard.get_otto_workstation_guardrails();
+            let open_radar = guard
+                .list_otto_upgrade_radar_items(200)
+                .map(|items| items.into_iter().filter(|i| i.status == "OPEN").count())
+                .unwrap_or(0);
+            drop(guard);
+
+            record_telemetry_action(
+                "agent.status",
+                None,
+                true,
+                Some(&format!(
+                    "state={:?}, pendingL3={}, openHandoffs={}",
+                    lifecycle.state, pending_approvals, open_handoffs
+                )),
+            );
+
+            IpcResponse::success(
+                &req.id,
+                json!({
+                    "readOnly": true,
+                    "lifecycle": lifecycle,
+                    "agentState": agent_state,
+                    "pendingApprovalsCount": pending_approvals,
+                    "activeSoaksCount": active_soaks,
+                    "openHandoffsCount": open_handoffs,
+                    "openUpgradeRadarCount": open_radar,
+                    "verifiedPatchCountsByApp": verified_patches,
+                    "suricataBudget": suricata_budget,
+                    "workstationGuardrails": guardrails
+                }),
+            )
+        }
+
+        "agent.handoffs" => {
+            let status_filter = req
+                .params
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let category_filter = req
+                .params
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let slug_filter = req
+                .params
+                .get("appSlug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 50) as usize;
+
+            let guard = match sre_db.lock() {
+                Ok(g) => g,
+                Err(_) => return IpcResponse::err(&req.id, "DB_LOCK_ERROR", "SQLite mutex poisoned"),
+            };
+            let packets = guard
+                .list_otto_handoff_packets_filtered(status_filter, category_filter, slug_filter, limit)
+                .unwrap_or_default();
+            let open_count = guard.count_open_otto_handoff_packets().unwrap_or(0);
+            drop(guard);
+
+            // Double-scrub every field at IPC egress boundary
+            let scrubbed_packets: Vec<Value> = packets
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "proposalId": p.proposal_id,
+                        "traceRunId": p.trace_run_id,
+                        "appSlug": p.app_slug,
+                        "category": p.category,
+                        "summary": scrub_secrets(&p.summary),
+                        "logsScrubbed": scrub_secrets(&p.logs_scrubbed),
+                        "diffPatch": p.diff_patch.as_deref().map(scrub_secrets),
+                        "status": p.status,
+                        "createdAt": p.created_at
+                    })
+                })
+                .collect();
+
+            record_telemetry_action(
+                "agent.handoffs",
+                slug_filter,
+                true,
+                Some(&format!("returned {} packet(s)", scrubbed_packets.len())),
+            );
+
+            IpcResponse::success(
+                &req.id,
+                json!({
+                    "readOnly": true,
+                    "openCount": open_count,
+                    "count": scrubbed_packets.len(),
+                    "handoffs": scrubbed_packets
+                }),
+            )
+        }
+
+        "agent.traces" => {
+            let trace_run_id = req
+                .params
+                .get("traceRunId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let domain_filter = req
+                .params
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let only_failures = req
+                .params
+                .get("onlyFailures")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, 50) as usize;
+
+            let guard = match sre_db.lock() {
+                Ok(g) => g,
+                Err(_) => return IpcResponse::err(&req.id, "DB_LOCK_ERROR", "SQLite mutex poisoned"),
+            };
+
+            if let Some(tid) = trace_run_id {
+                let detail_opt = guard.get_otto_trace_detail(tid).unwrap_or(None);
+                drop(guard);
+                let Some(detail) = detail_opt else {
+                    return IpcResponse::err(
+                        &req.id,
+                        "TRACE_NOT_FOUND",
+                        format!("Trace run '{}' not found", tid),
+                    );
+                };
+
+                let scrubbed_steps: Vec<Value> = detail
+                    .steps
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "id": s.id,
+                            "stepIndex": s.step_index,
+                            "stepType": s.step_type,
+                            "title": scrub_secrets(&s.title),
+                            "status": s.status,
+                            "durationMs": s.duration_ms,
+                            "thinkingSummaryMd": s.thinking_summary_md.as_deref().map(scrub_secrets),
+                            "structuredPayloadJson": s.structured_payload_json.as_deref().map(scrub_secrets),
+                            "createdAt": s.created_at
+                        })
+                    })
+                    .collect();
+
+                record_telemetry_action("agent.traces", detail.run.asset_slug.as_deref(), true, Some(tid));
+
+                return IpcResponse::success(
+                    &req.id,
+                    json!({
+                        "readOnly": true,
+                        "mode": "detail",
+                        "run": {
+                            "id": detail.run.id,
+                            "triggerKind": detail.run.trigger_kind,
+                            "domain": detail.run.domain,
+                            "assetSlug": detail.run.asset_slug,
+                            "finalState": detail.run.final_state,
+                            "modelUsed": detail.run.model_used,
+                            "thinkingLevel": detail.run.thinking_level,
+                            "inputTokens": detail.run.input_tokens,
+                            "outputTokens": detail.run.output_tokens,
+                            "thoughtTokens": detail.run.thought_tokens,
+                            "durationMs": detail.run.duration_ms,
+                            "outcomeSummary": scrub_secrets(&detail.run.outcome_summary),
+                            "errorText": detail.run.error_text.as_deref().map(scrub_secrets),
+                            "startedAt": detail.run.started_at,
+                            "completedAt": detail.run.completed_at
+                        },
+                        "steps": scrubbed_steps
+                    }),
+                );
+            }
+
+            let runs = guard.list_otto_trace_runs(limit * 3).unwrap_or_default();
+            drop(guard);
+
+            let filtered: Vec<Value> = runs
+                .into_iter()
+                .filter(|r| {
+                    if let Some(df) = domain_filter {
+                        if !r.domain.eq_ignore_ascii_case(df) {
+                            return false;
+                        }
+                    }
+                    if !only_failures {
+                        return true;
+                    }
+                    matches!(r.final_state.as_str(), "FAILED" | "BLOCKED" | "ERROR")
+                        || r.error_text.is_some()
+                })
+                .take(limit)
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "triggerKind": r.trigger_kind,
+                        "domain": r.domain,
+                        "assetSlug": r.asset_slug,
+                        "finalState": r.final_state,
+                        "modelUsed": r.model_used,
+                        "thinkingLevel": r.thinking_level,
+                        "inputTokens": r.input_tokens,
+                        "outputTokens": r.output_tokens,
+                        "thoughtTokens": r.thought_tokens,
+                        "durationMs": r.duration_ms,
+                        "outcomeSummary": scrub_secrets(&r.outcome_summary),
+                        "errorText": r.error_text.as_deref().map(scrub_secrets),
+                        "startedAt": r.started_at,
+                        "completedAt": r.completed_at
+                    })
+                })
+                .collect();
+
+            record_telemetry_action(
+                "agent.traces",
+                None,
+                true,
+                Some(&format!("returned {} trace run(s)", filtered.len())),
+            );
+
+            IpcResponse::success(
+                &req.id,
+                json!({
+                    "readOnly": true,
+                    "mode": "list",
+                    "count": filtered.len(),
+                    "traces": filtered
+                }),
+            )
+        }
+
         other => IpcResponse::err(
             &req.id,
             "UNKNOWN_ACTION",
@@ -1571,6 +1867,7 @@ mod tests {
 
         let ds = Arc::new(DevSupervisor::new());
         let db = Arc::new(Mutex::new(SreDatabase::new(":memory:").unwrap()));
+        let otto_rt = Arc::new(OttoRuntimeController::new());
         let rg = Arc::new(ReplayGuard::new());
         let attestation = CallerAttestation {
             pid: std::process::id(),
@@ -1595,15 +1892,185 @@ mod tests {
         })
         .unwrap();
 
-        let resp =
-            process_ipc_message(&req_str, &attestation, &None, &lease, &ds, &db, &rg).await;
+        let resp = process_ipc_message(
+            &req_str,
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
         assert!(resp.ok);
         assert_eq!(resp.data.unwrap()["instanceId"], "sre-test-1");
 
         // Replaying the exact same request must be rejected by ReplayGuard
-        let replay_resp =
-            process_ipc_message(&req_str, &attestation, &None, &lease, &ds, &db, &rg).await;
+        let replay_resp = process_ipc_message(
+            &req_str,
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
         assert!(!replay_resp.ok);
         assert_eq!(replay_resp.error.unwrap().code, "AUTH_REPLAY_OR_SKEW");
+    }
+
+    #[tokio::test]
+    async fn test_readonly_agent_ipc_actions_scrub_and_reject_mutations() {
+        let secret = ipc_security::generate_256bit_secret_hex();
+        let lease = SreInstanceLease {
+            instance_id: "sre-test-agent".to_string(),
+            pid: std::process::id(),
+            pipe_name: r"\\.\pipe\panoramasre-ctl-agent-test".to_string(),
+            version: "1.10.23".to_string(),
+            channel: "dev".to_string(),
+            exe_path: "panorama-sre.exe".to_string(),
+            workspace_root: ".".to_string(),
+            started_at: "2026-11-28T00:00:00Z".to_string(),
+            hmac_secret: secret.clone(),
+        };
+
+        let ds = Arc::new(DevSupervisor::new());
+        let db = Arc::new(Mutex::new(SreDatabase::new(":memory:").unwrap()));
+        let otto_rt = Arc::new(OttoRuntimeController::new());
+        let rg = Arc::new(ReplayGuard::new());
+        let attestation = CallerAttestation {
+            pid: std::process::id(),
+            exe_path: "node.exe".to_string(),
+            exe_name: "node.exe".to_string(),
+            lineage_chain: vec!["node.exe:1".to_string()],
+        };
+
+        // Seed a trace + handoff packet containing secrets to verify double-scrubbing over IPC
+        let trace_id = {
+            let g = db.lock().unwrap();
+            let tid = g
+                .create_otto_trace_run("UPGRADE", "UPGRADE", Some("spendy"), Some("gemini-4-neon"), Some("high"))
+                .unwrap();
+            g.append_otto_trace_step(
+                &tid,
+                0,
+                "EXECUTE",
+                "Failed staging with token GEMINI_API_KEY=AIzaSyFakeSecret12345678901234567890",
+                "ERROR",
+                120,
+                Some("Thought checked X-Panorama-Service-Key: verysecretvalue"),
+                Some("{\"ok\":false}"),
+            )
+            .unwrap();
+            g.complete_otto_trace_run(&tid, "FAILED", Some("gemini-4-neon"), Some("high"), 100, 50, 25, 120, "Stage failed", Some("tsc error")).unwrap();
+            g.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+                id: "handoff-ipc-1".to_string(),
+                proposal_id: None,
+                trace_run_id: Some(tid.clone()),
+                app_slug: "spendy".to_string(),
+                category: "FAILED_UPGRADE".to_string(),
+                summary: "Worktree tsc failure".to_string(),
+                logs_scrubbed: "Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig failed".to_string(),
+                diff_patch: Some("+ zod@3.23.8".to_string()),
+                status: "OPEN".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+            tid
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        let sign_req = |id: &str, nonce: &str, action: &str, params: Value| -> String {
+            let sig = ipc_security::compute_request_hmac(&secret, now, nonce, action, &params);
+            serde_json::to_string(&IpcRequest {
+                id: id.to_string(),
+                ts: now,
+                nonce: nonce.to_string(),
+                action: action.to_string(),
+                params,
+                sig,
+            })
+            .unwrap()
+        };
+
+        // 1. agent.status
+        let st_resp = process_ipc_message(
+            &sign_req("r1", "nonce-agent-status-1", "agent.status", json!({})),
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
+        assert!(st_resp.ok);
+        let st_data = st_resp.data.unwrap();
+        assert_eq!(st_data["readOnly"], true);
+        assert_eq!(st_data["openHandoffsCount"], 1);
+
+        // 2. agent.handoffs
+        let hf_resp = process_ipc_message(
+            &sign_req(
+                "r2",
+                "nonce-agent-handoffs-1",
+                "agent.handoffs",
+                json!({ "status": "OPEN", "appSlug": "spendy" }),
+            ),
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
+        assert!(hf_resp.ok);
+        let hf_data = hf_resp.data.unwrap();
+        assert_eq!(hf_data["count"], 1);
+        let hf_str = hf_data.to_string();
+        assert!(!hf_str.contains("eyJhbGci"));
+
+        // 3. agent.traces detail
+        let tr_resp = process_ipc_message(
+            &sign_req(
+                "r3",
+                "nonce-agent-traces-1",
+                "agent.traces",
+                json!({ "traceRunId": trace_id }),
+            ),
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
+        assert!(tr_resp.ok);
+        let tr_str = tr_resp.data.unwrap().to_string();
+        assert!(!tr_str.contains("AIzaSyFakeSecret"));
+        assert!(!tr_str.contains("verysecretvalue"));
+
+        // 4. Write/approval mutation attempts over IPC MUST be rejected!
+        let mut_resp = process_ipc_message(
+            &sign_req("r4", "nonce-agent-mutate-1", "agent.approve_proposal", json!({ "id": "p1" })),
+            &attestation,
+            &None,
+            &lease,
+            &ds,
+            &db,
+            &otto_rt,
+            &rg,
+        )
+        .await;
+        assert!(!mut_resp.ok);
+        assert_eq!(mut_resp.error.unwrap().code, "UNKNOWN_ACTION");
     }
 }

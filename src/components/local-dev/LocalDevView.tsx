@@ -18,6 +18,8 @@ interface LocalDevViewProps {
   onClearTab?: (id: string) => void;
   isActionPending?: boolean;
   actionMessage?: string | null;
+  onRefreshMcp?: () => void;
+  onInspectTrace?: (traceRunId: string) => void;
 }
 
 export function LocalDevView({
@@ -31,6 +33,8 @@ export function LocalDevView({
   onStopAll,
   isActionPending = false,
   actionMessage = null,
+  onRefreshMcp,
+  onInspectTrace,
 }: LocalDevViewProps) {
   const devApps = apps.filter(
     (a) =>
@@ -95,7 +99,13 @@ export function LocalDevView({
       </div>
 
       {/* Agent MCP Bridge Status Banner */}
-      {mcpStatus && <McpBridgeBanner status={mcpStatus} />}
+      {mcpStatus && (
+        <McpBridgeBanner
+          status={mcpStatus}
+          onRefresh={onRefreshMcp}
+          onInspectTrace={onInspectTrace}
+        />
+      )}
 
       {/* Grid of Dev Server Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">

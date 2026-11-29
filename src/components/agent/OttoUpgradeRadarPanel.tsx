@@ -1,0 +1,599 @@
+import React, { useMemo, useState } from 'react';
+import { CustomSelect, StatusBadge } from '@lagosr/panorama-ui-kit';
+import {
+  AlertTriangle,
+  Battery,
+  CheckCircle2,
+  Cpu,
+  GitBranch,
+  HardDrive,
+  Loader2,
+  Lock,
+  PackageCheck,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import {
+  OttoContextSeed,
+  OttoUpgradeRadarItemRow,
+  OttoUpgradeRadarSnapshot,
+  WorktreeStagingResult,
+} from '../../lib/types';
+import { formatRelativeTime } from '../../lib/formatters';
+import { SnoozeSplitButton } from '../security/SnoozeSplitButton';
+import { OttoIcon } from './OttoAvatar';
+
+interface OttoUpgradeRadarPanelProps {
+  snapshot: OttoUpgradeRadarSnapshot | null;
+  loading?: boolean;
+  scanning?: boolean;
+  stagingItemId?: string | null;
+  killSwitchActive?: boolean;
+  lastStagingResult?: WorktreeStagingResult | null;
+  onRunScan: (includeWshApt: boolean) => void;
+  onStageItem: (item: OttoUpgradeRadarItemRow) => void;
+  onSnoozeItem: (itemId: string, days: number) => void;
+  onPruneWorktrees: () => void;
+  onOpenApprovalQueue: () => void;
+  onInspectTrace: (traceRunId: string) => void;
+  onAskOtto: (seed: OttoContextSeed) => void;
+  onOpenGuardrailSettings?: () => void;
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  NPM_CVE: 'npm Security CVE',
+  NPM_PATCH: 'Safe Patch',
+  NPM_MINOR_MAJOR: 'Minor / Major (Report-Only)',
+  SUITE_SYNC: 'Suite Package Sync',
+  NODE_BASE: 'Node Base Image',
+  WSH_APT_SECURITY: 'WSH APT Security',
+  WSH_APT_STANDARD: 'WSH APT Standard',
+  CLOUDFLARED: 'Cloudflare Tunnel',
+  SSL_CERT: 'SSL Certificate',
+};
+
+function severityVariant(sev: string): 'danger' | 'warning' | 'info' | 'neutral' {
+  switch (sev.toUpperCase()) {
+    case 'CRITICAL':
+    case 'HIGH':
+      return 'danger';
+    case 'MEDIUM':
+      return 'warning';
+    case 'LOW':
+      return 'info';
+    default:
+      return 'neutral';
+  }
+}
+
+export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
+  snapshot,
+  loading = false,
+  scanning = false,
+  stagingItemId = null,
+  killSwitchActive = false,
+  lastStagingResult = null,
+  onRunScan,
+  onStageItem,
+  onSnoozeItem,
+  onPruneWorktrees,
+  onOpenApprovalQueue,
+  onInspectTrace,
+  onAskOtto,
+  onOpenGuardrailSettings,
+}) => {
+  const [statusFilter, setStatusFilter] = useState<'active' | 'staged' | 'snoozed' | 'all'>('active');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [assetFilter, setAssetFilter] = useState<string>('ALL');
+
+  const items = snapshot?.items ?? [];
+
+  const assetOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of items) {
+      if (!map.has(item.assetSlug)) {
+        map.set(item.assetSlug, item.assetName);
+      }
+    }
+    return [
+      { value: 'ALL', label: 'All Assets & Infra' },
+      ...Array.from(map.entries()).map(([slug, name]) => ({
+        value: slug,
+        label: `${name} (${slug})`,
+      })),
+    ];
+  }, [items]);
+
+  const categoryOptions = useMemo(
+    () => [
+      { value: 'ALL', label: 'All Categories' },
+      { value: 'STAGEABLE', label: 'Stageable Patches & CVEs' },
+      { value: 'REPORT_ONLY', label: 'Report-Only Minor / Major' },
+      { value: 'INFRA', label: 'WSH APT, Tunnel, SSL & Sync' },
+    ],
+    []
+  );
+
+  const filteredItems = useMemo(() => {
+    return items.filter((item) => {
+      if (statusFilter === 'active' && item.status !== 'OPEN') return false;
+      if (statusFilter === 'staged' && item.status !== 'STAGED') return false;
+      if (statusFilter === 'snoozed' && item.status !== 'SNOOZED') return false;
+      if (assetFilter !== 'ALL' && item.assetSlug !== assetFilter) return false;
+      if (categoryFilter === 'STAGEABLE' && !item.stageable) return false;
+      if (
+        categoryFilter === 'REPORT_ONLY' &&
+        !(item.category === 'NPM_MINOR_MAJOR' || (item.category === 'NPM_CVE' && !item.stageable))
+      ) {
+        return false;
+      }
+      if (
+        categoryFilter === 'INFRA' &&
+        !['WSH_APT_SECURITY', 'WSH_APT_STANDARD', 'CLOUDFLARED', 'SSL_CERT', 'SUITE_SYNC', 'NODE_BASE'].includes(
+          item.category
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [items, statusFilter, assetFilter, categoryFilter]);
+
+  const groupedByAsset = useMemo(() => {
+    const groups = new Map<string, { assetName: string; hostingTarget: string; rows: OttoUpgradeRadarItemRow[] }>();
+    for (const row of filteredItems) {
+      const existing = groups.get(row.assetSlug);
+      if (existing) {
+        existing.rows.push(row);
+      } else {
+        groups.set(row.assetSlug, {
+          assetName: row.assetName,
+          hostingTarget: row.hostingTarget,
+          rows: [row],
+        });
+      }
+    }
+    return Array.from(groups.entries());
+  }, [filteredItems]);
+
+  const resources = snapshot?.resources;
+  const verdict = snapshot?.guardrailVerdict;
+  const summary = snapshot?.summary;
+
+  const buildAskSeed = (item: OttoUpgradeRadarItemRow): OttoContextSeed => ({
+    kind: 'upgrade_item',
+    entityId: item.id,
+    originView: 'agent',
+    title: `Upgrade Radar: ${item.assetName} · ${item.packageName}`,
+    severity: item.severity,
+    summary: item.advisorySummary,
+    metadata: {
+      appSlug: item.assetSlug,
+      category: item.category,
+      packageName: item.packageName,
+      currentVersion: item.currentVersion,
+      targetVersion: item.targetVersion,
+      semverChange: item.semverChange,
+      stageable: item.stageable,
+    },
+    starterPrompts: item.stageable
+      ? [
+          `Summarize the changelog & risk for ${item.packageName} (${item.currentVersion ?? '?'} -> ${item.targetVersion ?? '?'})`,
+          `Should we stage ${item.packageName} in an isolated worktree now?`,
+          `Does this patch affect any PanoramaDrSuite runtime contracts or native binaries?`,
+        ]
+      : [
+          `Explain breaking changes for ${item.packageName} (${item.currentVersion ?? '?'} -> ${item.targetVersion ?? '?'})`,
+          `Should we snooze this ${item.semverChange} update or create an Antigravity handoff packet?`,
+          `Summarize operational risk if we defer this update for 30 days.`,
+        ],
+  });
+
+  return (
+    <div className="space-y-4">
+      {/* Top Control & Telemetry Strip */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <PackageCheck className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                Full-Stack Upgrade Radar &amp; Isolated Worktree Staging
+              </h2>
+              {verdict && (
+                <StatusBadge
+                  label={verdict.allowed ? 'Worktree Sandbox Ready' : 'Worktree Deferred (Guardrail)'}
+                  variant={verdict.allowed ? 'success' : 'warning'}
+                />
+              )}
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+              Scans discovered apps, <code className="font-mono">Sync-SuitePackages</code>, WSH APT, <code className="font-mono">cloudflared</code>, and SSL certs. Patch/CVE candidates verify inside <code className="font-mono">%LOCALAPPDATA%</code> worktrees (<code className="font-mono">--ignore-scripts</code> + <code className="font-mono">-VerifyLocal</code>) without touching live repos; Minor/Major bumps stay Report-Only.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onRunScan(true)}
+              disabled={scanning || loading}
+              className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+              data-testid="run-upgrade-radar-btn"
+            >
+              {scanning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{scanning ? 'Scanning Fleet...' : 'Run Radar Scan'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onPruneWorktrees}
+              disabled={scanning}
+              className="btn-secondary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+              title="Prune stale isolated worktrees under %LOCALAPPDATA%"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Prune Worktrees</span>
+            </button>
+
+            {(summary?.stagedVerifiedPatches ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={onOpenApprovalQueue}
+                className="btn-tonal text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Review {summary?.stagedVerifiedPatches} Verified Patch{summary?.stagedVerifiedPatches === 1 ? '' : 'es'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Summary Metrics & Live Workstation Guardrail Readout */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">Stageable Patches/CVEs</div>
+            <div className="text-base font-bold text-emerald-700 dark:text-emerald-400">
+              {summary?.stageablePatches ?? 0}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">Report-Only Minor/Major</div>
+            <div className="text-base font-bold text-slate-800 dark:text-slate-200">
+              {summary?.reportOnlyMinorMajor ?? 0}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">WSH Infra / SSL / Sync</div>
+            <div className="text-base font-bold text-amber-700 dark:text-amber-400">
+              {(summary?.infraAndSsl ?? 0) + (summary?.suiteSyncDrift ?? 0)}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">Verified Patches Ready</div>
+            <div className="text-base font-bold text-sky-700 dark:text-sky-400">
+              {summary?.stagedVerifiedPatches ?? 0}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 col-span-2 flex items-center justify-between gap-2">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                <Cpu className="w-3 h-3" />
+                <span>Workstation Guardrails</span>
+              </div>
+              {resources ? (
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  <span className="inline-flex items-center gap-1">
+                    <Battery className="w-3 h-3" />
+                    {resources.onBattery ? `Battery ${resources.batteryPercent ?? '?'}%` : 'AC Power'}
+                  </span>
+                  <span>CPU {resources.cpuPercent.toFixed(0)}%</span>
+                  <span className="inline-flex items-center gap-1">
+                    <HardDrive className="w-3 h-3" />
+                    {resources.freeDiskGb.toFixed(0)} GB free
+                  </span>
+                  <span>WT: {resources.activeWorktreesCount} ({resources.worktreesDiskMb.toFixed(1)} MB)</span>
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">Probing workstation telemetry...</div>
+              )}
+            </div>
+            {onOpenGuardrailSettings && (
+              <button
+                type="button"
+                onClick={onOpenGuardrailSettings}
+                className="btn-ghost text-[11px] px-2 py-1 whitespace-nowrap flex-shrink-0"
+              >
+                Tune
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Guardrail Deferral Notice */}
+        {verdict && !verdict.allowed && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <div className="font-semibold">Workstation Resource Guardrails Active — Worktree Staging Deferred</div>
+              <ul className="list-disc list-inside mt-0.5 space-y-0.5">
+                {verdict.deferReasons.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {/* Last Staging Result Feedback Banner */}
+        {lastStagingResult && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              lastStagingResult.status === 'VERIFIED_PROPOSAL_QUEUED'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-900 dark:text-emerald-200'
+                : lastStagingResult.status === 'FAILED_HANDOFF_CREATED' || lastStagingResult.status === 'BLOCKED_POLICY'
+                ? 'bg-rose-500/10 border-rose-500/30 text-rose-900 dark:text-rose-200'
+                : 'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            <span className="font-medium">{lastStagingResult.summary}</span>
+            <div className="flex items-center gap-2">
+              {lastStagingResult.traceRunId && (
+                <button
+                  type="button"
+                  onClick={() => onInspectTrace(lastStagingResult.traceRunId)}
+                  className="btn-secondary text-[11px] px-2.5 py-1 whitespace-nowrap"
+                >
+                  Inspect Trace
+                </button>
+              )}
+              {lastStagingResult.proposalId && (
+                <button
+                  type="button"
+                  onClick={onOpenApprovalQueue}
+                  className="btn-primary text-[11px] px-2.5 py-1 whitespace-nowrap"
+                >
+                  Open Approval Card
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Filters Row (Zero native <select>!) */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['active', 'staged', 'snoozed', 'all'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setStatusFilter(tab)}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  statusFilter === tab
+                    ? 'bg-[var(--color-brand-subtle)] text-[var(--color-brand-text)] border border-[var(--color-brand-ring)]'
+                    : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                {tab === 'active'
+                  ? `Open (${summary?.totalOpen ?? 0})`
+                  : tab === 'staged'
+                  ? `Staged (${summary?.stagedVerifiedPatches ?? 0})`
+                  : tab === 'snoozed'
+                  ? `Snoozed (${summary?.snoozedCount ?? 0})`
+                  : `All (${items.length})`}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <div className="w-52">
+              <CustomSelect
+                value={categoryFilter}
+                onChange={setCategoryFilter}
+                options={categoryOptions}
+                placeholder="Category"
+              />
+            </div>
+            <div className="w-52">
+              <CustomSelect
+                value={assetFilter}
+                onChange={setAssetFilter}
+                options={assetOptions}
+                placeholder="Asset"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Results Matrix */}
+      {loading && items.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+          <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[var(--color-brand-text)]" />
+          Loading Upgrade Radar telemetry...
+        </div>
+      ) : groupedByAsset.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-2">
+          <CheckCircle2 className="w-7 h-7 mx-auto text-emerald-600 dark:text-emerald-400" />
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {items.length === 0 ? 'No Upgrade Radar Scan Recorded Yet' : 'No matching findings for current filter'}
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            {items.length === 0
+              ? 'Click "Run Radar Scan" to inspect npm CVEs, outdated packages, Sync-SuitePackages drift, WSH APT updates, cloudflared, and SSL certificates across the entire suite.'
+              : 'All items in this view are clean, staged, or snoozed.'}
+          </p>
+          {summary?.lastScannedAt && (
+            <div className="text-[11px] font-mono text-slate-400">
+              Last scan: {formatRelativeTime(summary.lastScannedAt)}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {groupedByAsset.map(([slug, group]) => (
+            <div
+              key={slug}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+            >
+              <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    {group.assetName}
+                  </span>
+                  <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                    {slug}
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-500">
+                    {group.hostingTarget}
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  {group.rows.length} finding{group.rows.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {group.rows.map((item) => {
+                  const isStagingThis = stagingItemId === item.id;
+                  const stageDisabled =
+                    killSwitchActive ||
+                    Boolean(stagingItemId) ||
+                    (verdict !== undefined && !verdict.allowed);
+
+                  return (
+                    <div
+                      key={item.id}
+                      data-testid={`radar-item-${item.id}`}
+                      className="p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-slate-900 dark:text-slate-100">
+                            {item.packageName}
+                          </span>
+                          {(item.currentVersion || item.targetVersion) && (
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 tabular-nums">
+                              {item.currentVersion ?? '?'} &rarr; {item.targetVersion ?? 'latest'}
+                            </span>
+                          )}
+                          <StatusBadge label={item.severity} variant={severityVariant(item.severity)} />
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                            {CATEGORY_LABELS[item.category] ?? item.category}
+                          </span>
+
+                          {item.status === 'STAGED' ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35">
+                              <CheckCircle2 className="w-3 h-3" />
+                              -VerifyLocal Proof Ready
+                            </span>
+                          ) : !item.stageable && (item.semverChange === 'MINOR' || item.semverChange === 'MAJOR') ? (
+                            <span
+                              data-testid={`report-only-badge-${item.id}`}
+                              className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                              title="SemVer Major/Minor Lock: Report-Only until developer approves"
+                            >
+                              <Lock className="w-2.5 h-2.5" />
+                              Report-Only ({item.semverChange})
+                            </span>
+                          ) : null}
+
+                          {item.status === 'SNOOZED' && item.snoozedUntil && (
+                            <span className="text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                              Snoozed until {item.snoozedUntil.slice(0, 10)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          {item.advisorySummary}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                        {item.stageable && item.status !== 'STAGED' && (
+                          <button
+                            type="button"
+                            onClick={() => onStageItem(item)}
+                            disabled={stageDisabled}
+                            className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                            data-testid={`stage-worktree-btn-${item.id}`}
+                            title={
+                              killSwitchActive
+                                ? 'Global Kill-Switch is active'
+                                : verdict && !verdict.allowed
+                                ? verdict.deferReasons.join(' ')
+                                : 'Stage & verify in isolated %LOCALAPPDATA% Git worktree (zero live repo edits)'
+                            }
+                          >
+                            {isStagingThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <GitBranch className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isStagingThis ? 'Staging Worktree...' : 'Stage in Worktree Now'}</span>
+                          </button>
+                        )}
+
+                        {item.status === 'STAGED' && (
+                          <button
+                            type="button"
+                            onClick={onOpenApprovalQueue}
+                            className="btn-tonal text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>View L3 Approval</span>
+                          </button>
+                        )}
+
+                        {item.status === 'SNOOZED' ? (
+                          <button
+                            type="button"
+                            onClick={() => onSnoozeItem(item.id, 0)}
+                            className="btn-secondary text-xs whitespace-nowrap flex-shrink-0"
+                          >
+                            Unsnooze
+                          </button>
+                        ) : (
+                          <SnoozeSplitButton
+                            onSnooze={(days) => onSnoozeItem(item.id, days)}
+                            targetLabel={item.packageName}
+                            defaultDays={30}
+                          />
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => onAskOtto(buildAskSeed(item))}
+                          className="btn-secondary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          title="Investigate this upgrade item with Ask Otto"
+                        >
+                          <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                          <span>Ask Otto</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {snapshot?.traceRunId && (
+        <div className="flex items-center justify-end text-[11px] text-slate-500 gap-2">
+          <ShieldAlert className="w-3.5 h-3.5" />
+          <span>Every Upgrade Radar scan &amp; worktree verification persists a secret-scrubbed Trace Run.</span>
+          <button
+            type="button"
+            onClick={() => onInspectTrace(snapshot.traceRunId!)}
+            className="text-[var(--color-brand-text)] hover:underline font-mono"
+          >
+            Inspect Scan Trace
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

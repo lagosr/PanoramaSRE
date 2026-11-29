@@ -633,6 +633,42 @@ fn gather_otto_readonly_context(
         duration_ms: t3.elapsed().as_millis() as i64,
     });
 
+    // 5. Upgrade Radar, Verified Patches & Open Handoff Packets (Phase 4 read-only tool)
+    let t4 = Instant::now();
+    let radar_items = db.list_otto_upgrade_radar_items(40).unwrap_or_default();
+    let open_radar: Vec<Value> = radar_items
+        .iter()
+        .filter(|i| i.status == "OPEN" || i.status == "STAGED")
+        .take(20)
+        .map(|i| {
+            json!({
+                "id": i.id,
+                "appSlug": i.asset_slug,
+                "category": i.category,
+                "package": i.package_name,
+                "current": i.current_version,
+                "target": i.target_version,
+                "semver": i.semver_change,
+                "severity": i.severity,
+                "stageable": i.stageable,
+                "status": i.status
+            })
+        })
+        .collect();
+    let open_handoffs = db.count_open_otto_handoff_packets().unwrap_or(0);
+    let verified_patches = db.list_verified_patch_counts_by_app().unwrap_or_default();
+    tools_used.push(OttoToolUsePill {
+        tool: "get_upgrade_radar".to_string(),
+        summary: format!(
+            "{} open/staged radar items, {} verified patches, {} MCP handoffs",
+            open_radar.len(),
+            verified_patches.values().copied().sum::<i64>(),
+            open_handoffs
+        ),
+        items_count: open_radar.len() + open_handoffs as usize,
+        duration_ms: t4.elapsed().as_millis() as i64,
+    });
+
     let seed_value: Value = context_seed_json
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
@@ -659,6 +695,11 @@ fn gather_otto_readonly_context(
         },
         "recentDeploys": deploys_compact,
         "recentSystemLogs": logs_compact,
+        "upgradeRadar": {
+            "openAndStagedItems": open_radar,
+            "verifiedPatchCountsByApp": verified_patches,
+            "openMcpHandoffsCount": open_handoffs
+        },
         "ottoGovernance": {
             "agentState": state,
             "suricataBudget": suricata,
@@ -4501,6 +4542,302 @@ pub async fn run_otto_fast_edge_sweep(
     };
     let _ = app.emit("sre://agent-defense-updated", &res);
     Ok(res)
+}
+
+// ============================================================================
+// Phase 4: Full-Stack Upgrade Radar, Isolated Worktree Sandbox & Handoffs
+// ============================================================================
+
+#[tauri::command]
+pub fn get_otto_upgrade_radar(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+) -> Result<crate::otto_upgrade::OttoUpgradeRadarSnapshot, String> {
+    crate::otto_upgrade::build_upgrade_radar_snapshot_from_db(db.inner(), None)
+}
+
+#[tauri::command]
+pub async fn run_otto_upgrade_radar_scan(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    include_wsh_apt: Option<bool>,
+) -> Result<crate::otto_upgrade::OttoUpgradeRadarSnapshot, String> {
+    let snap = crate::otto_upgrade::run_full_upgrade_radar_scan(
+        &app,
+        db.inner(),
+        runtime.inner(),
+        include_wsh_apt.unwrap_or(true),
+    )
+    .await?;
+    let _ = app.emit("sre://agent-upgrade-radar-updated", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn snooze_otto_upgrade_radar_item(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    item_id: String,
+    days: i64,
+) -> Result<Option<crate::otto_db::OttoUpgradeRadarItemRow>, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    guard
+        .snooze_otto_upgrade_radar_item(&item_id, days)
+        .map_err(|e| format!("Failed to update snooze on radar item: {}", e))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageWorktreeInput {
+    pub app_slug: String,
+    pub radar_item_id: Option<String>,
+    pub package_name: Option<String>,
+    pub current_version: Option<String>,
+    pub target_version: Option<String>,
+    pub skip_verify_local: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn stage_otto_upgrade_worktree(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    job_manager: State<'_, Arc<JobManager>>,
+    input: StageWorktreeInput,
+) -> Result<crate::otto_upgrade::WorktreeStagingResult, String> {
+    let res = crate::otto_upgrade::stage_worktree_patch_in_sandbox(
+        &app,
+        db.inner(),
+        runtime.inner(),
+        job_manager.inner(),
+        &input.app_slug,
+        input.radar_item_id.as_deref(),
+        input.package_name.as_deref(),
+        input.current_version.as_deref(),
+        input.target_version.as_deref(),
+        input.skip_verify_local.unwrap_or(false),
+    )
+    .await?;
+    let _ = app.emit("sre://agent-upgrade-radar-updated", &res);
+    Ok(res)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoWorkstationGuardrailsStatusDto {
+    pub guardrails: crate::otto_db::OttoWorkstationGuardrails,
+    pub resources: crate::otto_upgrade::WorkstationResourceSnapshot,
+    pub verdict: crate::otto_upgrade::WorkstationGuardrailVerdict,
+}
+
+#[tauri::command]
+pub fn get_otto_workstation_guardrails(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+) -> Result<OttoWorkstationGuardrailsStatusDto, String> {
+    let guardrails = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        guard.get_otto_workstation_guardrails()
+    };
+    let resources = crate::otto_upgrade::probe_workstation_resources();
+    let verdict = crate::otto_upgrade::evaluate_workstation_guardrails(&guardrails, &resources);
+    Ok(OttoWorkstationGuardrailsStatusDto {
+        guardrails,
+        resources,
+        verdict,
+    })
+}
+
+#[tauri::command]
+pub fn save_otto_workstation_guardrails(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    guardrails: crate::otto_db::OttoWorkstationGuardrails,
+) -> Result<OttoWorkstationGuardrailsStatusDto, String> {
+    let saved = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = guard
+            .save_otto_workstation_guardrails(guardrails)
+            .map_err(|e| format!("Failed to save workstation guardrails: {}", e))?;
+        let _ = guard.append_otto_audit(
+            "GUARDRAILS_UPDATED",
+            None,
+            Some("workstation"),
+            "OK",
+            &format!(
+                "Updated Workstation Resource Guardrails (pauseOnBattery={}, maxCpu={}%, minDisk={}GB, traceRetention={}d)",
+                s.pause_on_battery, s.max_cpu_percent, s.min_free_disk_gb, s.trace_retention_days
+            ),
+            None,
+        );
+        s
+    };
+    let resources = crate::otto_upgrade::probe_workstation_resources();
+    let verdict = crate::otto_upgrade::evaluate_workstation_guardrails(&saved, &resources);
+    Ok(OttoWorkstationGuardrailsStatusDto {
+        guardrails: saved,
+        resources,
+        verdict,
+    })
+}
+
+#[tauri::command]
+pub fn prune_otto_worktrees_now(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    force_all: Option<bool>,
+) -> Result<crate::otto_upgrade::WorktreePruneSummary, String> {
+    let (guardrails, live_repos) = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let gr = guard.get_otto_workstation_guardrails();
+        drop(guard);
+        let apps = crate::commands::workspace::discover_suite_apps_internal(db.inner(), None)
+            .unwrap_or_default();
+        let repos: Vec<std::path::PathBuf> = apps
+            .into_iter()
+            .map(|a| std::path::PathBuf::from(a.workspace_path))
+            .collect();
+        (gr, repos)
+    };
+    let root = crate::otto_upgrade::resolve_agent_worktrees_root();
+    let summary = if force_all.unwrap_or(false) {
+        crate::otto_upgrade::prune_stale_worktrees_in_dir(&root, 0, 0, &live_repos)
+    } else {
+        crate::otto_upgrade::prune_stale_worktrees_in_dir(
+            &root,
+            guardrails.max_worktree_age_days,
+            guardrails.max_worktree_disk_gb,
+            &live_repos,
+        )
+    };
+    if let Ok(guard) = db.lock() {
+        let _ = guard.append_otto_audit(
+            "WORKTREE_PRUNE",
+            None,
+            Some("workstation"),
+            "OK",
+            &format!(
+                "Pruned {} worktree(s), reclaimed {:.1} MB ({} remaining)",
+                summary.removed_count, summary.reclaimed_mb, summary.remaining_count
+            ),
+            None,
+        );
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn get_otto_handoff_packets(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    status: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::otto_db::OttoHandoffPacketRow>, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    guard
+        .list_otto_handoff_packets_filtered(status.as_deref(), None, None, limit.unwrap_or(30))
+        .map_err(|e| format!("Failed to list Otto handoff packets: {}", e))
+}
+
+#[tauri::command]
+pub fn create_otto_handoff_from_proposal(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    proposal_id: Option<String>,
+    trace_run_id: Option<String>,
+    app_slug: Option<String>,
+    category: Option<String>,
+    summary: Option<String>,
+) -> Result<crate::otto_db::OttoHandoffPacketRow, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let maybe_prop = if let Some(ref pid) = proposal_id {
+        guard.get_otto_proposal_by_id(pid).ok().flatten()
+    } else {
+        None
+    };
+
+    let eff_trace_id = trace_run_id.or_else(|| {
+        maybe_prop
+            .as_ref()
+            .and_then(|p| p.trace_run_id.clone())
+    });
+
+    let trace_md = if let Some(ref tid) = eff_trace_id {
+        guard
+            .get_otto_trace_detail(tid)
+            .ok()
+            .flatten()
+            .map(|d| build_trace_debug_bundle_markdown(&d))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let eff_slug = app_slug
+        .or_else(|| maybe_prop.as_ref().map(|p| p.asset_slug.clone()))
+        .unwrap_or_else(|| "fleet".to_string());
+    let eff_category = category
+        .or_else(|| {
+            maybe_prop.as_ref().map(|p| {
+                if p.classification.trim().is_empty() {
+                    p.domain.clone()
+                } else {
+                    p.classification.clone()
+                }
+            })
+        })
+        .unwrap_or_else(|| "INCIDENT_RCA".to_string());
+    let eff_summary = summary
+        .or_else(|| maybe_prop.as_ref().map(|p| format!("{}: {}", p.title, p.rca_summary)))
+        .unwrap_or_else(|| format!("Operator handoff packet for {}", eff_slug));
+
+    let pkt = crate::otto_db::OttoHandoffPacketRow {
+        id: format!("handoff-{}", &Uuid::new_v4().to_string()[..12]),
+        proposal_id: proposal_id.clone(),
+        trace_run_id: eff_trace_id,
+        app_slug: eff_slug.clone(),
+        category: eff_category,
+        summary: scrub_secrets(&eff_summary),
+        logs_scrubbed: scrub_secrets(if trace_md.is_empty() {
+            maybe_prop
+                .as_ref()
+                .map(|p| p.evidence_json.as_str())
+                .unwrap_or("")
+        } else {
+            &trace_md
+        }),
+        diff_patch: maybe_prop
+            .as_ref()
+            .and_then(|p| p.diff_preview.as_deref())
+            .map(scrub_secrets),
+        status: "OPEN".to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+
+    guard
+        .insert_otto_handoff_packet(&pkt)
+        .map_err(|e| format!("Failed to persist Antigravity MCP handoff packet: {}", e))?;
+    let _ = guard.append_otto_audit(
+        "MCP_HANDOFF_PUBLISHED",
+        Some("create_bug_handoff"),
+        Some(&eff_slug),
+        "OK",
+        &format!("Published scrubbed handoff '{}' to sre_agent_handoffs", pkt.id),
+        pkt.trace_run_id.as_deref(),
+    );
+    let _ = app.emit("sre://agent-handoffs-updated", &pkt);
+    Ok(pkt)
+}
+
+#[tauri::command]
+pub fn resolve_otto_handoff_packet(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    id: String,
+    status: Option<String>,
+) -> Result<bool, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let next_status = status.as_deref().unwrap_or("RESOLVED");
+    let ok = guard
+        .update_otto_handoff_packet_status(&id, next_status)
+        .map_err(|e| format!("Failed to update handoff status: {}", e))?;
+    let _ = app.emit("sre://agent-handoffs-updated", json!({ "id": id, "status": next_status }));
+    Ok(ok)
 }
 
 // ============================================================================

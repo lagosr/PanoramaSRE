@@ -951,45 +951,46 @@ pub async fn execute_compiled_otto_action(
         return Err(block_reason);
     }
 
-    // 2. Phase 4 upgrade/worktree actions remain dry-run until Phase 4 unlocks
-    if matches!(
-        action_id,
-        "stage_worktree_patch" | "deploy_verified_patch" | "wsh_apt_dist_upgrade"
-    ) {
-        let summary = format!(
-            "Approved '{}' for '{}' (executor unlocks in Phase 4; recorded dry-run audit)",
-            action_id, asset_slug
+    // 2. Phase 4 Isolated Worktree Staging (`stage_worktree_patch`)
+    if action_id == "stage_worktree_patch" {
+        let radar_item_id = params_val.get("radarItemId").and_then(|v| v.as_str());
+        let package_name = params_val.get("packageName").and_then(|v| v.as_str());
+        let current_version = params_val.get("currentVersion").and_then(|v| v.as_str());
+        let target_version = params_val.get("targetVersion").and_then(|v| v.as_str());
+        let skip_verify_local = params_val
+            .get("skipVerifyLocal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let stage_res = crate::otto_upgrade::stage_worktree_patch_in_sandbox(
+            app,
+            db,
+            runtime,
+            job_manager,
+            asset_slug,
+            radar_item_id,
+            package_name,
+            current_version,
+            target_version,
+            skip_verify_local,
+        )
+        .await?;
+
+        let success = matches!(
+            stage_res.status.as_str(),
+            "VERIFIED_PROPOSAL_QUEUED" | "NO_CHANGES" | "DEFERRED_GUARDRAIL"
         );
-        let verification_json = json!({
-            "phase": "PHASE_3_DEFERRED_TO_P4",
-            "verified": true,
-            "note": scrub_secrets(note.unwrap_or(&summary)),
-            "decidedAt": Utc::now().to_rfc3339()
-        })
-        .to_string();
-        if let Ok(guard) = db.lock() {
-            let _ = guard.append_otto_trace_step(
-                &trace_run_id,
-                base_step_idx + 1,
-                "EXECUTE",
-                &summary,
-                "DRY_RUN",
-                0,
-                None,
-                Some(&verification_json),
-            );
-        }
         return Ok(OttoActionExecutionOutcome {
-            success: true,
-            final_status: "APPROVED_DRY_RUN".to_string(),
-            summary,
-            trace_run_id,
+            success,
+            final_status: stage_res.status,
+            summary: stage_res.summary,
+            trace_run_id: stage_res.trace_run_id,
             job_id: None,
-            verification_json,
+            verification_json: stage_res.verification_json,
         });
     }
 
-    // 3. Dispatch Compiled Phase 2 Executors
+    // 3. Dispatch Compiled Phase 2/3/4 Executors
     let job_id = format!("otto-{}-{}-{}", action_id, asset_slug, Utc::now().timestamp_millis());
     let stream_title = format!(
         "Otto {}: {} ({})",
@@ -1670,6 +1671,65 @@ pub async fn execute_compiled_otto_action(
                         true,
                         verify_msg,
                         "VERIFIED".to_string(),
+                    )
+                }
+                Err(err) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", err));
+                    emit_agent_stream_end(app, &job_id, 1);
+                    (false, err.clone(), false, err, "FAILED".to_string())
+                }
+            }
+        }
+
+        "deploy_verified_patch" => {
+            if !is_human_approved_l3 {
+                return Err("deploy_verified_patch strictly requires Desktop L3 Human Approval".to_string());
+            }
+            emit_agent_stream_start(app, &job_id, &stream_title, asset_slug, true);
+            match crate::otto_upgrade::execute_l3_deploy_verified_patch(
+                app,
+                db,
+                job_manager,
+                &job_id,
+                asset_slug,
+                &params_val,
+            )
+            .await
+            {
+                Ok((ok, detail, proof)) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO VERIFY] {}", detail));
+                    emit_agent_stream_end(app, &job_id, if ok { 0 } else { 1 });
+                    (
+                        ok,
+                        detail.clone(),
+                        ok,
+                        proof.to_string(),
+                        if ok { "VERIFIED".to_string() } else { "FAILED".to_string() },
+                    )
+                }
+                Err(err) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", err));
+                    emit_agent_stream_end(app, &job_id, 1);
+                    (false, err.clone(), false, err, "FAILED".to_string())
+                }
+            }
+        }
+
+        "wsh_apt_dist_upgrade" => {
+            if !is_human_approved_l3 {
+                return Err("wsh_apt_dist_upgrade strictly requires Desktop L3 Human Approval".to_string());
+            }
+            emit_agent_stream_start(app, &job_id, &stream_title, "wsh", true);
+            match crate::otto_upgrade::execute_l3_wsh_apt_upgrade(app, job_manager, &job_id).await {
+                Ok((ok, detail, proof)) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO VERIFY] {}", detail));
+                    emit_agent_stream_end(app, &job_id, if ok { 0 } else { 1 });
+                    (
+                        ok,
+                        detail.clone(),
+                        ok,
+                        proof.to_string(),
+                        if ok { "VERIFIED".to_string() } else { "FAILED".to_string() },
                     )
                 }
                 Err(err) => {

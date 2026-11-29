@@ -656,6 +656,7 @@ export const App: React.FC = () => {
         view === 'agent' &&
         (ctx.tab === 'ask' ||
           ctx.tab === 'traces' ||
+          ctx.tab === 'upgrades' ||
           ctx.tab === 'defense' ||
           ctx.tab === 'approvals' ||
           ctx.tab === 'policies')
@@ -1540,6 +1541,8 @@ export const App: React.FC = () => {
       unlistenOttoSoaks = unsub;
     });
     let unlistenOttoDefense: (() => void) | undefined;
+    let unlistenOttoHandoffs: (() => void) | undefined;
+    let unlistenOttoRadar: (() => void) | undefined;
     listen('sre://agent-defense-updated', () => {
       void invoke<OttoDefenseOverviewDto>('get_otto_defense_overview')
         .then((dto) => setOttoDefenseOverview(dto))
@@ -1552,14 +1555,31 @@ export const App: React.FC = () => {
     }).then((unsub) => {
       unlistenOttoDefense = unsub;
     });
+    void listen('sre://agent-handoffs-updated', () => {
+      void refreshMcpStatus();
+    }).then((unsub) => {
+      unlistenOttoHandoffs = unsub;
+    });
+    void listen('sre://agent-upgrade-radar-updated', () => {
+      void invoke<OttoProposalRow[]>('get_otto_proposals', { limit: 80 })
+        .then((list) => {
+          if (Array.isArray(list)) setOttoProposals(list);
+        })
+        .catch(() => {});
+      void refreshMcpStatus();
+    }).then((unsub) => {
+      unlistenOttoRadar = unsub;
+    });
     return () => {
       if (unlistenThreat) unlistenThreat();
       if (unlistenQuarantine) unlistenQuarantine();
       if (unlistenOtto) unlistenOtto();
       if (unlistenOttoSoaks) unlistenOttoSoaks();
       if (unlistenOttoDefense) unlistenOttoDefense();
+      if (unlistenOttoHandoffs) unlistenOttoHandoffs();
+      if (unlistenOttoRadar) unlistenOttoRadar();
     };
-  }, [refreshThreatIntelState]);
+  }, [refreshThreatIntelState, refreshMcpStatus]);
 
   const refreshOttoDefense = useCallback(async () => {
     setIsLoadingOttoDefense(true);
@@ -4832,6 +4852,16 @@ export const App: React.FC = () => {
         void handleToggleOttoKillSwitch(!ottoStatus?.lifecycle.killSwitchActive),
     },
     {
+      id: 'act-otto-upgrade-radar',
+      kind: 'Action',
+      label: 'Open Otto Full-Stack Upgrade Radar & Worktree Staging',
+      hint: 'Otto AI SRE > Upgrade Radar',
+      keywords: 'otto upgrade radar npm audit cve patch worktree apt cloudflared ssl',
+      category: 'view',
+      onExecute: () =>
+        navigateTo('agent', { tab: 'upgrades', returnFromCurrent: true }),
+    },
+    {
       id: 'act-otto-policies',
       kind: 'Governance',
       label: 'Open Otto Policy Matrix & L4 Guardrails',
@@ -5073,6 +5103,9 @@ export const App: React.FC = () => {
               onNavigateToSettings={() =>
                 navigateTo('settings', { tab: 'security', returnFromCurrent: true })
               }
+              onNavigateToGuardrailsSettings={() =>
+                navigateTo('settings', { tab: 'sync', returnFromCurrent: true })
+              }
             />
           )}
 
@@ -5092,6 +5125,11 @@ export const App: React.FC = () => {
               onClearTab={handleClearTab}
               isActionPending={actionFeedback?.type === 'pending'}
               actionMessage={actionFeedback?.message}
+              onRefreshMcp={() => void refreshMcpStatus()}
+              onInspectTrace={(traceId) => {
+                setOttoInspectTrace((prev) => ({ id: traceId, nonce: prev.nonce + 1 }));
+                navigateTo('agent', { tab: 'traces', returnFromCurrent: true });
+              }}
             />
           )}
 
@@ -5314,6 +5352,16 @@ export const App: React.FC = () => {
               onTriggerServiceAction={(app, action) => void handleTriggerServiceAction(app, action)}
               onReapplyHardening={() => handleReapplyHardening('releases')}
               ottoSoaks={ottoSoaks}
+              verifiedPatchCountsBySlug={pendingOttoProposals.reduce<Record<string, number>>((acc, p) => {
+                if (p.status === 'PENDING_APPROVAL' && p.actionId === 'deploy_verified_patch') {
+                  const key = p.assetSlug.toLowerCase();
+                  acc[key] = (acc[key] ?? 0) + 1;
+                }
+                return acc;
+              }, {})}
+              onOpenOttoApprovals={() =>
+                navigateTo('agent', { tab: 'approvals', returnFromCurrent: true })
+              }
               onStartManualSoak={(app) => void handleStartManualOttoSoak(app)}
               onCancelSoak={(soakId) => void handleCancelOttoSoak(soakId)}
               onAskOtto={openOttoWithContext}

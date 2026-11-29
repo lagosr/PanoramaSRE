@@ -154,6 +154,7 @@ describe('Phase 5: Backups, 2-Column Settings Overhaul & Cohesion', () => {
 
     const html = renderToStaticMarkup(<McpBridgeBanner status={mcpStatus} />);
     expect(html).toContain('sre_agent_handoffs');
-    expect(html).toContain('Ready for AI Agent SRE');
+    expect(html).toContain('sre_agent_status');
+    expect(html).toContain('sre_agent_traces');
   });
 });

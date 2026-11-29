@@ -5459,4 +5459,252 @@ mod tests {
             .iter()
             .any(|f| f.code == "PARAKITH_D1_OPTIN_FLOOD" && f.severity == "SEVERE"));
     }
+
+    #[test]
+    fn test_phase4_semver_major_minor_lock_and_ignore_scripts_builder() {
+        use panorama_sre_lib::otto_upgrade::{
+            assert_no_major_minor_manifest_bump, build_safe_npm_patch_args,
+            classify_semver_change, parse_apt_upgradable_lines,
+        };
+
+        assert_eq!(classify_semver_change("1.2.3", "1.2.4"), ("PATCH", true));
+        assert_eq!(classify_semver_change("^1.2.3", "1.2.9"), ("PATCH", true));
+        assert_eq!(classify_semver_change("1.2.3", "1.3.0"), ("MINOR", false));
+        assert_eq!(classify_semver_change("1.2.3", "2.0.0"), ("MAJOR", false));
+
+        let args = build_safe_npm_patch_args(Some("lucide-react"), Some("1.75.1"), false)
+            .expect("valid patch args");
+        assert!(args.contains(&"--ignore-scripts".to_string()));
+        assert!(!args.contains(&"--force".to_string()));
+        assert!(build_safe_npm_patch_args(Some("foo; rm -rf /"), Some("1.0.1"), false).is_err());
+
+        let before = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.23.1"}}"#;
+        let ok_patch = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.23.8"}}"#;
+        let bad_minor = r#"{"name":"app","version":"1.3.4","dependencies":{"zod":"3.24.0"}}"#;
+        let bad_app_ver = r#"{"name":"app","version":"1.3.5","dependencies":{"zod":"3.23.8"}}"#;
+        assert!(assert_no_major_minor_manifest_bump(before, ok_patch).is_ok());
+        assert!(assert_no_major_minor_manifest_bump(before, bad_minor).is_err());
+        assert!(assert_no_major_minor_manifest_bump(before, bad_app_ver).is_err());
+
+        let apt_raw = "Listing...\nopenssl/bookworm-security 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.14]\ncurl/stable 7.88.1-10 arm64 [upgradable from: 7.88.1-9]\n";
+        let apt_items = parse_apt_upgradable_lines(apt_raw, "2026-11-29T00:00:00Z");
+        assert_eq!(apt_items.len(), 2);
+        assert_eq!(apt_items[0].category, "WSH_APT_SECURITY");
+        assert!(!apt_items[0].stageable);
+        assert_eq!(apt_items[1].category, "WSH_APT_STANDARD");
+        assert!(!apt_items[1].stageable);
+    }
+
+    #[test]
+    fn test_phase4_workstation_resource_guardrails_defer_battery_cpu_disk() {
+        use panorama_sre_lib::otto_db::OttoWorkstationGuardrails;
+        use panorama_sre_lib::otto_upgrade::{
+            evaluate_workstation_guardrails, WorkstationResourceSnapshot,
+        };
+
+        let guardrails = OttoWorkstationGuardrails::default();
+        let healthy = WorkstationResourceSnapshot {
+            on_battery: false,
+            battery_percent: Some(100),
+            cpu_percent: 28.0,
+            free_disk_gb: 90.0,
+            worktrees_root: "C:\\tmp".to_string(),
+            active_worktrees_count: 0,
+            worktrees_disk_mb: 0.0,
+            captured_at: "2026-11-29T00:00:00Z".to_string(),
+        };
+        assert!(evaluate_workstation_guardrails(&guardrails, &healthy).allowed);
+
+        let mut on_bat = healthy.clone();
+        on_bat.on_battery = true;
+        on_bat.battery_percent = Some(75);
+        assert!(!evaluate_workstation_guardrails(&guardrails, &on_bat).allowed);
+
+        let mut high_cpu = healthy.clone();
+        high_cpu.cpu_percent = 86.5;
+        assert!(!evaluate_workstation_guardrails(&guardrails, &high_cpu).allowed);
+
+        let mut low_disk = healthy.clone();
+        low_disk.free_disk_gb = 12.2;
+        assert!(!evaluate_workstation_guardrails(&guardrails, &low_disk).allowed);
+    }
+
+    #[test]
+    fn test_phase4_isolated_worktree_preserves_live_wip_sha256_and_cleans_up() {
+        use panorama_sre_lib::otto_upgrade::{
+            assert_no_major_minor_manifest_bump, run_ephemeral_worktree_transaction,
+            validate_worktree_path_jailed,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha256_file = |p: &std::path::Path| -> String {
+            let bytes = std::fs::read(p).unwrap();
+            Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect()
+        };
+
+        let test_base = std::env::temp_dir().join(format!("otto_p4_wt_{}", uuid::Uuid::new_v4()));
+        let live_repo = test_base.join("live-app");
+        let wt_root = test_base.join("localappdata-worktrees");
+        std::fs::create_dir_all(&live_repo).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        let live_str = live_repo.to_string_lossy().to_string();
+        let git = |args: &[&str]| -> (i32, String) {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .output()
+                .expect("run git");
+            (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string())
+        };
+
+        assert_eq!(git(&["-C", &live_str, "init"]).0, 0);
+        git(&["-C", &live_str, "config", "user.email", "otto@test.local"]);
+        git(&["-C", &live_str, "config", "user.name", "Otto Test"]);
+
+        let pkg_path = live_repo.join("package.json");
+        std::fs::write(
+            &pkg_path,
+            "{\n  \"name\": \"synthetic-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"zod\": \"3.23.1\"\n  }\n}\n",
+        )
+        .unwrap();
+        git(&["-C", &live_str, "add", "package.json"]);
+        assert_eq!(git(&["-C", &live_str, "commit", "-m", "initial"]).0, 0);
+
+        // Uncommitted WIP modifications + untracked WIP file in live repository
+        std::fs::write(
+            &pkg_path,
+            "{\n  \"name\": \"synthetic-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"zod\": \"3.23.1\"\n  },\n  \"description\": \"live uncommitted WIP\"\n}\n",
+        )
+        .unwrap();
+        let wip_file = live_repo.join("untracked-wip.txt");
+        std::fs::write(&wip_file, "live WIP checksum guard 987654321").unwrap();
+
+        let status_before = git(&["-C", &live_str, "status", "--short"]).1;
+        let pkg_sha_before = sha256_file(&pkg_path);
+        let wip_sha_before = sha256_file(&wip_file);
+
+        let wt_name = "synthetic-app-p4test";
+        let (patched, diff) = run_ephemeral_worktree_transaction(&live_repo, &wt_root, wt_name, |wt_dir| {
+            assert!(!wt_dir.join("untracked-wip.txt").exists());
+            let wt_pkg = wt_dir.join("package.json");
+            let before_wt = std::fs::read_to_string(&wt_pkg).unwrap();
+            let after_wt = before_wt.replace("3.23.1", "3.23.8");
+            assert_no_major_minor_manifest_bump(&before_wt, &after_wt)?;
+            std::fs::write(&wt_pkg, after_wt).unwrap();
+            Ok("3.23.8".to_string())
+        })
+        .expect("worktree staging transaction passed");
+
+        assert_eq!(patched, "3.23.8");
+        assert!(diff.contains("3.23.8"));
+        assert_eq!(status_before, git(&["-C", &live_str, "status", "--short"]).1);
+        assert_eq!(pkg_sha_before, sha256_file(&pkg_path));
+        assert_eq!(wip_sha_before, sha256_file(&wip_file));
+        assert!(!wt_root.join(wt_name).exists());
+        assert!(validate_worktree_path_jailed(&wt_root, "../escape").is_err());
+
+        let _ = std::fs::remove_dir_all(&test_base);
+    }
+
+    #[tokio::test]
+    async fn test_phase4_readonly_agent_ipc_scrubs_secrets_and_rejects_mutations() {
+        use panorama_sre_lib::control_server::{process_ipc_message, IpcRequest, SreInstanceLease};
+        use panorama_sre_lib::db::SreDatabase;
+        use panorama_sre_lib::dev_supervisor::DevSupervisor;
+        use panorama_sre_lib::ipc_security::{self, CallerAttestation, ReplayGuard};
+        use panorama_sre_lib::otto_db::OttoHandoffPacketRow;
+        use panorama_sre_lib::otto_runtime::OttoRuntimeController;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let secret = ipc_security::generate_256bit_secret_hex();
+        let lease = SreInstanceLease {
+            instance_id: "sre-p4-test".to_string(),
+            pid: std::process::id(),
+            pipe_name: r"\\.\pipe\panoramasre-ctl-p4-test".to_string(),
+            version: "1.10.23".to_string(),
+            channel: "dev".to_string(),
+            exe_path: "panorama-sre.exe".to_string(),
+            workspace_root: ".".to_string(),
+            started_at: "2026-11-29T00:00:00Z".to_string(),
+            hmac_secret: secret.clone(),
+        };
+
+        let ds = Arc::new(DevSupervisor::new());
+        let db = Arc::new(Mutex::new(SreDatabase::new(":memory:").unwrap()));
+        let otto_rt = Arc::new(OttoRuntimeController::new());
+        let rg = Arc::new(ReplayGuard::new());
+        let att = CallerAttestation {
+            pid: std::process::id(),
+            exe_path: "node.exe".to_string(),
+            exe_name: "node.exe".to_string(),
+            lineage_chain: vec!["node.exe:1".to_string()],
+        };
+
+        let trace_id = {
+            let g = db.lock().unwrap();
+            let tid = g
+                .create_otto_trace_run("UPGRADE", "UPGRADE", Some("spendy"), Some("gemini-4-neon"), Some("high"))
+                .unwrap();
+            g.append_otto_trace_step(
+                &tid,
+                0,
+                "EXECUTE",
+                "Check GEMINI_API_KEY=AIzaSyFakeSecret12345678901234567890",
+                "ERROR",
+                95,
+                Some("Thought X-Panorama-Service-Key: supersecret99"),
+                Some("{\"ok\":false}"),
+            )
+            .unwrap();
+            g.complete_otto_trace_run(&tid, "FAILED", Some("gemini-4-neon"), Some("high"), 80, 40, 20, 95, "Failed", Some("tsc")).unwrap();
+            g.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+                id: "handoff-p4-1".to_string(),
+                proposal_id: None,
+                trace_run_id: Some(tid.clone()),
+                app_slug: "spendy".to_string(),
+                category: "FAILED_UPGRADE".to_string(),
+                summary: "Worktree tsc failure".to_string(),
+                logs_scrubbed: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig".to_string(),
+                diff_patch: Some("+ zod@3.23.8".to_string()),
+                status: "OPEN".to_string(),
+                created_at: "2026-11-29T00:00:00Z".to_string(),
+            })
+            .unwrap();
+            tid
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        let sign = |id: &str, nonce: &str, action: &str, params: serde_json::Value| -> String {
+            let sig = ipc_security::compute_request_hmac(&secret, now, nonce, action, &params);
+            serde_json::to_string(&IpcRequest {
+                id: id.to_string(),
+                ts: now,
+                nonce: nonce.to_string(),
+                action: action.to_string(),
+                params,
+                sig,
+            })
+            .unwrap()
+        };
+
+        let r1 = process_ipc_message(&sign("1", "nonce-phase4-status-0001", "agent.status", json!({})), &att, &None, &lease, &ds, &db, &otto_rt, &rg).await;
+        assert!(r1.ok, "agent.status failed: {:?}", r1.error);
+        assert_eq!(r1.data.unwrap()["openHandoffsCount"], 1);
+
+        let r2 = process_ipc_message(&sign("2", "nonce-phase4-handoffs-02", "agent.handoffs", json!({ "status": "OPEN" })), &att, &None, &lease, &ds, &db, &otto_rt, &rg).await;
+        assert!(r2.ok, "agent.handoffs failed: {:?}", r2.error);
+        assert!(!r2.data.unwrap().to_string().contains("eyJhbGci"));
+
+        let r3 = process_ipc_message(&sign("3", "nonce-phase4-traces-0003", "agent.traces", json!({ "traceRunId": trace_id })), &att, &None, &lease, &ds, &db, &otto_rt, &rg).await;
+        assert!(r3.ok, "agent.traces failed: {:?}", r3.error);
+        let tr_json = r3.data.unwrap().to_string();
+        assert!(!tr_json.contains("AIzaSyFakeSecret"));
+        assert!(!tr_json.contains("supersecret99"));
+
+        // Any mutation attempt over MCP IPC must be rejected
+        let r4 = process_ipc_message(&sign("4", "nonce-phase4-mutate-0004", "agent.approve_proposal", json!({ "id": "p1" })), &att, &None, &lease, &ds, &db, &otto_rt, &rg).await;
+        assert!(!r4.ok);
+        assert_eq!(r4.error.unwrap().code, "UNKNOWN_ACTION");
+    }
 }

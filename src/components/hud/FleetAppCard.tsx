@@ -20,6 +20,7 @@ interface FleetAppCardProps {
   isInitialSyncComplete?: boolean;
   networkPosture?: NetworkPosture;
   agentBadge?: { kind: 'soaking' | 'patch'; label: string } | null;
+  onClickAgentBadge?: () => void;
   onOpenApp: (url: string) => void;
   onInspectComposition: (app: DiscoveredApp) => void;
   onNavigateToOptIns?: () => void;
@@ -34,6 +35,7 @@ export function FleetAppCard({
   isInitialSyncComplete = true,
   networkPosture,
   agentBadge = null,
+  onClickAgentBadge,
   onOpenApp,
   onInspectComposition,
   onNavigateToOptIns,
@@ -179,15 +181,32 @@ export function FleetAppCard({
               behindCount={app.composition?.behind_count}
             />
             {agentBadge && (
-              <span
-                className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border whitespace-nowrap ${
-                  agentBadge.kind === 'soaking'
-                    ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
-                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
-                }`}
-              >
-                {agentBadge.label}
-              </span>
+              onClickAgentBadge ? (
+                <button
+                  type="button"
+                  onClick={onClickAgentBadge}
+                  data-testid={`fleet-agent-badge-${app.manifest.slug}`}
+                  className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border whitespace-nowrap cursor-pointer transition-colors ${
+                    agentBadge.kind === 'soaking'
+                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35 hover:bg-sky-500/25'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25'
+                  }`}
+                  title={agentBadge.kind === 'patch' ? 'Click to review verified patch in Otto Approval Queue' : 'Otto Post-Deploy Soak Active'}
+                >
+                  {agentBadge.label}
+                </button>
+              ) : (
+                <span
+                  data-testid={`fleet-agent-badge-${app.manifest.slug}`}
+                  className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                    agentBadge.kind === 'soaking'
+                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                  }`}
+                >
+                  {agentBadge.label}
+                </span>
+              )
             )}
             {isPendingSync ? (
               <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-semibold">

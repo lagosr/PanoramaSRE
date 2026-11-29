@@ -98,6 +98,8 @@ interface ReleasePipelineViewProps {
   ) => void;
   onReapplyHardening?: () => void;
   ottoSoaks?: OttoSoakSessionRow[];
+  verifiedPatchCountsBySlug?: Record<string, number>;
+  onOpenOttoApprovals?: () => void;
   onStartManualSoak?: (app: DiscoveredApp) => void;
   onCancelSoak?: (soakId: string) => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
@@ -129,6 +131,8 @@ export function ReleasePipelineView({
   onTriggerServiceAction,
   onReapplyHardening,
   ottoSoaks = [],
+  verifiedPatchCountsBySlug = {},
+  onOpenOttoApprovals,
   onStartManualSoak,
   onCancelSoak,
   onAskOtto,
@@ -884,6 +888,7 @@ export function ReleasePipelineView({
           networkPosture={networkPosture}
           isDeployingAll={isDeployingAll}
           ottoSoaks={ottoSoaks}
+          verifiedPatchCountsBySlug={verifiedPatchCountsBySlug}
         />
 
       {selectedApp && (
@@ -1100,6 +1105,40 @@ export function ReleasePipelineView({
               targets={selectedTelemetryTargets}
               onOpenTelemetry={onOpenTelemetry}
             />
+          )}
+
+          {/* Phase 4: Otto Verified Patch Ready Banner */}
+          {(verifiedPatchCountsBySlug[selectedApp.manifest.slug.toLowerCase()] ?? 0) > 0 && (
+            <div
+              data-testid="release-verified-patch-banner"
+              className="rounded-2xl border border-emerald-500/40 bg-white dark:bg-slate-900 px-4 py-3 shadow-sm flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <OttoIcon state="AWAITING_APPROVAL" className="w-5 h-5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {verifiedPatchCountsBySlug[selectedApp.manifest.slug.toLowerCase()]} Verified Patch Ready for {selectedApp.manifest.displayName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35">
+                      -VerifyLocal PASS
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Staged in an isolated worktree (<code className="font-mono">--ignore-scripts</code>, <code className="font-mono">tsc</code>, <code className="font-mono">vitest</code>) without modifying your live repo.
+                  </p>
+                </div>
+              </div>
+              {onOpenOttoApprovals && (
+                <button
+                  type="button"
+                  onClick={onOpenOttoApprovals}
+                  className="btn-primary text-xs whitespace-nowrap flex-shrink-0"
+                >
+                  Review L3 Approval Card
+                </button>
+              )}
+            </div>
           )}
 
           {/* Phase 2: Otto 15-Minute Post-Deploy Soak Monitor Banner (wsh-docker & wsh-docker-service) */}

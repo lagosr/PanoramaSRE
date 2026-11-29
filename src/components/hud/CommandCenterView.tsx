@@ -533,6 +533,19 @@ export function CommandCenterView({
                     )}m`,
                   }
                 : null;
+              const verifiedPatchCount = pendingOttoProposals.filter(
+                (p) =>
+                  p.status === 'PENDING_APPROVAL' &&
+                  p.actionId === 'deploy_verified_patch' &&
+                  p.assetSlug.toLowerCase() === app.manifest.slug.toLowerCase()
+              ).length;
+              const patchBadge =
+                verifiedPatchCount > 0
+                  ? {
+                      kind: 'patch' as const,
+                      label: `${verifiedPatchCount} Verified Patch${verifiedPatchCount === 1 ? '' : 'es'}`,
+                    }
+                  : null;
 
               return (
                 <FleetAppCard
@@ -544,7 +557,14 @@ export function CommandCenterView({
                   }
                   isInitialSyncComplete={isInitialSyncComplete}
                   networkPosture={networkPosture}
-                  agentBadge={soakBadge}
+                  agentBadge={soakBadge ?? patchBadge}
+                  onClickAgentBadge={
+                    soakBadge
+                      ? onOpenOtto
+                      : patchBadge
+                      ? onOpenOttoApprovals
+                      : undefined
+                  }
                   onOpenApp={handleOpenApp}
                   onInspectComposition={handleInspectComposition}
                   onNavigateToOptIns={onNavigateToOptIns}

@@ -39,6 +39,8 @@ import {
   ConsoleAutoOpenMode,
   ConsoleDockSide,
   OttoLogDeltaProbeResult,
+  OttoWorkstationGuardrails,
+  OttoWorkstationGuardrailsStatusDto,
   PushoverPreferences,
   PushoverSendReceipt,
   PushoverSettingsViewDto,
@@ -48,6 +50,7 @@ import {
   TerminalTab,
   ThreatIntelPreferences,
   ThreatIntelSettingsViewDto,
+  WorktreePruneSummary,
   WshSnapshot,
 } from '../../lib/types';
 import { useTheme } from '../../context/ThemeContext';
@@ -318,6 +321,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     text: string;
     tone: 'ok' | 'err';
   } | null>(null);
+
+  // Phase 4: Live Workstation Resource Guardrails state (Sync, Host & Storage tab)
+  const [guardrailsStatus, setGuardrailsStatus] =
+    useState<OttoWorkstationGuardrailsStatusDto | null>(null);
+  const [guardrailsForm, setGuardrailsForm] = useState<OttoWorkstationGuardrails>({
+    pauseOnBattery: true,
+    minBatteryPct: 25,
+    maxCpuPercent: 80,
+    minFreeDiskGb: 15,
+    maxConcurrentWorktreeBuilds: 1,
+    maxWorktreeDiskGb: 2,
+    maxWorktreeAgeDays: 7,
+    traceRetentionDays: 30,
+    maxTraceRuns: 5000,
+  });
+  const [isSavingGuardrails, setIsSavingGuardrails] = useState(false);
+  const [isPruningWorktrees, setIsPruningWorktrees] = useState(false);
+  const [guardrailsFeedback, setGuardrailsFeedback] = useState<{
+    text: string;
+    tone: 'ok' | 'err';
+  } | null>(null);
+
+  const loadWorkstationGuardrails = useCallback(async () => {
+    try {
+      const dto = await invoke<OttoWorkstationGuardrailsStatusDto>(
+        'get_otto_workstation_guardrails'
+      );
+      setGuardrailsStatus(dto);
+      setGuardrailsForm(dto.guardrails);
+    } catch {
+      // Non-fatal in test/headless mode
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadWorkstationGuardrails();
+  }, [loadWorkstationGuardrails]);
+
+  const handleSaveWorkstationGuardrails = async () => {
+    setIsSavingGuardrails(true);
+    setGuardrailsFeedback(null);
+    try {
+      const updated = await invoke<OttoWorkstationGuardrailsStatusDto>(
+        'save_otto_workstation_guardrails',
+        { guardrails: guardrailsForm }
+      );
+      setGuardrailsStatus(updated);
+      setGuardrailsForm(updated.guardrails);
+      setGuardrailsFeedback({
+        text: 'Workstation Resource Guardrails saved to sre.sqlite',
+        tone: 'ok',
+      });
+      setTimeout(() => setGuardrailsFeedback(null), 4000);
+    } catch (err) {
+      setGuardrailsFeedback({
+        text: `Failed saving guardrails: ${String(err)}`,
+        tone: 'err',
+      });
+    } finally {
+      setIsSavingGuardrails(false);
+    }
+  };
+
+  const handlePruneWorktreesFromSettings = async () => {
+    setIsPruningWorktrees(true);
+    setGuardrailsFeedback(null);
+    try {
+      const res = await invoke<WorktreePruneSummary>('prune_otto_worktrees_now', {
+        forceAll: false,
+      });
+      setGuardrailsFeedback({
+        text: `Pruned ${res.removedCount} stale worktree(s), reclaimed ${res.reclaimedMb.toFixed(1)} MB (${res.remainingCount} remaining).`,
+        tone: 'ok',
+      });
+      await loadWorkstationGuardrails();
+    } catch (err) {
+      setGuardrailsFeedback({
+        text: `Worktree prune failed: ${String(err)}`,
+        tone: 'err',
+      });
+    } finally {
+      setIsPruningWorktrees(false);
+    }
+  };
 
   const loadThreatSettings = useCallback(async () => {
     try {
@@ -2206,36 +2293,219 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* Reserved Seam: Workstation Resource Guardrails (AI Agent SRE) */}
-            <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 rounded-2xl p-5 space-y-3 shadow-sm">
+            {/* Live Phase 4: Workstation Resource Guardrails (AI Agent SRE) */}
+            <div
+              data-testid="workstation-resource-guardrails-card"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Cpu className="w-4 h-4 text-[var(--color-accent-text)] shrink-0" />
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Workstation Resource Guardrails
+                      Workstation Resource Guardrails (Otto Isolated Worktree Sandbox)
                     </h3>
                     <p className="text-xs text-slate-600 dark:text-slate-400">
-                      Host thermal, power, and free-disk gates enforced before autonomous worktree builds run.
+                      Live power, CPU, disk, and trace-retention gates enforced before <code className="font-mono">%LOCALAPPDATA%</code> worktree builds run.
                     </p>
                   </div>
                 </div>
-                <StatusBadge label="Standby (Agent Phase 3)" variant="neutral" />
+                <StatusBadge
+                  label={
+                    guardrailsStatus
+                      ? guardrailsStatus.verdict.allowed
+                        ? 'Enforced · Ready'
+                        : 'Enforced · Deferring Builds'
+                      : 'Enforced (Active)'
+                  }
+                  variant={
+                    guardrailsStatus && !guardrailsStatus.verdict.allowed ? 'warning' : 'success'
+                  }
+                />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono text-xs tabular-nums">
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">Battery Power Guard</div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">Pause Heavy Builds &lt; 25%</div>
+
+              {guardrailsStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono text-xs tabular-nums">
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500">Power Posture</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      {guardrailsStatus.resources.onBattery
+                        ? `Battery (${guardrailsStatus.resources.batteryPercent ?? '?'}%)`
+                        : 'AC Connected'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500">Current CPU Load</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      {guardrailsStatus.resources.cpuPercent.toFixed(1)}% / {guardrailsForm.maxCpuPercent}% cap
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500">Free Disk Space</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      {guardrailsStatus.resources.freeDiskGb.toFixed(1)} GB (min {guardrailsForm.minFreeDiskGb} GB)
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] text-slate-500">Active Worktrees</div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      {guardrailsStatus.resources.activeWorktreesCount} ({guardrailsStatus.resources.worktreesDiskMb.toFixed(1)} MB)
+                    </div>
+                  </div>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">CPU / Build Concurrency</div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">Max 1 Active Docker Build</div>
+              )}
+
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Pause Isolated Worktree Staging on Battery Power
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Defers non-urgent <code className="font-mono">-VerifyLocal</code> worktree builds whenever the laptop runs on battery.
+                  </div>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">Workstation Free Disk Floor</div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">Require &ge; 20 GB Free</div>
+                <ToggleSwitch
+                  checked={guardrailsForm.pauseOnBattery}
+                  onChange={(checked) =>
+                    setGuardrailsForm((prev) => ({ ...prev, pauseOnBattery: checked }))
+                  }
+                  aria-label="Pause Isolated Worktree Staging on Battery Power"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Max CPU Ceiling (%)
+                  </span>
+                  <input
+                    type="number"
+                    min={25}
+                    max={99}
+                    value={guardrailsForm.maxCpuPercent}
+                    onChange={(e) =>
+                      setGuardrailsForm((prev) => ({
+                        ...prev,
+                        maxCpuPercent: Number(e.target.value) || 80,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Min Free Disk Floor (GB)
+                  </span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={500}
+                    value={guardrailsForm.minFreeDiskGb}
+                    onChange={(e) =>
+                      setGuardrailsForm((prev) => ({
+                        ...prev,
+                        minFreeDiskGb: Number(e.target.value) || 15,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Auto-Prune Worktrees (GB / Days)
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={guardrailsForm.maxWorktreeDiskGb}
+                      onChange={(e) =>
+                        setGuardrailsForm((prev) => ({
+                          ...prev,
+                          maxWorktreeDiskGb: Number(e.target.value) || 2,
+                        }))
+                      }
+                      aria-label="Max Worktree Disk GB"
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={guardrailsForm.maxWorktreeAgeDays}
+                      onChange={(e) =>
+                        setGuardrailsForm((prev) => ({
+                          ...prev,
+                          maxWorktreeAgeDays: Number(e.target.value) || 7,
+                        }))
+                      }
+                      aria-label="Max Worktree Age Days"
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Trace Ledger Retention (Days)
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={guardrailsForm.traceRetentionDays}
+                    onChange={(e) =>
+                      setGuardrailsForm((prev) => ({
+                        ...prev,
+                        traceRetentionDays: Number(e.target.value) || 30,
+                      }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] font-mono text-slate-500">
+                  Concurrency Lock: Max 1 active worktree build (compile-time ResourceLock::WorktreeSandbox)
+                </span>
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isPruningWorktrees}
+                    onClick={() => void handlePruneWorktreesFromSettings()}
+                    className="btn-secondary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{isPruningWorktrees ? 'Pruning...' : 'Prune Worktrees Now'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingGuardrails}
+                    onClick={() => void handleSaveWorkstationGuardrails()}
+                    className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                    data-testid="save-workstation-guardrails-btn"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{isSavingGuardrails ? 'Saving...' : 'Save Guardrails'}</span>
+                  </button>
                 </div>
               </div>
+
+              {guardrailsFeedback && (
+                <div
+                  className={`text-xs font-mono px-2.5 py-1.5 rounded-lg border ${
+                    guardrailsFeedback.tone === 'ok'
+                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30'
+                      : 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30'
+                  }`}
+                >
+                  {guardrailsFeedback.text}
+                </div>
+              )}
             </div>
           </div>
         )}

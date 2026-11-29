@@ -348,7 +348,7 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
     expect(allowed).toEqual({ decision: 'allow' });
   });
 
-  it('registers all 7 MCP tools across the 4 extensible domains and answers JSON-RPC initialize & tools/list', async () => {
+  it('registers all 10 MCP tools across 5 domains (including strictly read-only Otto agent tools) and answers JSON-RPC initialize & tools/list', async () => {
     const tools = getAllRegisteredTools();
     const names = tools.map((t) => t.name);
     expect(names).toEqual([
@@ -359,7 +359,16 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
       'sre_dev_restart',
       'sre_git_composition',
       'sre_ops_telemetry',
+      'sre_agent_status',
+      'sre_agent_handoffs',
+      'sre_agent_traces',
     ]);
+
+    // Zero write/approval/policy-mutation Otto tools may ever be exposed over MCP
+    const forbiddenAgentWritePattern = /approve|reject|execute|mutate|policy|kill_switch|rollback|deploy/i;
+    for (const toolName of names.filter((n) => n.startsWith('sre_agent_'))) {
+      expect(toolName).not.toMatch(forbiddenAgentWritePattern);
+    }
 
     const initResp = await handleJsonRpcMessage({
       jsonrpc: '2.0',
@@ -374,7 +383,7 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
       method: 'tools/list',
     });
     const listedTools = (listResp?.result as { tools: Array<{ name: string }> }).tools;
-    expect(listedTools).toHaveLength(7);
+    expect(listedTools).toHaveLength(10);
   });
 
   it('routes scheduled smoke runs over Named Pipe when PanoramaSRE is live and falls back (exit=2) when closed', async () => {
@@ -535,6 +544,70 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
         process.env.PANORAMA_WORKSPACE_ROOT = prevRoot;
       }
       getDiscoveredAppMappings(true);
+    }
+  });
+
+  it('routes read-only sre_agent_status, sre_agent_handoffs, and sre_agent_traces over signed Named Pipe IPC', async () => {
+    const pipeName = `\\\\.\\pipe\\panoramasre-agent-test-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    const hmacSecret = crypto.randomBytes(32).toString('hex');
+    const seenActions: string[] = [];
+
+    const server = net.createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const idx = buf.indexOf('\n');
+        if (idx === -1) return;
+        const req = JSON.parse(buf.slice(0, idx)) as IpcRequest;
+        seenActions.push(req.action);
+
+        const expectedSig = signIpcRequest(hmacSecret, req.ts, req.nonce, req.action, req.params);
+        if (req.sig !== expectedSig) {
+          socket.end(`${JSON.stringify({ id: req.id, ok: false, error: { code: 'BAD_HMAC', message: 'sig mismatch' } })}\n`);
+          return;
+        }
+
+        if (req.action === 'agent.status') {
+          socket.end(`${JSON.stringify({ id: req.id, ok: true, data: { readOnly: true, pendingApprovalsCount: 1, openHandoffsCount: 2 } })}\n`);
+        } else if (req.action === 'agent.handoffs') {
+          socket.end(`${JSON.stringify({ id: req.id, ok: true, data: { readOnly: true, openCount: 1, count: 1, handoffs: [{ id: 'handoff-1', appSlug: 'biomed', category: 'FAILED_UPGRADE', status: 'OPEN' }] } })}\n`);
+        } else if (req.action === 'agent.traces') {
+          socket.end(`${JSON.stringify({ id: req.id, ok: true, data: { readOnly: true, mode: 'detail', run: { id: 'trace-1', finalState: 'FAILED' }, steps: [] } })}\n`);
+        } else {
+          socket.end(`${JSON.stringify({ id: req.id, ok: false, error: { code: 'UNKNOWN_ACTION', message: 'rejected' } })}\n`);
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(pipeName, resolve));
+    const lease: SreInstanceLease = {
+      instanceId: `sre-dev-${process.pid}`,
+      pid: process.pid,
+      pipeName,
+      version: '1.10.23',
+      channel: 'dev',
+      exePath: process.execPath,
+      workspaceRoot: 'C:\\AG Projects',
+      startedAt: new Date().toISOString(),
+      hmacSecret,
+    };
+
+    try {
+      const statusData = await callSrePipe<{ readOnly: boolean; openHandoffsCount: number }>(lease, 'agent.status', {});
+      expect(statusData.readOnly).toBe(true);
+      expect(statusData.openHandoffsCount).toBe(2);
+
+      const handoffData = await callSrePipe<{ readOnly: boolean; count: number }>(lease, 'agent.handoffs', { status: 'OPEN', appSlug: 'biomed' });
+      expect(handoffData.readOnly).toBe(true);
+      expect(handoffData.count).toBe(1);
+
+      const traceData = await callSrePipe<{ readOnly: boolean; mode: string }>(lease, 'agent.traces', { traceRunId: 'trace-1' });
+      expect(traceData.readOnly).toBe(true);
+      expect(traceData.mode).toBe('detail');
+
+      expect(seenActions).toEqual(['agent.status', 'agent.handoffs', 'agent.traces']);
+    } finally {
+      server.close();
     }
   });
 });

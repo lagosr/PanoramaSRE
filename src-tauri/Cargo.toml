@@ -1,6 +1,6 @@
 [package]
 name = "panorama-sre"
-version = "1.10.22"
+version = "1.10.23"
 description = "PanoramaSRE Desktop Control Plane"
 edition = "2021"
 

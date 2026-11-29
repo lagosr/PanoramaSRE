@@ -218,6 +218,7 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
       { token: '@inv:SEC-09', label: 'SEC-09 UniFi SIEM UDP 5514 Lock' },
       { token: '@finding:latest', label: 'Latest Threat SOC Findings' },
       { token: '@actor:active', label: 'Active External Threat Actors' },
+      { token: '@radar:open', label: 'Open Upgrade Radar CVEs & Patches' },
     ];
     if (mentionQuery === null) return [];
     const q = mentionQuery.toLowerCase();

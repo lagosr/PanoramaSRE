@@ -10,6 +10,7 @@ pub enum ResourceLock {
     LocalBackupIo,     // Serializes local backup extraction / compression
     PortainerApi,      // Serializes Portainer API calls
     PesterRunner,      // Serializes Pester test execution
+    WorktreeSandbox,   // Serializes isolated %LOCALAPPDATA% Git worktree staging builds (max 1)
     None,
 }
 
@@ -39,6 +40,7 @@ impl JobManager {
         map.insert(ResourceLock::LocalBackupIo, Arc::new(tokio::sync::Mutex::new(())));
         map.insert(ResourceLock::PortainerApi, Arc::new(tokio::sync::Mutex::new(())));
         map.insert(ResourceLock::PesterRunner, Arc::new(tokio::sync::Mutex::new(())));
+        map.insert(ResourceLock::WorktreeSandbox, Arc::new(tokio::sync::Mutex::new(())));
 
         JobManager {
             locks: Mutex::new(map),

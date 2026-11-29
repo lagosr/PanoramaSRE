@@ -229,6 +229,61 @@ pub struct DroppedNoiseBreakdown {
     pub wan_default_deny: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoUpgradeRadarItemRow {
+    pub id: String,
+    pub asset_slug: String,
+    pub asset_name: String,
+    pub hosting_target: String,
+    pub category: String, // NPM_CVE | NPM_PATCH | NPM_MINOR_MAJOR | SUITE_SYNC | NODE_BASE | WSH_APT_SECURITY | WSH_APT_STANDARD | CLOUDFLARED | SSL_CERT
+    pub package_name: String,
+    pub current_version: Option<String>,
+    pub target_version: Option<String>,
+    pub semver_change: String, // PATCH | MINOR | MAJOR | INFRA | SYNC
+    pub severity: String,      // CRITICAL | HIGH | MEDIUM | LOW | INFO
+    pub stageable: bool,
+    pub advisory_summary: String,
+    pub evidence_json: String,
+    pub status: String, // OPEN | STAGED | SNOOZED | RESOLVED
+    pub snoozed_until: Option<String>,
+    pub staged_proposal_id: Option<String>,
+    pub last_scanned_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoWorkstationGuardrails {
+    pub pause_on_battery: bool,
+    pub min_battery_pct: u8,
+    pub max_cpu_percent: u8,
+    pub min_free_disk_gb: u64,
+    pub max_concurrent_worktree_builds: u8,
+    pub max_worktree_disk_gb: u64,
+    pub max_worktree_age_days: u64,
+    pub trace_retention_days: u64,
+    pub max_trace_runs: u64,
+}
+
+impl Default for OttoWorkstationGuardrails {
+    fn default() -> Self {
+        Self {
+            pause_on_battery: true,
+            min_battery_pct: 25,
+            max_cpu_percent: 80,
+            min_free_disk_gb: 15,
+            max_concurrent_worktree_builds: 1,
+            max_worktree_disk_gb: 2,
+            max_worktree_age_days: 7,
+            trace_retention_days: 30,
+            max_trace_runs: 5000,
+        }
+    }
+}
+
+pub const OTTO_WORKSTATION_GUARDRAILS_KEY: &str = "otto_workstation_guardrails_v1";
+
 impl SreDatabase {
     pub(crate) fn init_otto_tables(&self) -> Result<()> {
         let conn = self.conn();
@@ -462,7 +517,31 @@ impl SreDatabase {
             );
 
             CREATE INDEX IF NOT EXISTS idx_agent_dropped_noise_created
-                ON agent_dropped_noise_events (created_at DESC);",
+                ON agent_dropped_noise_events (created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_upgrade_radar_items (
+                id TEXT PRIMARY KEY,
+                asset_slug TEXT NOT NULL,
+                asset_name TEXT NOT NULL,
+                hosting_target TEXT NOT NULL DEFAULT 'wsh-docker',
+                category TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                current_version TEXT,
+                target_version TEXT,
+                semver_change TEXT NOT NULL DEFAULT 'PATCH',
+                severity TEXT NOT NULL DEFAULT 'LOW',
+                stageable INTEGER NOT NULL DEFAULT 0,
+                advisory_summary TEXT NOT NULL,
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'OPEN',
+                snoozed_until TEXT,
+                staged_proposal_id TEXT,
+                last_scanned_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_upgrade_radar_asset_status
+                ON agent_upgrade_radar_items (asset_slug, status, severity);",
         )?;
 
         let now = Utc::now().to_rfc3339();
@@ -1881,6 +1960,365 @@ impl SreDatabase {
             .filter_map(|r| r.ok())
             .collect();
         Ok(rows)
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 4: Upgrade Radar, Handoff Management & Workstation Guardrails
+    // ------------------------------------------------------------------------
+
+    pub fn get_otto_workstation_guardrails(&self) -> OttoWorkstationGuardrails {
+        self.get_setting(OTTO_WORKSTATION_GUARDRAILS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<OttoWorkstationGuardrails>(&raw).ok())
+            .map(|mut g| {
+                g.min_battery_pct = g.min_battery_pct.clamp(5, 95);
+                g.max_cpu_percent = g.max_cpu_percent.clamp(25, 99);
+                g.min_free_disk_gb = g.min_free_disk_gb.clamp(5, 500);
+                g.max_concurrent_worktree_builds = 1; // Compile-time single-build concurrency guardrail
+                g.max_worktree_disk_gb = g.max_worktree_disk_gb.clamp(1, 50);
+                g.max_worktree_age_days = g.max_worktree_age_days.clamp(1, 60);
+                g.trace_retention_days = g.trace_retention_days.clamp(1, 365);
+                g.max_trace_runs = g.max_trace_runs.clamp(100, 50_000);
+                g
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save_otto_workstation_guardrails(
+        &self,
+        mut guardrails: OttoWorkstationGuardrails,
+    ) -> Result<OttoWorkstationGuardrails> {
+        guardrails.min_battery_pct = guardrails.min_battery_pct.clamp(5, 95);
+        guardrails.max_cpu_percent = guardrails.max_cpu_percent.clamp(25, 99);
+        guardrails.min_free_disk_gb = guardrails.min_free_disk_gb.clamp(5, 500);
+        guardrails.max_concurrent_worktree_builds = 1;
+        guardrails.max_worktree_disk_gb = guardrails.max_worktree_disk_gb.clamp(1, 50);
+        guardrails.max_worktree_age_days = guardrails.max_worktree_age_days.clamp(1, 60);
+        guardrails.trace_retention_days = guardrails.trace_retention_days.clamp(1, 365);
+        guardrails.max_trace_runs = guardrails.max_trace_runs.clamp(100, 50_000);
+
+        let serialized = serde_json::to_string(&guardrails).unwrap_or_else(|_| "{}".to_string());
+        self.set_setting(OTTO_WORKSTATION_GUARDRAILS_KEY, &serialized)?;
+        Ok(guardrails)
+    }
+
+    pub fn reconcile_otto_upgrade_radar_items(
+        &self,
+        items: &[OttoUpgradeRadarItemRow],
+        scanned_at: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+
+        // Mark any previously OPEN items not seen in this fresh scan as RESOLVED
+        let seen_ids: std::collections::HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        let existing_open: Vec<(String, String, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, status, snoozed_until FROM agent_upgrade_radar_items",
+            )?;
+            let rows: Vec<(String, String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        for (id, status, snoozed_until) in &existing_open {
+            if !seen_ids.contains(id.as_str()) && status != "RESOLVED" {
+                let _ = conn.execute(
+                    "UPDATE agent_upgrade_radar_items SET status = 'RESOLVED', last_scanned_at = ?1 WHERE id = ?2",
+                    params![scanned_at, id],
+                );
+            } else if status == "SNOOZED" {
+                // Auto-reopen expired snoozes
+                if let Some(until) = snoozed_until {
+                    if until.as_str() <= now.as_str() {
+                        let _ = conn.execute(
+                            "UPDATE agent_upgrade_radar_items SET status = 'OPEN', snoozed_until = NULL WHERE id = ?1",
+                            params![id],
+                        );
+                    }
+                }
+            }
+        }
+
+        for item in items {
+            let existing: Option<(String, Option<String>, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT status, snoozed_until, staged_proposal_id, created_at FROM agent_upgrade_radar_items WHERE id = ?1",
+                    params![item.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let (final_status, final_snoozed_until, final_staged_id, final_created_at) =
+                match existing {
+                    Some((st, sn, sp, cr)) => {
+                        if st == "SNOOZED"
+                            && sn.as_deref().map(|u| u > now.as_str()).unwrap_or(false)
+                        {
+                            ("SNOOZED".to_string(), sn, sp, cr)
+                        } else if st == "STAGED" && sp.is_some() {
+                            ("STAGED".to_string(), None, sp, cr)
+                        } else {
+                            (item.status.clone(), None, sp, cr)
+                        }
+                    }
+                    None => (
+                        item.status.clone(),
+                        item.snoozed_until.clone(),
+                        item.staged_proposal_id.clone(),
+                        if item.created_at.is_empty() {
+                            now.clone()
+                        } else {
+                            item.created_at.clone()
+                        },
+                    ),
+                };
+
+            conn.execute(
+                "INSERT INTO agent_upgrade_radar_items
+                 (id, asset_slug, asset_name, hosting_target, category, package_name, current_version, target_version,
+                  semver_change, severity, stageable, advisory_summary, evidence_json, status, snoozed_until,
+                  staged_proposal_id, last_scanned_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(id) DO UPDATE SET
+                    asset_slug = excluded.asset_slug,
+                    asset_name = excluded.asset_name,
+                    hosting_target = excluded.hosting_target,
+                    category = excluded.category,
+                    package_name = excluded.package_name,
+                    current_version = excluded.current_version,
+                    target_version = excluded.target_version,
+                    semver_change = excluded.semver_change,
+                    severity = excluded.severity,
+                    stageable = excluded.stageable,
+                    advisory_summary = excluded.advisory_summary,
+                    evidence_json = excluded.evidence_json,
+                    status = excluded.status,
+                    snoozed_until = excluded.snoozed_until,
+                    staged_proposal_id = excluded.staged_proposal_id,
+                    last_scanned_at = excluded.last_scanned_at",
+                params![
+                    item.id,
+                    item.asset_slug,
+                    item.asset_name,
+                    item.hosting_target,
+                    item.category,
+                    item.package_name,
+                    item.current_version,
+                    item.target_version,
+                    item.semver_change,
+                    item.severity,
+                    if item.stageable { 1i64 } else { 0i64 },
+                    scrub_secrets(&item.advisory_summary),
+                    scrub_secrets(&item.evidence_json),
+                    final_status,
+                    final_snoozed_until,
+                    final_staged_id,
+                    scanned_at,
+                    final_created_at
+                ],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn list_otto_upgrade_radar_items(&self, limit: usize) -> Result<Vec<OttoUpgradeRadarItemRow>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn().prepare(
+            "SELECT id, asset_slug, asset_name, hosting_target, category, package_name,
+                    current_version, target_version, semver_change, severity, stageable,
+                    advisory_summary, evidence_json, status, snoozed_until, staged_proposal_id,
+                    last_scanned_at, created_at
+             FROM agent_upgrade_radar_items
+             ORDER BY
+                CASE status WHEN 'OPEN' THEN 0 WHEN 'STAGED' THEN 1 WHEN 'SNOOZED' THEN 2 ELSE 3 END,
+                CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END,
+                asset_slug ASC, package_name ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cap], |r| {
+                Ok(OttoUpgradeRadarItemRow {
+                    id: r.get(0)?,
+                    asset_slug: r.get(1)?,
+                    asset_name: r.get(2)?,
+                    hosting_target: r.get(3)?,
+                    category: r.get(4)?,
+                    package_name: r.get(5)?,
+                    current_version: r.get(6)?,
+                    target_version: r.get(7)?,
+                    semver_change: r.get(8)?,
+                    severity: r.get(9)?,
+                    stageable: r.get::<_, i64>(10)? != 0,
+                    advisory_summary: r.get(11)?,
+                    evidence_json: r.get(12)?,
+                    status: r.get(13)?,
+                    snoozed_until: r.get(14)?,
+                    staged_proposal_id: r.get(15)?,
+                    last_scanned_at: r.get(16)?,
+                    created_at: r.get(17)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn get_otto_upgrade_radar_item_by_id(&self, id: &str) -> Result<Option<OttoUpgradeRadarItemRow>> {
+        self.conn()
+            .query_row(
+                "SELECT id, asset_slug, asset_name, hosting_target, category, package_name,
+                        current_version, target_version, semver_change, severity, stageable,
+                        advisory_summary, evidence_json, status, snoozed_until, staged_proposal_id,
+                        last_scanned_at, created_at
+                 FROM agent_upgrade_radar_items WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(OttoUpgradeRadarItemRow {
+                        id: r.get(0)?,
+                        asset_slug: r.get(1)?,
+                        asset_name: r.get(2)?,
+                        hosting_target: r.get(3)?,
+                        category: r.get(4)?,
+                        package_name: r.get(5)?,
+                        current_version: r.get(6)?,
+                        target_version: r.get(7)?,
+                        semver_change: r.get(8)?,
+                        severity: r.get(9)?,
+                        stageable: r.get::<_, i64>(10)? != 0,
+                        advisory_summary: r.get(11)?,
+                        evidence_json: r.get(12)?,
+                        status: r.get(13)?,
+                        snoozed_until: r.get(14)?,
+                        staged_proposal_id: r.get(15)?,
+                        last_scanned_at: r.get(16)?,
+                        created_at: r.get(17)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn snooze_otto_upgrade_radar_item(&self, id: &str, days: i64) -> Result<Option<OttoUpgradeRadarItemRow>> {
+        if days <= 0 {
+            self.conn().execute(
+                "UPDATE agent_upgrade_radar_items SET status = 'OPEN', snoozed_until = NULL WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            let until = (Utc::now() + chrono::Duration::days(days.clamp(1, 365))).to_rfc3339();
+            self.conn().execute(
+                "UPDATE agent_upgrade_radar_items SET status = 'SNOOZED', snoozed_until = ?1 WHERE id = ?2",
+                params![until, id],
+            )?;
+        }
+        self.get_otto_upgrade_radar_item_by_id(id)
+    }
+
+    pub fn mark_otto_upgrade_radar_item_staged(&self, id: &str, proposal_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agent_upgrade_radar_items SET status = 'STAGED', staged_proposal_id = ?1, snoozed_until = NULL WHERE id = ?2",
+            params![proposal_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_verified_patch_counts_by_app(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT asset_slug, COUNT(*)
+             FROM agent_proposals
+             WHERE status = 'PENDING_APPROVAL'
+               AND action_id = 'deploy_verified_patch'
+             GROUP BY asset_slug",
+        )?;
+        let mut map = std::collections::HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows.flatten() {
+            map.insert(row.0, row.1);
+        }
+        Ok(map)
+    }
+
+    pub fn list_otto_handoff_packets_filtered(
+        &self,
+        status: Option<&str>,
+        category: Option<&str>,
+        app_slug: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<OttoHandoffPacketRow>> {
+        let cap = limit.clamp(1, 100) as i64;
+        let mut stmt = self.conn().prepare(
+            "SELECT id, proposal_id, trace_run_id, app_slug, category, summary, logs_scrubbed, diff_patch, status, created_at
+             FROM agent_handoff_packets
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR category = ?2)
+               AND (?3 IS NULL OR app_slug = ?3)
+             ORDER BY created_at DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![status, category, app_slug, cap], |r| {
+                Ok(OttoHandoffPacketRow {
+                    id: r.get(0)?,
+                    proposal_id: r.get(1)?,
+                    trace_run_id: r.get(2)?,
+                    app_slug: r.get(3)?,
+                    category: r.get(4)?,
+                    summary: r.get(5)?,
+                    logs_scrubbed: r.get(6)?,
+                    diff_patch: r.get(7)?,
+                    status: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn count_open_otto_handoff_packets(&self) -> Result<i64> {
+        self.conn().query_row(
+            "SELECT COUNT(*) FROM agent_handoff_packets WHERE status = 'OPEN'",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn update_otto_handoff_packet_status(&self, id: &str, status: &str) -> Result<bool> {
+        let allowed = match status {
+            "OPEN" | "ACKNOWLEDGED" | "RESOLVED" => status,
+            _ => "RESOLVED",
+        };
+        let changed = self.conn().execute(
+            "UPDATE agent_handoff_packets SET status = ?1 WHERE id = ?2",
+            params![allowed, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn prune_old_otto_traces(&self, retention_days: u64, max_runs: u64) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days.clamp(1, 365) as i64)).to_rfc3339();
+        let conn = self.conn();
+        let deleted_age = conn.execute(
+            "DELETE FROM agent_trace_runs WHERE started_at < ?1",
+            params![cutoff],
+        )?;
+        let deleted_cap = conn.execute(
+            "DELETE FROM agent_trace_runs
+             WHERE id NOT IN (
+                 SELECT id FROM agent_trace_runs ORDER BY started_at DESC LIMIT ?1
+             )",
+            params![max_runs.clamp(100, 50_000) as i64],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM agent_trace_steps WHERE trace_run_id NOT IN (SELECT id FROM agent_trace_runs)",
+            [],
+        );
+        Ok(deleted_age + deleted_cap)
     }
 }
 
