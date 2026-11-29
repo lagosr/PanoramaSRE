@@ -2111,6 +2111,10 @@ export interface OttoUpgradeRadarSummary {
   suiteSyncDrift: number;
   stagedVerifiedPatches: number;
   snoozedCount: number;
+  actionableHighImpact?: number;
+  prodCves?: number;
+  routinePatches?: number;
+  addressedCount?: number;
   lastScannedAt?: string | null;
 }
 

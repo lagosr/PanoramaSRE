@@ -5825,8 +5825,8 @@ mod tests {
         use panorama_sre_lib::db::SreDatabase;
         use panorama_sre_lib::otto_db::{OttoHandoffPacketRow, OttoProposalRow, OttoUpgradeRadarItemRow};
         use panorama_sre_lib::otto_upgrade::{
-            parse_direct_npm_outdated_json, parse_direct_package_manifest_deps,
-            parse_prod_npm_audit_json,
+            is_high_impact_actionable_radar_item, parse_direct_npm_outdated_json,
+            parse_direct_package_manifest_deps, parse_prod_npm_audit_json,
         };
 
         let pkg_json = r#"{
@@ -5890,15 +5890,18 @@ mod tests {
         // Root upstream transitive prod CVE kept ONLY as non-stageable Report-Only
         let upstream = audit_items.iter().find(|i| i.package_name == "upstream-sub-lib").unwrap();
         assert!(!upstream.stageable);
+        assert!(!is_high_impact_actionable_radar_item(upstream));
         assert!(upstream.evidence_json.contains("\"transitive_upstream\""));
         assert!(upstream.advisory_summary.contains("pulled in by sharp"));
-        // Direct prod non-breaking CVE is stageable
+        // Direct prod non-breaking CVE is stageable AND high-impact actionable
         let pdfjs = audit_items.iter().find(|i| i.package_name == "pdfjs-dist").unwrap();
         assert!(pdfjs.stageable);
+        assert!(is_high_impact_actionable_radar_item(pdfjs));
         assert!(pdfjs.evidence_json.contains("\"direct_prod\""));
-        // Direct prod SemVer Major CVE is Report-Only
+        // Direct prod SemVer Major CVE is high-impact actionable (via Send to Antigravity MCP), not auto-stageable
         let sharp = audit_items.iter().find(|i| i.package_name == "sharp").unwrap();
         assert!(!sharp.stageable);
+        assert!(is_high_impact_actionable_radar_item(sharp));
         assert_eq!(sharp.semver_change, "MAJOR");
 
         let outdated_json = r#"{
@@ -5916,6 +5919,7 @@ mod tests {
             "2026-11-29T10:00:00Z",
         );
         assert_eq!(outdated_items.len(), 2);
+        assert!(outdated_items.iter().all(|i| !is_high_impact_actionable_radar_item(i)));
         assert!(outdated_items.iter().any(|i| i.package_name == "next" && i.stageable && i.evidence_json.contains("\"direct_prod\"")));
         assert!(outdated_items.iter().any(|i| i.package_name == "@types/react" && i.stageable && i.evidence_json.contains("\"direct_dev\"")));
 

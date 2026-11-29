@@ -166,8 +166,8 @@ function makeRadarSnapshot(overrides?: Partial<OttoUpgradeRadarSnapshot>): OttoU
 }
 
 describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-Only MCP Handoff UI', () => {
-  it('renders stageable patches with Stage in Worktree Now and enforces Report-Only on Major/Minor items', () => {
-    const html = renderToStaticMarkup(
+  it('defaults Upgrade Radar to High-Impact Actionable items and isolates patches/Major into opt-in tabs', () => {
+    const defaultHtml = renderToStaticMarkup(
       <OttoUpgradeRadarPanel
         snapshot={makeRadarSnapshot()}
         onRunScan={vi.fn()}
@@ -180,12 +180,44 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
       />
     );
 
-    expect(html).toContain('Full-Stack Upgrade Radar');
-    expect(html).toContain('Stage in Worktree Now');
-    expect(html).toContain('stage-worktree-btn-app:biomed:npm:zod');
+    expect(defaultHtml).toContain('Full-Stack Upgrade Radar');
+    expect(defaultHtml).toContain('High-Impact Actionable (0)');
+    expect(defaultHtml).toContain('Optional Direct Patches (1)');
+    expect(defaultHtml).toContain('Optional Minor / Major (1)');
+    expect(defaultHtml).toContain('All High-Impact Security &amp; Infrastructure Clean');
+
+    const patchesHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={makeRadarSnapshot()}
+        initialViewTab="patches"
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(patchesHtml).toContain('Stage in Worktree Now');
+    expect(patchesHtml).toContain('stage-worktree-btn-app:biomed:npm:zod');
+
+    const optionalHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={makeRadarSnapshot()}
+        initialViewTab="optional"
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
     // Major update MUST be Report-Only with zero auto-stage button
-    expect(html).toContain('Report-Only (MAJOR)');
-    expect(html).not.toContain('stage-worktree-btn-app:biomed:npm:next');
+    expect(optionalHtml).toContain('Report-Only (MAJOR)');
+    expect(optionalHtml).not.toContain('stage-worktree-btn-app:biomed:npm:next');
   });
 
   it('surfaces Workstation Resource Guardrails deferral warning when battery/CPU/disk gate triggers', () => {
@@ -593,7 +625,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(dietpiHtml).toContain('Review in Otto');
   });
 
-  it('renders Direct (Prod), Direct (Dev), and Upstream Library ownership pills and MCP Handoff Outbox', () => {
+  it('renders High-Impact Actionable defaults, 1-click Radar MCP handoff, ownership pills, and collapsed Addressed zippies', () => {
     const ownershipSnapshot = makeRadarSnapshot({
       items: [
         {
@@ -609,6 +641,26 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
           severity: 'HIGH',
           stageable: true,
           advisorySummary: 'HIGH prod CVE in direct dependency pdfjs-dist.',
+          evidenceJson: JSON.stringify({ ownership: 'direct_prod', isDirect: true }),
+          status: 'OPEN',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T10:00:00Z',
+          createdAt: '2026-11-29T10:00:00Z',
+        },
+        {
+          id: 'app:energy:cve:sharp',
+          assetSlug: 'energy',
+          assetName: 'EnergyAnalyzer',
+          hostingTarget: 'wsh-docker',
+          category: 'NPM_CVE',
+          packageName: 'sharp',
+          currentVersion: '<=0.35.5-rc.1',
+          targetVersion: '0.35.6',
+          semverChange: 'MAJOR',
+          severity: 'HIGH',
+          stageable: false,
+          advisorySummary: 'HIGH prod CVE in direct dependency sharp — requires Major upgrade to 0.35.6.',
           evidenceJson: JSON.stringify({ ownership: 'direct_prod', isDirect: true }),
           status: 'OPEN',
           snoozedUntil: null,
@@ -656,12 +708,34 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
           lastScannedAt: '2026-11-29T10:00:00Z',
           createdAt: '2026-11-29T10:00:00Z',
         },
+        {
+          id: 'infra:wsh_apt:openssl',
+          assetSlug: 'wsh',
+          assetName: 'DietPi RPi 5 WSH',
+          hostingTarget: 'wsh-host',
+          category: 'WSH_APT_SECURITY',
+          packageName: 'openssl',
+          currentVersion: '3.0.14',
+          targetVersion: '3.0.15',
+          semverChange: 'INFRA',
+          severity: 'HIGH',
+          stageable: false,
+          advisorySummary: 'Upgraded openssl on WSH.',
+          evidenceJson: '{}',
+          status: 'RESOLVED',
+          snoozedUntil: null,
+          stagedProposalId: null,
+          lastScannedAt: '2026-11-29T10:00:00Z',
+          createdAt: '2026-11-29T10:00:00Z',
+        },
       ],
     });
 
+    // Default Actionable tab shows ONLY direct prod CVEs (pdfjs-dist + sharp) & hides routine/upstream/addressed!
     const radarHtml = renderToStaticMarkup(
       <OttoUpgradeRadarPanel
         snapshot={ownershipSnapshot}
+        onSendRadarItemToMcp={vi.fn()}
         onRunScan={vi.fn()}
         onStageItem={vi.fn()}
         onSnoozeItem={vi.fn()}
@@ -671,10 +745,47 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
         onAskOtto={vi.fn()}
       />
     );
+    expect(radarHtml).toContain('High-Impact Actionable (2)');
     expect(radarHtml).toContain('Direct (Prod)');
-    expect(radarHtml).toContain('Direct (Dev)');
-    expect(radarHtml).toContain('Upstream Library (Report-Only)');
-    expect(radarHtml).not.toContain('stage-worktree-btn-app:energy:cve:upstream-lib');
+    expect(radarHtml).toContain('stage-worktree-btn-app:energy:cve:pdfjs-dist');
+    expect(radarHtml).toContain('radar-send-mcp-btn-app:energy:cve:sharp');
+    expect(radarHtml).not.toContain('radar-item-app:auth:npm:@types/react');
+    expect(radarHtml).not.toContain('radar-item-app:energy:cve:upstream-lib');
+    // Addressed item hidden behind collapsed zippy by default
+    expect(radarHtml).toContain('radar-addressed-zippy');
+    expect(radarHtml).toContain('Addressed &amp; Resolved (1)');
+    expect(radarHtml).not.toContain('addressed-radar-item-infra:wsh_apt:openssl');
+
+    const devPatchHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={ownershipSnapshot}
+        initialViewTab="patches"
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(devPatchHtml).toContain('Direct (Dev)');
+
+    const upstreamHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={ownershipSnapshot}
+        initialViewTab="optional"
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(upstreamHtml).toContain('Upstream Library (Report-Only)');
+    expect(upstreamHtml).not.toContain('stage-worktree-btn-app:energy:cve:upstream-lib');
 
     const energyProposal: OttoProposalRow = {
       id: 'prop-energy-pdfjs',
@@ -697,6 +808,27 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
       createdAt: '2026-11-29T10:00:00Z',
     };
 
+    const verifiedWshProposal: OttoProposalRow = {
+      id: 'prop-wsh-verified',
+      traceRunId: 'trace-wsh-v1',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'wsh',
+      assetTier: 'TIER0_CRITICAL',
+      actionId: 'wsh_apt_dist_upgrade',
+      paramsJson: '{}',
+      title: 'WSH DietPi Updates Ready: 10 APT packages',
+      severity: 'MEDIUM',
+      confidence: 0.95,
+      rcaSummary: 'Completed cleanly.',
+      evidenceJson: '{}',
+      diffPreview: null,
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '[]',
+      status: 'VERIFIED',
+      createdAt: '2026-11-29T09:00:00Z',
+    };
+
     const outboxHtml = renderToStaticMarkup(
       <OttoAgentView
         apps={[makeDiscoveredApp('energy', 'EnergyAnalyzer')]}
@@ -704,7 +836,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
         policies={[]}
         l4Invariants={[]}
         traces={[]}
-        proposals={[energyProposal]}
+        proposals={[energyProposal, verifiedWshProposal]}
         initialSubView="approvals"
         initialHandoffs={[
           {
@@ -733,5 +865,9 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(outboxHtml).toContain('handoff-energy-01');
     expect(outboxHtml).toContain('Copy /otto-handoff');
     expect(outboxHtml).toContain('Queued in MCP · Copy Prompt');
+    // Verified WSH proposal must be tucked behind collapsed Addressed & History zippy
+    expect(outboxHtml).toContain('approvals-addressed-zippy');
+    expect(outboxHtml).toContain('Addressed &amp; History (1)');
+    expect(outboxHtml).not.toContain('addressed-proposal-prop-wsh-verified');
   });
 });

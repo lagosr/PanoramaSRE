@@ -57,7 +57,10 @@ import type {
 } from '../../lib/types';
 import { AskOttoPanel } from './AskOttoPanel';
 import { OttoDefensePanel } from './OttoDefensePanel';
-import { OttoUpgradeRadarPanel } from './OttoUpgradeRadarPanel';
+import {
+  OttoUpgradeRadarPanel,
+  isHighImpactActionableRadarItem,
+} from './OttoUpgradeRadarPanel';
 import { OttoIcon } from './OttoAvatar';
 import { OttoTraceInspectorDrawer } from './OttoTraceInspectorDrawer';
 
@@ -192,7 +195,8 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
   const [elapsedSecs, setElapsedSecs] = useState<number>(0);
   const [approvalDomainFilter, setApprovalDomainFilter] = useState<string>('ALL');
-  const [approvalStatusFilter, setApprovalStatusFilter] = useState<'all_open' | 'active' | 'shadow' | 'history'>('all_open');
+  const [approvalStatusFilter, setApprovalStatusFilter] = useState<'all_open' | 'active' | 'shadow'>('all_open');
+  const [showAddressedProposalsZippy, setShowAddressedProposalsZippy] = useState(false);
   const [expandedProposalIds, setExpandedProposalIds] = useState<Record<string, boolean>>({});
   const [confirmApproveProposal, setConfirmApproveProposal] = useState<OttoProposalRow | null>(null);
   const [isExecutingProposalId, setIsExecutingProposalId] = useState<string | null>(null);
@@ -202,6 +206,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [stagingRadarItemId, setStagingRadarItemId] = useState<string | null>(null);
   const [lastStagingResult, setLastStagingResult] = useState<WorktreeStagingResult | null>(null);
   const [sendingHandoffProposalId, setSendingHandoffProposalId] = useState<string | null>(null);
+  const [sendingRadarHandoffId, setSendingRadarHandoffId] = useState<string | null>(null);
   const [openHandoffs, setOpenHandoffs] = useState<OttoHandoffPacketRow[]>(initialHandoffs);
   const [copiedHandoffId, setCopiedHandoffId] = useState<string | null>(null);
   const [isClearingHandoffs, setIsClearingHandoffs] = useState(false);
@@ -370,6 +375,41 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     }
   };
 
+  const handleSendRadarItemToAntigravityMcp = async (item: OttoUpgradeRadarItemRow) => {
+    setSendingRadarHandoffId(item.id);
+    try {
+      const pkt = await invoke<OttoHandoffPacketRow>('create_otto_handoff_from_proposal', {
+        proposalId: item.id,
+        traceRunId: radarSnapshot?.traceRunId ?? null,
+        appSlug: item.assetSlug,
+        category: item.category,
+        summary: `${item.assetName} · ${item.packageName} (${item.currentVersion ?? '?'} -> ${item.targetVersion ?? 'latest'}): ${item.advisorySummary}`,
+      });
+      setOpenHandoffs((prev) => {
+        const withoutDup = prev.filter((h) => h.id !== pkt.id && h.proposalId !== item.id);
+        return [pkt, ...withoutDup];
+      });
+      const promptCmd = buildAntigravitySlashPrompt(pkt);
+      const copied = await copyTextToClipboard(promptCmd);
+      setCopiedHandoffId(pkt.id);
+      setTimeout(() => {
+        setCopiedHandoffId((cur) => (cur === pkt.id ? null : cur));
+      }, 3500);
+      const msg = copied
+        ? `Queued ${item.packageName} in Antigravity MCP (${pkt.id}) & copied "${promptCmd}" — paste into Antigravity to handle this upgrade.`
+        : `Queued ${item.packageName} in Antigravity MCP (${pkt.id}) — run "${promptCmd}" in Antigravity.`;
+      setProbeFeedback({ ok: true, text: msg });
+      onNotify?.(msg, 'success');
+      await onRefreshOtto();
+    } catch (err) {
+      const errMsg = `Failed to publish Radar MCP handoff: ${String(err)}`;
+      setProbeFeedback({ ok: false, text: errMsg });
+      onNotify?.(errMsg, 'error');
+    } finally {
+      setSendingRadarHandoffId(null);
+    }
+  };
+
   const handleResolveHandoff = async (id: string) => {
     try {
       await invoke('resolve_otto_handoff_packet', { id, status: 'RESOLVED' });
@@ -487,6 +527,16 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     };
   }, [policies, isKillSwitchActive]);
 
+  const radarActionableCount = useMemo(() => {
+    if (!radarSnapshot) return 0;
+    if (typeof radarSnapshot.summary.actionableHighImpact === 'number') {
+      return radarSnapshot.summary.actionableHighImpact;
+    }
+    return radarSnapshot.items.filter(
+      (i) => i.status === 'OPEN' && isHighImpactActionableRadarItem(i)
+    ).length;
+  }, [radarSnapshot]);
+
   const filteredProposals = useMemo(() => {
     const filtered = proposals.filter((p) => {
       const domainMatch = approvalDomainFilter === 'ALL' || p.domain === approvalDomainFilter;
@@ -495,17 +545,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
         return p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED';
       }
       if (approvalStatusFilter === 'active') return p.status === 'PENDING_APPROVAL';
-      if (approvalStatusFilter === 'shadow') {
-        return (
-          p.status === 'SHADOW_LOGGED' ||
-          p.status === 'SHADOW_AGREED' ||
-          p.status === 'SHADOW_DISAGREED'
-        );
-      }
-      return (
-        p.status !== 'PENDING_APPROVAL' &&
-        p.status !== 'SHADOW_LOGGED'
-      );
+      return p.status === 'SHADOW_LOGGED';
     });
     if (approvalStatusFilter === 'all_open') {
       return [...filtered].sort((a, b) => {
@@ -515,6 +555,14 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     }
     return filtered;
   }, [proposals, approvalDomainFilter, approvalStatusFilter]);
+
+  const addressedProposals = useMemo(() => {
+    return proposals.filter((p) => {
+      const domainMatch = approvalDomainFilter === 'ALL' || p.domain === approvalDomainFilter;
+      if (!domainMatch) return false;
+      return p.status !== 'PENDING_APPROVAL' && p.status !== 'SHADOW_LOGGED';
+    });
+  }, [proposals, approvalDomainFilter]);
 
   const handleQueueWshUpgrade = async () => {
     if (!onQueueWshUpgradeProposal || isStagingWshUpgrade) return;
@@ -895,7 +943,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
             },
             {
               value: 'upgrades',
-              label: `Upgrade Radar (${radarSnapshot?.summary.totalOpen ?? 0})`,
+              label: `Upgrade Radar (${radarActionableCount})`,
               icon: <PackageCheck className="w-3.5 h-3.5" />,
             },
             {
@@ -948,7 +996,12 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           killSwitchActive={Boolean(status?.agentState.killSwitchActive)}
           lastStagingResult={lastStagingResult}
           wshUpgradeProposal={activeWshUpgradeProposal}
+          queuedHandoffs={openHandoffs}
+          sendingRadarHandoffId={sendingRadarHandoffId}
+          copiedHandoffId={copiedHandoffId}
           onQueueWshUpgrade={onQueueWshUpgradeProposal ? () => void handleQueueWshUpgrade() : undefined}
+          onSendRadarItemToMcp={(item) => void handleSendRadarItemToAntigravityMcp(item)}
+          onCopyHandoffCommand={(pkt) => void handleCopyHandoffCommand(pkt)}
           onRunScan={(includeApt) => void handleRunUpgradeRadarScan(includeApt)}
           onStageItem={(item) => void handleStageRadarItem(item)}
           onSnoozeItem={(id, days) => void handleSnoozeRadarItem(id, days)}
@@ -1326,7 +1379,6 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                   },
                   { id: 'active', label: `Pending L3 (${pendingApprovals.length})` },
                   { id: 'shadow', label: `Shadow Burn-In (${shadowProposals.length})` },
-                  { id: 'history', label: 'Executed & History' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1364,7 +1416,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
 
           {filteredProposals.length === 0 ? (
             <div className="p-8 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
-              No proposals match this filter. Proposals generated during <strong>Ask Otto</strong>, 15m soak monitoring, or steady-state sweeps appear here with blast-radius flags and Deep-Thinking links.
+              All open actionables are clear. New high-impact proposals from <strong>Ask Otto</strong>, 15m soak monitoring, or steady-state sweeps appear here; previously addressed items live inside the collapsible zippy below.
             </div>
           ) : (
             <div className="space-y-3">
@@ -1597,6 +1649,82 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Collapsible Zippy for Addressed / Verified / Dismissed Proposals */}
+          {addressedProposals.length > 0 && (
+            <div
+              data-testid="approvals-addressed-zippy"
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden"
+            >
+              <button
+                type="button"
+                data-testid="approvals-addressed-zippy-toggle"
+                onClick={() => setShowAddressedProposalsZippy((prev) => !prev)}
+                className="w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/80 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {showAddressedProposalsZippy ? (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 text-slate-500" />
+                  )}
+                  <span>Addressed &amp; History ({addressedProposals.length})</span>
+                </div>
+                <span className="text-[11px] font-mono text-slate-500">
+                  Verified, agreed, snoozed, and dismissed proposals
+                </span>
+              </button>
+
+              {showAddressedProposalsZippy && (
+                <div className="divide-y divide-slate-200/80 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800">
+                  {addressedProposals.slice(0, 25).map((p) => (
+                    <div
+                      key={p.id}
+                      data-testid={`addressed-proposal-${p.id}`}
+                      className="px-4 py-2.5 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge
+                            label={p.status}
+                            variant={
+                              p.status === 'VERIFIED' ||
+                              p.status === 'ROLLED_BACK' ||
+                              p.status === 'SHADOW_AGREED' ||
+                              p.status.includes('APPROVED')
+                                ? 'success'
+                                : p.status === 'REJECTED' ||
+                                  p.status === 'FAILED' ||
+                                  p.status === 'BLOCKED'
+                                ? 'danger'
+                                : 'neutral'
+                            }
+                          />
+                          <StatusBadge label={p.domain} variant="neutral" />
+                          <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                            {p.title}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          {p.actionId} · {p.assetSlug} · {formatRelativeTime(p.decidedAt || p.createdAt)}
+                        </div>
+                      </div>
+                      {p.traceRunId && (
+                        <button
+                          type="button"
+                          onClick={() => setInspectedTraceId(p.traceRunId!)}
+                          className="btn-ghost text-[11px] px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Trace</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>

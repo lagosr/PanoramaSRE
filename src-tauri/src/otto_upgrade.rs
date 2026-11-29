@@ -73,6 +73,10 @@ pub struct OttoUpgradeRadarSummary {
     pub suite_sync_drift: usize,
     pub staged_verified_patches: usize,
     pub snoozed_count: usize,
+    pub actionable_high_impact: usize,
+    pub prod_cves: usize,
+    pub routine_patches: usize,
+    pub addressed_count: usize,
     pub last_scanned_at: Option<String>,
 }
 
@@ -1524,6 +1528,28 @@ pub fn build_wsh_upgrade_proposal_row(
     })
 }
 
+/// Returns true if an Upgrade Radar item is a high-impact actionable issue that belongs
+/// in the primary default view (Direct Prod Security CVEs, WSH DietPi/APT/Reboot, SSL,
+/// cloudflared, Suite Sync drift, or Dockerfile Node base drift), excluding routine non-CVE
+/// `npm outdated` patches/minor/major bumps and third-party upstream transitive libraries.
+pub fn is_high_impact_actionable_radar_item(item: &OttoUpgradeRadarItemRow) -> bool {
+    if item.category == "NPM_CVE" {
+        let is_upstream_transitive = item.evidence_json.contains("\"transitive_upstream\"");
+        return !is_upstream_transitive;
+    }
+    matches!(
+        item.category.as_str(),
+        "WSH_APT_SECURITY"
+            | "WSH_APT_STANDARD"
+            | "WSH_DIETPI_OS"
+            | "WSH_REBOOT_REQUIRED"
+            | "CLOUDFLARED"
+            | "SSL_CERT"
+            | "SUITE_SYNC"
+            | "NODE_BASE"
+    )
+}
+
 pub fn build_upgrade_radar_snapshot_from_db(
     db: &Arc<Mutex<SreDatabase>>,
     trace_run_id: Option<String>,
@@ -1550,6 +1576,10 @@ pub fn build_upgrade_radar_snapshot_from_db(
     let mut suite_sync_drift = 0usize;
     let mut staged_verified_patches = 0usize;
     let mut snoozed_count = 0usize;
+    let mut actionable_high_impact = 0usize;
+    let mut prod_cves = 0usize;
+    let mut routine_patches = 0usize;
+    let mut addressed_count = 0usize;
     let mut last_scanned_at: Option<String> = None;
 
     for item in &items {
@@ -1561,10 +1591,28 @@ pub fn build_upgrade_radar_snapshot_from_db(
             last_scanned_at = Some(item.last_scanned_at.clone());
         }
         match item.status.as_str() {
-            "SNOOZED" => snoozed_count += 1,
-            "STAGED" => staged_verified_patches += 1,
+            "SNOOZED" => {
+                snoozed_count += 1;
+                addressed_count += 1;
+            }
+            "STAGED" => {
+                staged_verified_patches += 1;
+                addressed_count += 1;
+            }
+            "RESOLVED" => {
+                addressed_count += 1;
+            }
             "OPEN" => {
                 total_open += 1;
+                if is_high_impact_actionable_radar_item(item) {
+                    actionable_high_impact += 1;
+                }
+                if item.category == "NPM_CVE" && !item.evidence_json.contains("\"transitive_upstream\"") {
+                    prod_cves += 1;
+                }
+                if item.category == "NPM_PATCH" {
+                    routine_patches += 1;
+                }
                 if item.stageable {
                     stageable_patches += 1;
                 } else if item.category == "NPM_MINOR_MAJOR"
@@ -1592,6 +1640,10 @@ pub fn build_upgrade_radar_snapshot_from_db(
             staged_verified_patches: staged_verified_patches
                 .max(verified_patch_counts.values().copied().sum::<i64>() as usize),
             snoozed_count,
+            actionable_high_impact,
+            prod_cves,
+            routine_patches,
+            addressed_count,
             last_scanned_at,
         },
         guardrails,

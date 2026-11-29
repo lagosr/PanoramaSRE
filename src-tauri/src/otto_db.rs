@@ -2504,6 +2504,7 @@ impl SreDatabase {
             let mut stmt = self.conn().prepare(
                 "SELECT id FROM agent_upgrade_radar_items
                  WHERE status = 'OPEN'
+                   AND category = 'NPM_CVE'
                    AND stageable = 1
                    AND COALESCE(evidence_json, '') NOT LIKE '%\"transitive_upstream\"%'
                    AND COALESCE(evidence_json, '') NOT LIKE '%\"isDirect\":false%'",

@@ -3148,9 +3148,10 @@ pub async fn evaluate_otto_steady_state(
             let stageable_open: Vec<_> = open_radar
                 .into_iter()
                 .filter(|i| {
-                    i.stageable
+                    i.category == "NPM_CVE"
+                        && i.stageable
                         && i.status == "OPEN"
-                        && ownership_of(&i.evidence_json) != "transitive_upstream"
+                        && ownership_of(&i.evidence_json) == "direct_prod"
                 })
                 .collect();
             evaluated_checks += 1;
@@ -3159,7 +3160,7 @@ pub async fn evaluate_otto_steady_state(
                 step_idx,
                 "STAGE0_GATE",
                 &format!(
-                    "Upgrade Radar direct-dependency check: {} stageable item(s) (policy={:?})",
+                    "Upgrade Radar high-impact prod CVE check: {} stageable direct prod CVE(s) (policy={:?})",
                     stageable_open.len(),
                     stage_mode
                 ),

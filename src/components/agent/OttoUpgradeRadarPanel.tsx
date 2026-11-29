@@ -3,7 +3,11 @@ import { CustomSelect, StatusBadge } from '@lagosr/panorama-ui-kit';
 import {
   AlertTriangle,
   Battery,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Cpu,
   GitBranch,
   HardDrive,
@@ -11,12 +15,14 @@ import {
   Lock,
   PackageCheck,
   RefreshCw,
+  Send,
   ShieldAlert,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
   OttoContextSeed,
+  OttoHandoffPacketRow,
   OttoProposalRow,
   OttoUpgradeRadarItemRow,
   OttoUpgradeRadarSnapshot,
@@ -26,6 +32,8 @@ import { formatRelativeTime } from '../../lib/formatters';
 import { SnoozeSplitButton } from '../security/SnoozeSplitButton';
 import { OttoIcon } from './OttoAvatar';
 
+export type RadarViewTab = 'actionable' | 'patches' | 'optional';
+
 interface OttoUpgradeRadarPanelProps {
   snapshot: OttoUpgradeRadarSnapshot | null;
   loading?: boolean;
@@ -34,7 +42,13 @@ interface OttoUpgradeRadarPanelProps {
   killSwitchActive?: boolean;
   lastStagingResult?: WorktreeStagingResult | null;
   wshUpgradeProposal?: OttoProposalRow | null;
+  queuedHandoffs?: OttoHandoffPacketRow[];
+  sendingRadarHandoffId?: string | null;
+  copiedHandoffId?: string | null;
+  initialViewTab?: RadarViewTab;
   onQueueWshUpgrade?: () => void;
+  onSendRadarItemToMcp?: (item: OttoUpgradeRadarItemRow) => void;
+  onCopyHandoffCommand?: (pkt: OttoHandoffPacketRow) => void;
   onRunScan: (includeWshApt: boolean) => void;
   onStageItem: (item: OttoUpgradeRadarItemRow) => void;
   onSnoozeItem: (itemId: string, days: number) => void;
@@ -59,9 +73,33 @@ const CATEGORY_LABELS: Record<string, string> = {
   SSL_CERT: 'SSL Certificate',
 };
 
+const KNOWN_DEV_PACKAGE_PREFIXES = [
+  '@types/',
+  '@testing-library/',
+  '@vitejs/',
+  '@tailwindcss/',
+  'eslint',
+  'vitest',
+  'jsdom',
+  'typescript',
+  'tailwindcss',
+  'postcss',
+];
+
+const HIGH_IMPACT_INFRA_CATEGORIES = new Set([
+  'WSH_APT_SECURITY',
+  'WSH_APT_STANDARD',
+  'WSH_DIETPI_OS',
+  'WSH_REBOOT_REQUIRED',
+  'CLOUDFLARED',
+  'SSL_CERT',
+  'SUITE_SYNC',
+  'NODE_BASE',
+]);
+
 type DependencyOwnership = 'direct_prod' | 'direct_dev' | 'transitive_upstream' | null;
 
-function parseItemOwnership(item: OttoUpgradeRadarItemRow): DependencyOwnership {
+export function parseItemOwnership(item: OttoUpgradeRadarItemRow): DependencyOwnership {
   if (!['NPM_CVE', 'NPM_PATCH', 'NPM_MINOR_MAJOR'].includes(item.category)) {
     return null;
   }
@@ -78,11 +116,21 @@ function parseItemOwnership(item: OttoUpgradeRadarItemRow): DependencyOwnership 
       return parsed.ownership;
     }
     if (parsed.isDirect === false) return 'transitive_upstream';
-    if (parsed.isDirect === true) return 'direct_prod';
   } catch {
     // ignore malformed evidence json
   }
+  const lowerPkg = item.packageName.toLowerCase();
+  if (KNOWN_DEV_PACKAGE_PREFIXES.some((p) => lowerPkg.startsWith(p))) {
+    return 'direct_dev';
+  }
   return 'direct_prod';
+}
+
+export function isHighImpactActionableRadarItem(item: OttoUpgradeRadarItemRow): boolean {
+  if (item.category === 'NPM_CVE') {
+    return parseItemOwnership(item) !== 'transitive_upstream';
+  }
+  return HIGH_IMPACT_INFRA_CATEGORIES.has(item.category);
 }
 
 function severityVariant(sev: string): 'danger' | 'warning' | 'info' | 'neutral' {
@@ -107,7 +155,13 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   killSwitchActive = false,
   lastStagingResult = null,
   wshUpgradeProposal = null,
+  queuedHandoffs = [],
+  sendingRadarHandoffId = null,
+  copiedHandoffId = null,
+  initialViewTab = 'actionable',
   onQueueWshUpgrade,
+  onSendRadarItemToMcp,
+  onCopyHandoffCommand,
   onRunScan,
   onStageItem,
   onSnoozeItem,
@@ -117,15 +171,49 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   onAskOtto,
   onOpenGuardrailSettings,
 }) => {
-  const [statusFilter, setStatusFilter] = useState<'active' | 'staged' | 'snoozed' | 'all'>('active');
-  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [viewTab, setViewTab] = useState<RadarViewTab>(initialViewTab);
   const [assetFilter, setAssetFilter] = useState<string>('ALL');
+  const [showAddressedZippy, setShowAddressedZippy] = useState(false);
 
   const items = snapshot?.items ?? [];
 
+  const { openActionable, openPatches, openOptional, addressedItems } = useMemo(() => {
+    const actionable: OttoUpgradeRadarItemRow[] = [];
+    const patches: OttoUpgradeRadarItemRow[] = [];
+    const optional: OttoUpgradeRadarItemRow[] = [];
+    const addressed: OttoUpgradeRadarItemRow[] = [];
+
+    for (const item of items) {
+      if (item.status === 'STAGED' || item.status === 'SNOOZED' || item.status === 'RESOLVED') {
+        addressed.push(item);
+        continue;
+      }
+      if (item.status !== 'OPEN') continue;
+      if (isHighImpactActionableRadarItem(item)) {
+        actionable.push(item);
+      } else if (item.category === 'NPM_PATCH') {
+        patches.push(item);
+      } else {
+        optional.push(item);
+      }
+    }
+    return {
+      openActionable: actionable,
+      openPatches: patches,
+      openOptional: optional,
+      addressedItems: addressed,
+    };
+  }, [items]);
+
+  const activePool = useMemo(() => {
+    if (viewTab === 'actionable') return openActionable;
+    if (viewTab === 'patches') return openPatches;
+    return openOptional;
+  }, [viewTab, openActionable, openPatches, openOptional]);
+
   const assetOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const item of items) {
+    for (const item of activePool) {
       if (!map.has(item.assetSlug)) {
         map.set(item.assetSlug, item.assetName);
       }
@@ -137,53 +225,27 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
         label: `${name} (${slug})`,
       })),
     ];
-  }, [items]);
-
-  const categoryOptions = useMemo(
-    () => [
-      { value: 'ALL', label: 'All Categories' },
-      { value: 'DIRECT_PROD', label: 'Direct Prod Dependencies & CVEs' },
-      { value: 'STAGEABLE', label: 'Stageable Direct Patches & CVEs' },
-      { value: 'REPORT_ONLY', label: 'Report-Only Minor / Major & Upstream' },
-      { value: 'INFRA', label: 'WSH APT, Tunnel, SSL & Sync' },
-    ],
-    []
-  );
+  }, [activePool]);
 
   const filteredItems = useMemo(() => {
-    return items.filter((item) => {
-      if (statusFilter === 'active' && item.status !== 'OPEN') return false;
-      if (statusFilter === 'staged' && item.status !== 'STAGED') return false;
-      if (statusFilter === 'snoozed' && item.status !== 'SNOOZED') return false;
-      if (assetFilter !== 'ALL' && item.assetSlug !== assetFilter) return false;
-      if (categoryFilter === 'DIRECT_PROD' && parseItemOwnership(item) !== 'direct_prod') return false;
-      if (categoryFilter === 'STAGEABLE' && !item.stageable) return false;
-      if (
-        categoryFilter === 'REPORT_ONLY' &&
-        !(item.category === 'NPM_MINOR_MAJOR' || (item.category === 'NPM_CVE' && !item.stageable))
-      ) {
-        return false;
-      }
-      if (
-        categoryFilter === 'INFRA' &&
-        ![
-          'WSH_APT_SECURITY',
-          'WSH_APT_STANDARD',
-          'WSH_DIETPI_OS',
-          'WSH_REBOOT_REQUIRED',
-          'CLOUDFLARED',
-          'SSL_CERT',
-          'SUITE_SYNC',
-          'NODE_BASE',
-        ].includes(
-          item.category
-        )
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [items, statusFilter, assetFilter, categoryFilter]);
+    return activePool.filter((item) => assetFilter === 'ALL' || item.assetSlug === assetFilter);
+  }, [activePool, assetFilter]);
+
+  const filteredAddressed = useMemo(() => {
+    return addressedItems.filter((item) => assetFilter === 'ALL' || item.assetSlug === assetFilter);
+  }, [addressedItems, assetFilter]);
+
+  const addressedCounts = useMemo(() => {
+    let staged = 0;
+    let snoozed = 0;
+    let resolved = 0;
+    for (const item of filteredAddressed) {
+      if (item.status === 'STAGED') staged += 1;
+      else if (item.status === 'SNOOZED') snoozed += 1;
+      else if (item.status === 'RESOLVED') resolved += 1;
+    }
+    return { staged, snoozed, resolved };
+  }, [filteredAddressed]);
 
   const groupedByAsset = useMemo(() => {
     const groups = new Map<string, { assetName: string; hostingTarget: string; rows: OttoUpgradeRadarItemRow[] }>();
@@ -205,6 +267,9 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   const resources = snapshot?.resources;
   const verdict = snapshot?.guardrailVerdict;
   const summary = snapshot?.summary;
+
+  const prodCveCount = openActionable.filter((i) => i.category === 'NPM_CVE').length;
+  const infraActionableCount = openActionable.length - prodCveCount;
 
   const buildAskSeed = (item: OttoUpgradeRadarItemRow): OttoContextSeed => ({
     kind: 'upgrade_item',
@@ -254,7 +319,7 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-              Scans production runtime CVEs (<code className="font-mono">npm audit --omit=dev</code>), direct <code className="font-mono">package.json</code> dependencies, <code className="font-mono">Sync-SuitePackages</code>, WSH APT/DietPi OS, <code className="font-mono">cloudflared</code>, and SSL certs. Only directly owned patch/CVE upgrades stage inside <code className="font-mono">%LOCALAPPDATA%</code> worktrees; upstream third-party libraries and Minor/Major bumps stay Report-Only.
+              Defaults strictly to <strong>High-Impact Actionable</strong> issues: direct production runtime CVEs (<code className="font-mono">npm audit --omit=dev</code>), WSH APT/DietPi OS, <code className="font-mono">cloudflared</code>, SSL expiry, and <code className="font-mono">Sync-SuitePackages</code> drift. Routine version bumps stay in optional tabs, and addressed items tuck behind a collapsible zippy.
             </p>
           </div>
 
@@ -297,21 +362,33 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
         {/* Summary Metrics & Live Workstation Guardrail Readout */}
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
           <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500">Stageable Patches/CVEs</div>
-            <div className="text-base font-bold text-emerald-700 dark:text-emerald-400">
-              {summary?.stageablePatches ?? 0}
+            <div className="text-[11px] text-slate-500">High-Impact Actionable</div>
+            <div
+              className={`text-base font-bold ${
+                openActionable.length > 0
+                  ? 'text-rose-700 dark:text-rose-400'
+                  : 'text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              {openActionable.length}
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-            <div className="text-[11px] text-slate-500">Report-Only Minor/Major</div>
-            <div className="text-base font-bold text-slate-800 dark:text-slate-200">
-              {summary?.reportOnlyMinorMajor ?? 0}
+            <div className="text-[11px] text-slate-500">Direct Prod CVEs</div>
+            <div
+              className={`text-base font-bold ${
+                prodCveCount > 0
+                  ? 'text-rose-700 dark:text-rose-400'
+                  : 'text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              {prodCveCount}
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
             <div className="text-[11px] text-slate-500">WSH Infra / SSL / Sync</div>
             <div className="text-base font-bold text-amber-700 dark:text-amber-400">
-              {(summary?.infraAndSsl ?? 0) + (summary?.suiteSyncDrift ?? 0)}
+              {infraActionableCount}
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -408,43 +485,39 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
         {/* Filters Row (Zero native <select>!) */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['active', 'staged', 'snoozed', 'all'] as const).map((tab) => (
+            {(
+              [
+                { id: 'actionable', label: `High-Impact Actionable (${openActionable.length})` },
+                { id: 'patches', label: `Optional Direct Patches (${openPatches.length})` },
+                { id: 'optional', label: `Optional Minor / Major (${openOptional.length})` },
+              ] as const
+            ).map((tab) => (
               <button
-                key={tab}
+                key={tab.id}
                 type="button"
-                onClick={() => setStatusFilter(tab)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-                  statusFilter === tab
-                    ? 'bg-[var(--color-brand-subtle)] text-[var(--color-brand-text)] border border-[var(--color-brand-ring)]'
+                data-testid={`radar-tab-${tab.id}`}
+                onClick={() => {
+                  setViewTab(tab.id);
+                  setAssetFilter('ALL');
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  viewTab === tab.id
+                    ? 'bg-[var(--color-brand-subtle)] text-[var(--color-brand-text)] border border-[var(--color-brand-ring)] font-semibold'
                     : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                {tab === 'active'
-                  ? `Open (${summary?.totalOpen ?? 0})`
-                  : tab === 'staged'
-                  ? `Staged (${summary?.stagedVerifiedPatches ?? 0})`
-                  : tab === 'snoozed'
-                  ? `Snoozed (${summary?.snoozedCount ?? 0})`
-                  : `All (${items.length})`}
+                {tab.label}
               </button>
             ))}
           </div>
 
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
-            <div className="w-52">
-              <CustomSelect
-                value={categoryFilter}
-                onChange={setCategoryFilter}
-                options={categoryOptions}
-                placeholder="Category"
-              />
-            </div>
-            <div className="w-52">
+            <div className="w-56">
               <CustomSelect
                 value={assetFilter}
                 onChange={setAssetFilter}
                 options={assetOptions}
-                placeholder="Asset"
+                placeholder="Filter Asset"
               />
             </div>
           </div>
@@ -461,12 +534,18 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-2">
           <CheckCircle2 className="w-7 h-7 mx-auto text-emerald-600 dark:text-emerald-400" />
           <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {items.length === 0 ? 'No Upgrade Radar Scan Recorded Yet' : 'No matching findings for current filter'}
+            {items.length === 0
+              ? 'No Upgrade Radar Scan Recorded Yet'
+              : viewTab === 'actionable'
+              ? 'All High-Impact Security & Infrastructure Clean'
+              : 'No matching findings for current filter'}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
             {items.length === 0
-              ? 'Click "Run Radar Scan" to inspect npm CVEs, outdated packages, Sync-SuitePackages drift, WSH APT updates, cloudflared, and SSL certificates across the entire suite.'
-              : 'All items in this view are clean, staged, or snoozed.'}
+              ? 'Click "Run Radar Scan" to inspect production CVEs, WSH APT/DietPi OS updates, cloudflared, SSL certificates, and Sync-SuitePackages drift.'
+              : viewTab === 'actionable'
+              ? 'Zero open direct production CVEs, WSH host updates, SSL expirations, or suite sync drift.'
+              : 'All items in this view are clean or already addressed.'}
           </p>
           {summary?.lastScannedAt && (
             <div className="text-[11px] font-mono text-slate-400">
@@ -659,6 +738,54 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                           </button>
                         )}
 
+                        {!item.stageable &&
+                          item.status === 'OPEN' &&
+                          onSendRadarItemToMcp &&
+                          isHighImpactActionableRadarItem(item) &&
+                          (() => {
+                            const queuedPkt = queuedHandoffs.find((h) => h.proposalId === item.id);
+                            if (queuedPkt && onCopyHandoffCommand) {
+                              const isCopied = copiedHandoffId === queuedPkt.id;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid={`radar-mcp-queued-${item.id}`}
+                                  onClick={() => onCopyHandoffCommand(queuedPkt)}
+                                  className="btn-tonal text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 border border-emerald-500/40 text-emerald-800 dark:text-emerald-300"
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>Copied /otto-handoff ✓</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Queued in MCP · Copy Prompt</span>
+                                    </>
+                                  )}
+                                </button>
+                              );
+                            }
+                            return (
+                              <button
+                                type="button"
+                                data-testid={`radar-send-mcp-btn-${item.id}`}
+                                disabled={sendingRadarHandoffId === item.id}
+                                onClick={() => onSendRadarItemToMcp(item)}
+                                className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                                title="Publish scrubbed upgrade context to Antigravity MCP and copy /otto-handoff prompt to handle this Major/infra upgrade directly"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>
+                                  {sendingRadarHandoffId === item.id
+                                    ? 'Sending...'
+                                    : 'Send to Antigravity MCP'}
+                                </span>
+                              </button>
+                            );
+                          })()}
+
                         {item.status === 'STAGED' && (
                           <button
                             type="button"
@@ -702,6 +829,94 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Collapsible Zippy for Addressed / Staged / Snoozed / Resolved Items */}
+      {filteredAddressed.length > 0 && (
+        <div
+          data-testid="radar-addressed-zippy"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+        >
+          <button
+            type="button"
+            data-testid="radar-addressed-zippy-toggle"
+            onClick={() => setShowAddressedZippy((prev) => !prev)}
+            className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              {showAddressedZippy ? (
+                <ChevronDown className="w-4 h-4 text-slate-500" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-slate-500" />
+              )}
+              <span>Addressed &amp; Resolved ({filteredAddressed.length})</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 tabular-nums">
+              {addressedCounts.staged > 0 && <span>{addressedCounts.staged} Staged</span>}
+              {addressedCounts.snoozed > 0 && <span>{addressedCounts.snoozed} Snoozed</span>}
+              {addressedCounts.resolved > 0 && <span>{addressedCounts.resolved} Resolved</span>}
+            </div>
+          </button>
+
+          {showAddressedZippy && (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border-t border-slate-200 dark:border-slate-800">
+              {filteredAddressed.map((item) => (
+                <div
+                  key={item.id}
+                  data-testid={`addressed-radar-item-${item.id}`}
+                  className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50/70 dark:bg-slate-950/60"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                    <StatusBadge
+                      label={item.status}
+                      variant={
+                        item.status === 'RESOLVED' || item.status === 'STAGED'
+                          ? 'success'
+                          : 'warning'
+                      }
+                    />
+                    <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                      {item.assetName}
+                    </span>
+                    <span className="font-mono text-slate-600 dark:text-slate-400">
+                      {item.packageName}
+                    </span>
+                    {(item.currentVersion || item.targetVersion) && (
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        {item.currentVersion ?? '?'} &rarr; {item.targetVersion ?? 'latest'}
+                      </span>
+                    )}
+                    {item.status === 'SNOOZED' && item.snoozedUntil && (
+                      <span className="text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                        until {item.snoozedUntil.slice(0, 10)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.status === 'STAGED' && (
+                      <button
+                        type="button"
+                        onClick={onOpenApprovalQueue}
+                        className="btn-tonal text-[11px] px-2.5 py-1 whitespace-nowrap"
+                      >
+                        View L3 Approval
+                      </button>
+                    )}
+                    {item.status === 'SNOOZED' && (
+                      <button
+                        type="button"
+                        onClick={() => onSnoozeItem(item.id, 0)}
+                        className="btn-secondary text-[11px] px-2.5 py-1 whitespace-nowrap"
+                      >
+                        Unsnooze
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
