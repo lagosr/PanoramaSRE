@@ -5802,4 +5802,21 @@ mod tests {
         assert!(after_clear.iter().any(|i| i.id == "app:biomed:npm:zod" && i.status == "OPEN"));
         assert_eq!(after_clear.iter().filter(|i| i.asset_slug == "wsh" && i.status == "OPEN").count(), 0);
     }
+
+    #[test]
+    fn test_phase4_wsh_apt_upgrade_ssh_uses_passwordless_root_key_and_preserves_conffiles() {
+        use panorama_sre_lib::otto_upgrade::build_wsh_apt_upgrade_ssh_args;
+
+        let args = build_wsh_apt_upgrade_ssh_args(r"C:\Users\rodrigo\.ssh\rsa-key-deployment");
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"root@wsh.panoramadr.com".to_string()));
+        assert!(!args.iter().any(|a| a.contains("dietpi@")));
+        assert!(args.contains(&r"C:\Users\rodrigo\.ssh\rsa-key-deployment".to_string()));
+        let remote_cmd = args.last().expect("remote command arg");
+        assert!(!remote_cmd.contains("sudo "));
+        assert!(remote_cmd.contains("--force-confdef"));
+        assert!(remote_cmd.contains("--force-confold"));
+        assert!(remote_cmd.contains("dist-upgrade"));
+        assert!(remote_cmd.contains("/var/run/reboot-required"));
+    }
 }

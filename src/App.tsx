@@ -1745,6 +1745,29 @@ export const App: React.FC = () => {
         input: { proposalId, decision, note: null },
       });
       await refreshOttoState();
+      if (updated.actionId === 'wsh_apt_dist_upgrade' && updated.status === 'VERIFIED') {
+        try {
+          const freshSnap = await invoke<WshSnapshot>('fetch_wsh_snapshot', {
+            mode: '--fast',
+            force: true,
+          });
+          setWshSnapshot(freshSnap);
+          setLastSecurityAuditTime(new Date().toLocaleTimeString());
+          await invoke('evaluate_otto_steady_state', {
+            input: {
+              apps: [],
+              wshAptUpgradableRaw: freshSnap.apt_upgradable_raw || '',
+              wshDietpiVersion: freshSnap.dietpi_version || '',
+              wshDietpiUpdateAvailable: freshSnap.dietpi_update_available || '',
+              wshRebootRequired: Boolean(freshSnap.reboot_required),
+              silentIfClean: true,
+            },
+          });
+          await refreshOttoState();
+        } catch (refreshErr) {
+          console.warn('[PanoramaSRE] Post-upgrade WSH snapshot refresh warning:', refreshErr);
+        }
+      }
       return updated;
     },
     [refreshOttoState]

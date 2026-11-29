@@ -1744,7 +1744,7 @@ async fn run_streamed_step(
         app,
         job_id,
         &format!(
-            "[WORKTREE EXEC] ({}) {} {}",
+            "[OTTO EXEC] ({}) {} {}",
             working_dir.display(),
             program,
             args.join(" ")
@@ -2832,8 +2832,31 @@ pub async fn execute_l3_deploy_verified_patch(
     ))
 }
 
+/// Builds the exact OpenSSH argument vector for L3 Human-Approved WSH DietPi APT upgrades.
+/// Connects strictly as `root@wsh.panoramadr.com` using the operator's passwordless OpenSSH
+/// deployment key (`rsa-key-deployment`) with BatchMode, keepalives, non-interactive dpkg
+/// config preservation (`--force-confdef --force-confold`), and a single-SYN reboot-required probe.
+pub fn build_wsh_apt_upgrade_ssh_args(ssh_key: &str) -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+        "-i".to_string(),
+        ssh_key.to_string(),
+        "root@wsh.panoramadr.com".to_string(),
+        "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" dist-upgrade && if [ -f /var/run/reboot-required ]; then echo \"[WSH_REBOOT_REQUIRED=1]\"; else echo \"[WSH_REBOOT_REQUIRED=0]\"; fi".to_string(),
+    ]
+}
+
 /// L3 Human-Approved only: Executes non-interactive Debian APT security/dist upgrade on WSH
-/// using operator's deployment SSH key under `ResourceLock::WshRemoteMutation`.
+/// using operator's passwordless root deployment SSH key under `ResourceLock::WshRemoteMutation`.
 pub async fn execute_l3_wsh_apt_upgrade(
     app: &AppHandle,
     job_manager: &Arc<JobManager>,
@@ -2851,6 +2874,7 @@ pub async fn execute_l3_wsh_apt_upgrade(
     } else {
         "ssh"
     };
+    let ssh_args = build_wsh_apt_upgrade_ssh_args(&ssh_key);
 
     let wd = std::env::temp_dir();
     let (code, out) = run_streamed_step(
@@ -2858,34 +2882,31 @@ pub async fn execute_l3_wsh_apt_upgrade(
         job_manager,
         job_id,
         ssh_exe,
-        &[
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "StrictHostKeyChecking=accept-new".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=10".to_string(),
-            "-i".to_string(),
-            ssh_key,
-            "dietpi@wsh.panoramadr.com".to_string(),
-            "sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y dist-upgrade".to_string(),
-        ],
+        &ssh_args,
         &wd,
         420,
     )
     .await?;
 
     let ok = code == 0;
+    let reboot_required = out.contains("[WSH_REBOOT_REQUIRED=1]");
+    let detail = if ok {
+        if reboot_required {
+            "WSH DietPi APT dist-upgrade completed cleanly (reboot required — /var/run/reboot-required active).".to_string()
+        } else {
+            "WSH DietPi APT dist-upgrade completed cleanly (no reboot required).".to_string()
+        }
+    } else {
+        format!("WSH DietPi APT upgrade exited {}.", code)
+    };
+
     Ok((
         ok,
-        if ok {
-            "WSH DietPi APT dist-upgrade completed cleanly.".to_string()
-        } else {
-            format!("WSH DietPi APT upgrade exited {}.", code)
-        },
+        detail,
         json!({
             "verified": ok,
             "exitCode": code,
+            "rebootRequired": reboot_required,
             "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
         }),
     ))
