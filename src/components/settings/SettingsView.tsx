@@ -1024,8 +1024,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* 2-Column Vertical Sub-Nav Architecture */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Left Vertical Sub-Nav (228px desktop / horizontal fallback compact) */}
-        <aside className="w-full md:w-[228px] shrink-0 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between overflow-y-auto">
+        {/* Left Vertical Sub-Nav (248px desktop / horizontal fallback compact) */}
+        <aside className="w-full md:w-[248px] shrink-0 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between overflow-y-auto">
           <nav className="p-2.5 flex md:flex-col gap-1 overflow-x-auto md:overflow-x-visible" aria-label="Settings Categories">
             {settingsCategories.map((cat) => {
               const Icon = cat.icon;
@@ -1196,6 +1196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   <ToggleSwitch
                     size="sm"
+                    className="items-center! py-0! shrink-0"
                     checked={effectiveSidebarCollapsed}
                     onChange={(val) => {
                       setLocalSidebarCollapsed(val);
@@ -1272,6 +1273,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
                   <ToggleSwitch
+                    className="items-center! py-0! shrink-0"
                     checked={minimizeToTray}
                     onChange={(val) => {
                       setMinimizeToTray(val);
@@ -1291,6 +1293,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
                   <ToggleSwitch
+                    className="items-center! py-0! shrink-0"
                     checked={toastAlerts}
                     onChange={(val) => {
                       setToastAlerts(val);
@@ -1310,6 +1313,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
                   <ToggleSwitch
+                    className="items-center! py-0! shrink-0"
                     checked={windowsAutostart}
                     onChange={(val) => {
                       void handleToggleWindowsAutostart(val);
@@ -1347,10 +1351,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <div className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                     <span>Scheduled Audits</span>
                     <ToggleSwitch
                       size="sm"
+                      className="items-center! py-0! shrink-0"
                       checked={threatPrefs.enabled}
                       onChange={(val) =>
                         setThreatPrefs((prev) => ({ ...prev, enabled: val }))
@@ -1752,7 +1757,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="w-full max-w-[1920px] mx-auto space-y-5">
             {/* Pushover Mobile Notifications & Trusted-Network Gate */}
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm">
-              <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     <Bell className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
@@ -1766,10 +1771,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <div className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                     <span>Enabled</span>
                     <ToggleSwitch
                       size="sm"
+                      className="items-center! py-0! shrink-0"
                       checked={pushoverPrefs.enabled}
                       onChange={(val) =>
                         setPushoverPrefs((prev) => ({ ...prev, enabled: val }))
@@ -1925,9 +1931,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ).map((item) => (
                     <div
                       key={item.key}
-                      className="flex items-start justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
                     >
-                      <div>
+                      <div className="space-y-0.5 min-w-0">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">
                           {item.title}
                         </div>
@@ -1937,6 +1943,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <ToggleSwitch
                         size="sm"
+                        className="items-center! py-0! shrink-0"
                         checked={pushoverPrefs.categories[item.key]}
                         onChange={(val) =>
                           setPushoverPrefs((prev) => ({
@@ -1981,7 +1988,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ).map((ch) => (
                     <div
                       key={ch.key}
-                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3"
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
                     >
                       <div className="space-y-0.5 min-w-0">
                         <div className="font-semibold text-slate-800 dark:text-slate-200">
@@ -1993,6 +2000,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <ToggleSwitch
                         size="sm"
+                        className="items-center! py-0! shrink-0"
                         checked={pushoverPrefs.categories[ch.key] ?? true}
                         onChange={(val) =>
                           setPushoverPrefs((prev) => ({
@@ -2365,6 +2373,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <ToggleSwitch
+                  className="items-center! py-0! shrink-0"
                   checked={guardrailsForm.pauseOnBattery}
                   onChange={(checked) =>
                     setGuardrailsForm((prev) => ({ ...prev, pauseOnBattery: checked }))

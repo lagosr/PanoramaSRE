@@ -14,6 +14,11 @@ body {
   overflow: hidden;
 }
 
+/* Vertically center @lagosr/panorama-ui-kit ToggleSwitch tracks within their 44px touch target */
+div:has(> button[role="switch"]) {
+  align-items: center;
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

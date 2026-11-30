@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DiscoveredApp, McpBridgeStatus } from '../types';
 
@@ -135,6 +137,27 @@ describe('Phase 5: Backups, 2-Column Settings Overhaul & Cohesion', () => {
     );
     expect(aboutHtml).toContain('PanoramaSRE Build Provenance');
     expect(aboutHtml).toContain('Suite Control Plane Alignment');
+  });
+
+  it('vertically centers every ToggleSwitch across all Settings tabs and in globals.css', () => {
+    const tabs = ['general', 'security', 'notifications', 'sync'] as const;
+    for (const tab of tabs) {
+      const html = renderToStaticMarkup(
+        <ThemeProvider initialTheme="dark">
+          <SettingsView initialTab={tab} />
+        </ThemeProvider>
+      );
+      const switchContainers = html.match(/<div class="[^"]*"><button type="button" role="switch"/g) ?? [];
+      expect(switchContainers.length).toBeGreaterThan(0);
+      for (const container of switchContainers) {
+        expect(container).toContain('items-center!');
+        expect(container).toContain('py-0!');
+      }
+    }
+
+    const css = readFileSync(resolve(__dirname, '../../globals.css'), 'utf8');
+    expect(css).toContain('div:has(> button[role="switch"])');
+    expect(css).toContain('align-items: center;');
   });
 
   it('McpBridgeBanner renders reserved sre_agent_handoffs extensibility seam', () => {
