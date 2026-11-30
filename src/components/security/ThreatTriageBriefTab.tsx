@@ -105,16 +105,15 @@ export const ThreatTriageBriefTab: React.FC<ThreatTriageBriefTabProps> = ({
   onOpenDefensePlans,
   onAskOtto,
 }) => {
-  const hasActionable = actionableSummary.totalActionable > 0;
   const [showFamilyEmails, setShowFamilyEmails] = useState<boolean>(false);
-  const [showDomainAssessments, setShowDomainAssessments] = useState<boolean>(hasActionable);
+  const [showDomainAssessments, setShowDomainAssessments] = useState<boolean>(false);
   const [showAdvisories, setShowAdvisories] = useState<boolean>(false);
 
-  // Auto-expand domain assessments if user switches to a run that HAS actionable issues;
-  // stay cleanly collapsed on an All-Clear run.
+  // Always reset background domain assessments to collapsed when switching runs
+  // so focus stays on actionable threats and immediate/soon actions.
   useEffect(() => {
-    setShowDomainAssessments(hasActionable);
-  }, [activeRun?.id, hasActionable]);
+    setShowDomainAssessments(false);
+  }, [activeRun?.id]);
 
   const verifiedSessions = zeroTrustSummary.verifiedFamilySessions ?? [];
   const uniqueFamilyEmails = Array.from(
@@ -436,27 +435,33 @@ export const ThreatTriageBriefTab: React.FC<ThreatTriageBriefTabProps> = ({
             </div>
           )}
 
-          {/* Progressive Disclosure 1: Detailed Domain Assessments (collapsed when All Clear) */}
+          {/* Progressive Disclosure 1: Detailed Domain Assessments (collapsed zippy by default) */}
           {hasDomainAssessments && (
-            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-3">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden">
               <button
                 type="button"
                 data-testid="toggle-domain-assessments"
+                aria-expanded={showDomainAssessments}
                 onClick={() => setShowDomainAssessments((prev) => !prev)}
-                className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-[var(--color-brand-text)] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
               >
-                {showDomainAssessments ? (
-                  <ChevronDown className="w-4 h-4 shrink-0" />
-                ) : (
-                  <ChevronRight className="w-4 h-4 shrink-0" />
-                )}
-                <span>Detailed Domain Assessments (Zero Trust &amp; Internal LAN)</span>
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {showDomainAssessments ? (
+                    <ChevronDown className="w-4 h-4 shrink-0 text-slate-500" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 shrink-0 text-slate-500" />
+                  )}
+                  <span>Detailed Domain Assessments (Zero Trust &amp; Internal LAN)</span>
+                </span>
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  {showDomainAssessments ? 'Hide' : 'Expand'}
+                </span>
               </button>
 
               {showDomainAssessments && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                   {geminiBrief.zeroTrustAssessment && (
-                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
                       <div className="flex items-center justify-between gap-2 font-mono font-semibold text-slate-700 dark:text-slate-300">
                         <span>External: Zero Trust &amp; Access</span>
                         <StatusBadge label="Cloudflare" variant="info" />
@@ -467,7 +472,7 @@ export const ThreatTriageBriefTab: React.FC<ThreatTriageBriefTabProps> = ({
                     </div>
                   )}
                   {geminiBrief.internalNetworkAssessment && (
-                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                    <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
                       <div className="flex items-center justify-between gap-2 font-mono font-semibold text-slate-700 dark:text-slate-300">
                         <span>Internal: UniFi LAN &amp; WSH Origin</span>
                         <StatusBadge label="UniFi / WSH" variant="accent" />
@@ -482,44 +487,62 @@ export const ThreatTriageBriefTab: React.FC<ThreatTriageBriefTabProps> = ({
             </div>
           )}
 
-          {/* Progressive Disclosure 2: Low-Priority Advisories & Snoozed/Dismissed Actions */}
+          {/* Progressive Disclosure 2: Low-Priority Advisories & Snoozed/Dismissed Actions (collapsed zippy) */}
           {(advisoryDrawerTotal > 0 || (priorityActions.length === 0 && overviewActionsState.suppressedCount > 0)) && (
-            <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  data-testid="toggle-low-priority-advisories"
-                  onClick={() => setShowAdvisories((prev) => !prev)}
-                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-[var(--color-brand-text)] transition-colors cursor-pointer tabular-nums"
-                >
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden">
+              <button
+                type="button"
+                data-testid="toggle-low-priority-advisories"
+                aria-expanded={showAdvisories}
+                onClick={() => setShowAdvisories((prev) => !prev)}
+                className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer tabular-nums"
+              >
+                <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
                   {showAdvisories ? (
-                    <ChevronDown className="w-4 h-4 shrink-0" />
+                    <ChevronDown className="w-4 h-4 shrink-0 text-slate-500" />
                   ) : (
-                    <ChevronRight className="w-4 h-4 shrink-0" />
+                    <ChevronRight className="w-4 h-4 shrink-0 text-slate-500" />
                   )}
                   <span>
                     Low-Priority Advisories &amp; Snoozed Actions ({advisoryDrawerTotal})
                   </span>
-                </button>
+                </span>
 
-                {overviewActionsState.suppressedCount > 0 && priorityActions.length === 0 && (
-                  <StatusBadge
-                    label={`${overviewActionsState.suppressedCount} covered by WAF`}
-                    variant="success"
-                  />
-                )}
-              </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  {lowPriorityActions.length > 0 && <span>{lowPriorityActions.length} Non-Urgent</span>}
+                  {overviewActionsState.hidden.length > 0 && (
+                    <span>{overviewActionsState.hidden.length} Snoozed/Dismissed</span>
+                  )}
+                  {overviewActionsState.suppressedCount > 0 && priorityActions.length === 0 && (
+                    <StatusBadge
+                      label={`${overviewActionsState.suppressedCount} covered by WAF`}
+                      variant="success"
+                    />
+                  )}
+                  <span className="text-[var(--color-brand-text)] font-semibold">
+                    {showAdvisories ? 'Hide' : 'Expand'}
+                  </span>
+                </div>
+              </button>
 
               {showAdvisories && (
-                <div className="space-y-2.5">
-                  {lowPriorityActions.map((item, idx) =>
-                    renderActionRow(item.action, idx, 'ov-adv-act', item.coverage)
-                  )}
-                  {overviewActionsState.hidden.map((item, idx) =>
-                    renderActionRow(item.action, idx, 'ov-hidden-act', item.coverage, {
-                      disposition: item.disposition,
-                      key: item.key,
-                    })
+                <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  {lowPriorityActions.length === 0 && overviewActionsState.hidden.length === 0 ? (
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      All suggested external actions are already covered by active Cloudflare WAF rules.
+                    </div>
+                  ) : (
+                    <>
+                      {lowPriorityActions.map((item, idx) =>
+                        renderActionRow(item.action, idx, 'ov-adv-act', item.coverage)
+                      )}
+                      {overviewActionsState.hidden.map((item, idx) =>
+                        renderActionRow(item.action, idx, 'ov-hidden-act', item.coverage, {
+                          disposition: item.disposition,
+                          key: item.key,
+                        })
+                      )}
+                    </>
                   )}
                 </div>
               )}

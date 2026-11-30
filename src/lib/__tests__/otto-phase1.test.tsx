@@ -5,6 +5,9 @@ import { OttoMarkdownRenderer } from '../../components/agent/OttoMarkdownRendere
 import { TopLiveSyncBar } from '../../components/layout/TopLiveSyncBar';
 import { SidebarRail } from '../../components/layout/SidebarRail';
 import { OttoAgentView } from '../../components/agent/OttoAgentView';
+import { AskOttoPanel } from '../../components/agent/AskOttoPanel';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { DietPiHardwareNetworkCard } from '../../components/topology/DietPiHardwareNetworkCard';
 import { PriorityAttentionQueue } from '../../components/hud/PriorityAttentionQueue';
 import {
@@ -370,5 +373,33 @@ describe('Otto AI SRE — Phase 1 UI, Avatar, Global Pill & Console Isolation', 
     expect(html).not.toContain('javascript:alert');
     expect(html).not.toContain('### 1.');
     expect(html).not.toContain('**Contextualize');
+  });
+
+  it('AskOttoPanel defaults to a clean empty chat session on initial landing without auto-selecting prior threads', () => {
+    const html = renderToStaticMarkup(
+      <AskOttoPanel
+        apps={[]}
+        runtimeState="IDLE"
+        geminiConfigured={true}
+        proposals={[]}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onInspectTrace={vi.fn()}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(html).toContain('data-testid="ask-otto-empty-session"');
+    expect(html).toContain('Ask Otto — Free-Form SRE Assistant');
+    expect(html).toContain('Hi, I’m Otto — your PanoramaDrSuite AI SRE');
+    expect(html).not.toContain('<select');
+
+    // Regression guard: loadThreadsAndPrompts must NEVER auto-open tList[0].id
+    const src = readFileSync(
+      resolve(__dirname, '../../components/agent/AskOttoPanel.tsx'),
+      'utf8'
+    );
+    expect(src).not.toContain('tList[0].id');
+    expect(src).not.toContain('next[0]?.id');
   });
 });

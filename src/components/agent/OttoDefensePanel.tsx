@@ -4,6 +4,8 @@ import { StatusBadge } from '@lagosr/panorama-ui-kit';
 import {
   Bug,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Eye,
   Filter,
@@ -113,6 +115,7 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
   const [testTtl, setTestTtl] = useState<string>('60');
   const [isStagingTest, setIsStagingTest] = useState(false);
   const [showLeaseHistory, setShowLeaseHistory] = useState(false);
+  const [showDroppedNoiseTrail, setShowDroppedNoiseTrail] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 15_000);
@@ -292,7 +295,7 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <div className="w-28">
+            <div className="min-w-[152px] w-40">
               <CustomSelect
                 value={windowMins}
                 onChange={setWindowMins}
@@ -785,76 +788,109 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
         )}
       </div>
 
-      {/* 4. Dropped Noise (24h) Sampled Audit Ledger ($0 LLM) */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <Filter className="w-4 h-4 text-slate-500" />
-              <span>Dropped Noise Audit Trail — Last 24h ({recentNoise.length} Sampled Actors)</span>
-            </h2>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Absent-stack probes (WordPress, PHP, Spring <code className="font-mono">/actuator</code>, OS paths on static Cloudflare Pages) and zero-origin edge blocks auto-dropped at Stage 0 with zero alerts and $0 LLM cost.
-            </p>
+      {/* 4. Dropped Noise (24h) Sampled Audit Ledger ($0 LLM) — Collapsed Zippy by Default */}
+      <div
+        data-testid="defense-dropped-noise-zippy"
+        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-sm"
+      >
+        <button
+          type="button"
+          data-testid="defense-dropped-noise-zippy-toggle"
+          aria-expanded={showDroppedNoiseTrail}
+          onClick={() => setShowDroppedNoiseTrail((prev) => !prev)}
+          className="w-full px-5 py-4 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            {showDroppedNoiseTrail ? (
+              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+            )}
+            <div className="min-w-0 space-y-0.5">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 tabular-nums">
+                <Filter className="w-4 h-4 text-slate-500 shrink-0" />
+                <span>
+                  Dropped Noise Audit Trail — Last 24h ({recentNoise.length} Sampled Actor
+                  {recentNoise.length === 1 ? '' : 's'})
+                </span>
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Absent-stack probes (WordPress, PHP, Spring <code className="font-mono">/actuator</code>, OS paths on static Cloudflare Pages) and zero-origin edge blocks auto-dropped at Stage 0 with zero alerts and $0 LLM cost.
+              </p>
+            </div>
           </div>
-        </div>
 
-        {recentNoise.length === 0 ? (
-          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
-            No dropped background noise recorded in the last 24 hours yet. Click <strong>Run Fast Edge Sweep</strong> to sample live Cloudflare edge traffic.
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+            <StatusBadge
+              label={`${(dropped?.totalRequests ?? 0).toLocaleString()} reqs dropped`}
+              variant="neutral"
+            />
+            <span className="text-[var(--color-brand-text)] font-semibold">
+              {showDroppedNoiseTrail ? 'Hide' : 'Inspect'}
+            </span>
           </div>
-        ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-500 uppercase">
-                  <th className="py-2 px-3">Actor IP / ASN</th>
-                  <th className="py-2 px-3">Host &amp; Surface</th>
-                  <th className="py-2 px-3">Drop Reason</th>
-                  <th className="py-2 px-3 text-right">Score</th>
-                  <th className="py-2 px-3 text-right">Reqs</th>
-                  <th className="py-2 px-3">Sample Paths</th>
-                  <th className="py-2 px-3 text-right">Seen</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
-                {recentNoise.slice(0, 20).map((row) => {
-                  const paths = safeParsePaths(row.samplePathsJson);
-                  return (
-                    <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-950/60">
-                      <td className="py-2 px-3 text-slate-900 dark:text-slate-100">
-                        <div>{row.actorIp}</div>
-                        <div className="text-[10px] text-slate-500">
-                          {row.actorAsn ? `AS${row.actorAsn}` : '—'} {row.country ? `· ${row.country}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-2 px-3">
-                        <div className="text-slate-800 dark:text-slate-200">{row.host || '—'}</div>
-                        <div className="text-[10px] text-slate-500">{row.surface}</div>
-                      </td>
-                      <td className="py-2 px-3">
-                        <StatusBadge label={row.reason} variant="neutral" />
-                      </td>
-                      <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">
-                        {row.score}/100
-                      </td>
-                      <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">
-                        {row.requestCount}
-                      </td>
-                      <td className="py-2 px-3 text-[11px] text-slate-600 dark:text-slate-400 max-w-[260px] truncate">
-                        {paths.join(', ') || '—'}
-                      </td>
-                      <td
-                        className="py-2 px-3 text-right text-[11px] text-slate-500 whitespace-nowrap"
-                        title={formatLocalDateTime(row.createdAt)}
-                      >
-                        {formatRelativeTime(row.createdAt)}
-                      </td>
+        </button>
+
+        {showDroppedNoiseTrail && (
+          <div className="border-t border-slate-200 dark:border-slate-800 p-5 pt-4">
+            {recentNoise.length === 0 ? (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
+                No dropped background noise recorded in the last 24 hours yet. Click <strong>Run Fast Edge Sweep</strong> to sample live Cloudflare edge traffic.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-500 uppercase">
+                      <th className="py-2 px-3">Actor IP / ASN</th>
+                      <th className="py-2 px-3">Host &amp; Surface</th>
+                      <th className="py-2 px-3">Drop Reason</th>
+                      <th className="py-2 px-3 text-right">Score</th>
+                      <th className="py-2 px-3 text-right">Reqs</th>
+                      <th className="py-2 px-3">Sample Paths</th>
+                      <th className="py-2 px-3 text-right">Seen</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
+                    {recentNoise.slice(0, 20).map((row) => {
+                      const paths = safeParsePaths(row.samplePathsJson);
+                      return (
+                        <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-950/60">
+                          <td className="py-2 px-3 text-slate-900 dark:text-slate-100">
+                            <div>{row.actorIp}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {row.actorAsn ? `AS${row.actorAsn}` : '—'} {row.country ? `· ${row.country}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="text-slate-800 dark:text-slate-200">{row.host || '—'}</div>
+                            <div className="text-[10px] text-slate-500">{row.surface}</div>
+                          </td>
+                          <td className="py-2 px-3">
+                            <StatusBadge label={row.reason} variant="neutral" />
+                          </td>
+                          <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">
+                            {row.score}/100
+                          </td>
+                          <td className="py-2 px-3 text-right text-slate-700 dark:text-slate-300">
+                            {row.requestCount}
+                          </td>
+                          <td className="py-2 px-3 text-[11px] text-slate-600 dark:text-slate-400 max-w-[260px] truncate">
+                            {paths.join(', ') || '—'}
+                          </td>
+                          <td
+                            className="py-2 px-3 text-right text-[11px] text-slate-500 whitespace-nowrap"
+                            title={formatLocalDateTime(row.createdAt)}
+                          >
+                            {formatRelativeTime(row.createdAt)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </div>

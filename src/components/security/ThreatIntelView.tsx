@@ -8,6 +8,8 @@ import {
   RefreshCw,
   Copy,
   Check,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   Search,
   CheckCircle2,
@@ -172,6 +174,16 @@ const EMPTY_INTERNAL_SUMMARY: InternalNetworkSummary = {
   unifiCefSecurityAlerts: 0,
 };
 
+function isUrgentActionPriority(priority: string | undefined): boolean {
+  const p = (priority || '').trim().toUpperCase();
+  return p === 'IMMEDIATE' || p === 'SOON';
+}
+
+function isUrgentSeverity(severity: string | undefined): boolean {
+  const s = (severity || '').trim().toUpperCase();
+  return s === 'CRITICAL' || s === 'HIGH' || s === 'SEVERE';
+}
+
 export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
   latestDetail,
   runs,
@@ -223,10 +235,23 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
     useState<boolean>(false);
   const [showInternalInformationalFindings, setShowInternalInformationalFindings] =
     useState<boolean>(false);
+  const [showWafRulesZippy, setShowWafRulesZippy] = useState<boolean>(false);
+  const [showNonUrgentExternalCampaigns, setShowNonUrgentExternalCampaigns] =
+    useState<boolean>(false);
+  const [showNonUrgentExternalActions, setShowNonUrgentExternalActions] =
+    useState<boolean>(false);
+  const [showNonUrgentInternalCampaigns, setShowNonUrgentInternalCampaigns] =
+    useState<boolean>(false);
+  const [showNonUrgentInternalActions, setShowNonUrgentInternalActions] =
+    useState<boolean>(false);
+  const [showNonUrgentPublicEdgeAdvisories, setShowNonUrgentPublicEdgeAdvisories] =
+    useState<boolean>(false);
+  const [showResolvedQuarantinedEmails, setShowResolvedQuarantinedEmails] =
+    useState<boolean>(false);
+  const [showScopedAccessPolicies, setShowScopedAccessPolicies] = useState<boolean>(false);
   const [actionDispositions, setActionDispositions] = useState<RecommendedActionDispositionMap>(() =>
     loadRecommendedActionDispositions()
   );
-  const [showHiddenActions, setShowHiddenActions] = useState<boolean>(false);
   const [isLoadingActors, setIsLoadingActors] = useState<boolean>(false);
 
   // Live Cloudflare WAF Custom Rules + Local Tracked Overrides state
@@ -1108,6 +1133,7 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
       setManualWafName('');
       setManualWafExpr('');
       setShowManualWafForm(false);
+      setShowWafRulesZippy(true);
       setWafFeedback({
         text: `Tracked local WAF rule on ${manualWafZone}.${
           autoResolved > 0 ? ` Auto-resolved ${autoResolved} covered finding(s).` : " Matching items now display 'WAF Covered'."
@@ -1955,26 +1981,58 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                       </div>
                     )
                   )}
-                  {infoExtList.length > 0 && (
-                    <div className="space-y-2.5">
-                      {!hasActiveFindingFilters && (
+                  {infoExtList.length > 0 && (() => {
+                    const resolvedCount = infoExtList.filter((f) => {
+                      const d = getFindingDisposition(f);
+                      return d === 'RESOLVED' || d === 'DISMISSED' || d === 'AUTO_SUPPRESSED_FP';
+                    }).length;
+                    const snoozedCount = infoExtList.filter(
+                      (f) => getFindingDisposition(f) === 'SNOOZED'
+                    ).length;
+                    const nonUrgentCount = Math.max(0, infoExtList.length - resolvedCount - snoozedCount);
+                    const isExpanded = hasActiveFindingFilters || showExternalInformationalFindings;
+
+                    return (
+                      <div
+                        data-testid="external-nonurgent-findings-zippy"
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                      >
                         <button
                           type="button"
+                          data-testid="external-nonurgent-findings-zippy-toggle"
+                          aria-expanded={isExpanded}
                           onClick={() =>
                             setShowExternalInformationalFindings((prev) => !prev)
                           }
-                          className="btn-secondary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
                         >
-                          <span>
-                            {showExternalInformationalFindings ? 'Hide' : 'Show'} Informational, WAF-Covered &amp; Resolved ({infoExtList.length})
+                          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {isExpanded ? (
+                              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span>
+                              Resolved, WAF-Covered &amp; Non-Urgent Findings ({infoExtList.length})
+                            </span>
+                          </span>
+                          <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            {resolvedCount > 0 && <span>{resolvedCount} Resolved</span>}
+                            {snoozedCount > 0 && <span>{snoozedCount} Snoozed</span>}
+                            {nonUrgentCount > 0 && <span>{nonUrgentCount} WAF-Covered / Info</span>}
+                            <span className="text-[var(--color-brand-text)] font-semibold">
+                              {isExpanded ? 'Hide' : 'Inspect'}
+                            </span>
                           </span>
                         </button>
-                      )}
-                      {(hasActiveFindingFilters || showExternalInformationalFindings) && (
-                        <div className="space-y-3">{infoExtList.map(renderFindingRow)}</div>
-                      )}
-                    </div>
-                  )}
+                        {isExpanded && (
+                          <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                            {infoExtList.map(renderFindingRow)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
@@ -2535,46 +2593,72 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
             )}
 
             {wafRules.length > 0 && (
-              <div className="space-y-2">
-                {wafRules.map((rule) => (
-                  <div
-                    key={rule.id}
-                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                  >
-                    <div className="space-y-1 min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusBadge
-                          label={rule.enabled ? rule.action.toUpperCase() : 'DISABLED'}
-                          variant={rule.enabled ? 'info' : 'neutral'}
-                        />
-                        <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300">
-                          {rule.zoneName}
-                        </span>
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {rule.description}
-                        </span>
-                        <StatusBadge
-                          label={rule.source === 'cloudflare_live' ? 'Live CF' : 'Local Tracked'}
-                          variant={rule.source === 'cloudflare_live' ? 'success' : 'neutral'}
-                        />
-                      </div>
-                      <pre className="overflow-x-auto text-[11px] font-mono text-emerald-900 dark:text-emerald-400">
-                        {rule.expression}
-                      </pre>
-                    </div>
-
-                    {rule.source === 'manual_override' && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteWafOverride(rule.id)}
-                        className="btn-ghost text-xs text-rose-600 dark:text-rose-400 min-w-[36px] min-h-[36px] flex items-center justify-center whitespace-nowrap flex-shrink-0"
-                        title="Remove tracked local WAF rule"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+              <div
+                data-testid="external-waf-rules-zippy"
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  data-testid="external-waf-rules-zippy-toggle"
+                  aria-expanded={showWafRulesZippy}
+                  onClick={() => setShowWafRulesZippy((prev) => !prev)}
+                  className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                    {showWafRulesZippy ? (
+                      <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
                     )}
+                    <span>Deployed &amp; Tracked WAF Rules ({wafRules.length})</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-[var(--color-brand-text)] font-semibold">
+                    {showWafRulesZippy ? 'Hide Rules' : 'Inspect Rules'}
+                  </span>
+                </button>
+                {showWafRulesZippy && (
+                  <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                    {wafRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <StatusBadge
+                              label={rule.enabled ? rule.action.toUpperCase() : 'DISABLED'}
+                              variant={rule.enabled ? 'info' : 'neutral'}
+                            />
+                            <span className="px-2 py-0.5 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                              {rule.zoneName}
+                            </span>
+                            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                              {rule.description}
+                            </span>
+                            <StatusBadge
+                              label={rule.source === 'cloudflare_live' ? 'Live CF' : 'Local Tracked'}
+                              variant={rule.source === 'cloudflare_live' ? 'success' : 'neutral'}
+                            />
+                          </div>
+                          <pre className="overflow-x-auto text-[11px] font-mono text-emerald-900 dark:text-emerald-400">
+                            {rule.expression}
+                          </pre>
+                        </div>
+
+                        {rule.source === 'manual_override' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteWafOverride(rule.id)}
+                            className="btn-ghost text-xs text-rose-600 dark:text-rose-400 min-w-[36px] min-h-[36px] flex items-center justify-center whitespace-nowrap flex-shrink-0"
+                            title="Remove tracked local WAF rule"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                ))}
+                )}
               </div>
             )}
           </div>
@@ -2635,197 +2719,319 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                         <span>Clear Campaign Filters</span>
                       </button>
                     </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {filteredExternalCampaigns.map((camp, idx) => {
-                        const copyId = `ext-camp-waf-${camp.name}-${idx}`;
-                        const campObservedPaths = Array.from(
-                          new Set(
-                            camp.targetHosts.flatMap((h) =>
-                              Array.from(observedPathsByHost.get(normalizeHostname(h)) ?? [])
-                            )
+                  ) : (() => {
+                    const renderExternalCampaignCard = (camp: (typeof filteredExternalCampaigns)[number], idx: number) => {
+                      const copyId = `ext-camp-waf-${camp.name}-${idx}`;
+                      const campObservedPaths = Array.from(
+                        new Set(
+                          camp.targetHosts.flatMap((h) =>
+                            Array.from(observedPathsByHost.get(normalizeHostname(h)) ?? [])
                           )
-                        );
-                        const campCov = evaluateCampaignWafCoverage(camp, wafRules, campObservedPaths);
-                        const campCovered = campCov.status === 'COVERED';
-                        const campPartial = campCov.status === 'PARTIAL';
+                        )
+                      );
+                      const campCov = evaluateCampaignWafCoverage(camp, wafRules, campObservedPaths);
+                      const campCovered = campCov.status === 'COVERED';
+                      const campPartial = campCov.status === 'PARTIAL';
 
-                        return (
-                          <div
-                            key={`${camp.name}-${camp.severity}-${idx}`}
-                            className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-2">
+                      return (
+                        <div
+                          key={`${camp.name}-${camp.severity}-${idx}`}
+                          className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <StatusBadge
+                                label={camp.severity}
+                                variant={severityToBadgeVariant(camp.severity)}
+                              />
+                              {classifyCampaignSurface(camp) === 'crossover' && (
+                                <StatusBadge label="Cross-Surface" variant="accent" />
+                              )}
+                              {campCovered && campCov.primaryRuleName && (
                                 <StatusBadge
-                                  label={camp.severity}
-                                  variant={severityToBadgeVariant(camp.severity)}
+                                  label={`WAF Covered: ${campCov.primaryRuleName}`}
+                                  variant="success"
                                 />
-                                {classifyCampaignSurface(camp) === 'crossover' && (
-                                  <StatusBadge label="Cross-Surface" variant="accent" />
-                                )}
-                                {campCovered && campCov.primaryRuleName && (
-                                  <StatusBadge
-                                    label={`WAF Covered: ${campCov.primaryRuleName}`}
-                                    variant="success"
-                                  />
-                                )}
-                                {campPartial && campCov.primaryRuleName && (
-                                  <StatusBadge
-                                    label={`Partial WAF: ${campCov.primaryRuleName}`}
-                                    variant="warning"
-                                  />
-                                )}
-                                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                  {camp.name}
-                                </span>
-                                <span className="text-xs font-mono text-slate-500 tabular-nums">
-                                  ~{camp.countEstimate} events
-                                </span>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {camp.suggestedWafExpression && !campCovered && !campPartial && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handlePrefillMarkCovered(
-                                        camp.targetHosts[0] || 'parakith.com',
-                                        camp.name.slice(0, 64),
-                                        camp.suggestedWafExpression || ''
-                                      )
-                                    }
-                                    className="btn-ghost text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                                    title="Mark this campaign as covered by an active Cloudflare WAF rule"
-                                  >
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>Mark Covered</span>
-                                  </button>
-                                )}
-                                {camp.targetHosts.map((h) => (
-                                  <span
-                                    key={h}
-                                    className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300"
-                                  >
-                                    {h}
-                                  </span>
-                                ))}
-                              </div>
+                              )}
+                              {campPartial && campCov.primaryRuleName && (
+                                <StatusBadge
+                                  label={`Partial WAF: ${campCov.primaryRuleName}`}
+                                  variant="warning"
+                                />
+                              )}
+                              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                {camp.name}
+                              </span>
+                              <span className="text-xs font-mono text-slate-500 tabular-nums">
+                                ~{camp.countEstimate} events
+                              </span>
                             </div>
-
-                            <p className="text-xs text-slate-700 dark:text-slate-300">{camp.pattern}</p>
-
-                            {campPartial && campCov.uncoveredPaths.length > 0 && (
-                              <div className="text-[11px] font-mono text-amber-700 dark:text-amber-400">
-                                Unblocked slip-through paths (tighten existing rule instead of adding a new slot):{' '}
-                                {campCov.uncoveredPaths.slice(0, 6).join(', ')}
-                              </div>
-                            )}
-
-                            {camp.sampleRayIds.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                                <span className="text-slate-500">Ray IDs:</span>
-                                {camp.sampleRayIds.slice(0, 6).map((ray) => (
-                                  <button
-                                    key={ray}
-                                    type="button"
-                                    onClick={() => void handleCopyText(`ray-${ray}`, ray)}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[var(--color-brand)] cursor-pointer"
-                                    title="Click to copy Cloudflare Ray ID"
-                                  >
-                                    <span>{ray}</span>
-                                    {copiedKey === `ray-${ray}` ? (
-                                      <Check className="w-3 h-3 text-emerald-500" />
-                                    ) : (
-                                      <Copy className="w-3 h-3 opacity-60" />
-                                    )}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-
-                            {camp.suggestedWafExpression && !campCovered && (
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
-                                <pre className="flex-1 overflow-x-auto px-3 py-2 rounded-lg bg-white dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs">
-                                  {camp.suggestedWafExpression}
-                                </pre>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {camp.suggestedWafExpression && !campCovered && !campPartial && (
                                 <button
                                   type="button"
-                                  onClick={() => void handleCopyText(copyId, camp.suggestedWafExpression || '')}
-                                  className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                                  onClick={() =>
+                                    handlePrefillMarkCovered(
+                                      camp.targetHosts[0] || 'parakith.com',
+                                      camp.name.slice(0, 64),
+                                      camp.suggestedWafExpression || ''
+                                    )
+                                  }
+                                  className="btn-ghost text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                                  title="Mark this campaign as covered by an active Cloudflare WAF rule"
                                 >
-                                  {copiedKey === copyId ? (
-                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  ) : (
-                                    <Copy className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>
-                                    {copiedKey === copyId
-                                      ? 'Copied!'
-                                      : campPartial
-                                      ? 'Copy Tightened Snippet'
-                                      : 'Copy WAF Rule'}
-                                  </span>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Mark Covered</span>
                                 </button>
+                              )}
+                              {camp.targetHosts.map((h) => (
+                                <span
+                                  key={h}
+                                  className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300"
+                                >
+                                  {h}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <p className="text-xs text-slate-700 dark:text-slate-300">{camp.pattern}</p>
+
+                          {campPartial && campCov.uncoveredPaths.length > 0 && (
+                            <div className="text-[11px] font-mono text-amber-700 dark:text-amber-400">
+                              Unblocked slip-through paths (tighten existing rule instead of adding a new slot):{' '}
+                              {campCov.uncoveredPaths.slice(0, 6).join(', ')}
+                            </div>
+                          )}
+
+                          {camp.sampleRayIds.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                              <span className="text-slate-500">Ray IDs:</span>
+                              {camp.sampleRayIds.slice(0, 6).map((ray) => (
+                                <button
+                                  key={ray}
+                                  type="button"
+                                  onClick={() => void handleCopyText(`ray-${ray}`, ray)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[var(--color-brand)] cursor-pointer"
+                                  title="Click to copy Cloudflare Ray ID"
+                                >
+                                  <span>{ray}</span>
+                                  {copiedKey === `ray-${ray}` ? (
+                                    <Check className="w-3 h-3 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="w-3 h-3 opacity-60" />
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {camp.suggestedWafExpression && !campCovered && (
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+                              <pre className="flex-1 overflow-x-auto px-3 py-2 rounded-lg bg-white dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs">
+                                {camp.suggestedWafExpression}
+                              </pre>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(copyId, camp.suggestedWafExpression || '')}
+                                className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                              >
+                                {copiedKey === copyId ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                                <span>
+                                  {copiedKey === copyId
+                                    ? 'Copied!'
+                                    : campPartial
+                                    ? 'Copy Tightened Snippet'
+                                    : 'Copy WAF Rule'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    };
+
+                    const urgentCampaigns: Array<{ camp: (typeof filteredExternalCampaigns)[number]; idx: number }> = [];
+                    const deferredCampaigns: Array<{ camp: (typeof filteredExternalCampaigns)[number]; idx: number; covered: boolean }> = [];
+
+                    filteredExternalCampaigns.forEach((camp, idx) => {
+                      const campObservedPaths = Array.from(
+                        new Set(
+                          camp.targetHosts.flatMap((h) =>
+                            Array.from(observedPathsByHost.get(normalizeHostname(h)) ?? [])
+                          )
+                        )
+                      );
+                      const campCov = evaluateCampaignWafCoverage(camp, wafRules, campObservedPaths);
+                      const campCovered = campCov.status === 'COVERED';
+                      if (!campCovered && isUrgentSeverity(camp.severity)) {
+                        urgentCampaigns.push({ camp, idx });
+                      } else {
+                        deferredCampaigns.push({ camp, idx, covered: campCovered });
+                      }
+                    });
+
+                    const coveredDeferredCount = deferredCampaigns.filter((c) => c.covered).length;
+                    const nonUrgentDeferredCount = deferredCampaigns.length - coveredDeferredCount;
+                    const isCampaignZippyExpanded = hasActiveCampaignFilters || showNonUrgentExternalCampaigns;
+
+                    return (
+                      <div className="space-y-3">
+                        {urgentCampaigns.length > 0 ? (
+                          <div className="space-y-3">
+                            {urgentCampaigns.map(({ camp, idx }) => renderExternalCampaignCard(camp, idx))}
+                          </div>
+                        ) : (
+                          !hasActiveCampaignFilters && (
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                0 Urgent Unmitigated External Campaigns
+                              </span>
+                            </div>
+                          )
+                        )}
+
+                        {deferredCampaigns.length > 0 && (
+                          <div
+                            data-testid="external-nonurgent-campaigns-zippy"
+                            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                          >
+                            <button
+                              type="button"
+                              data-testid="external-nonurgent-campaigns-zippy-toggle"
+                              aria-expanded={isCampaignZippyExpanded}
+                              onClick={() => setShowNonUrgentExternalCampaigns((prev) => !prev)}
+                              className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                            >
+                              <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                                {isCampaignZippyExpanded ? (
+                                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                                )}
+                                <span>
+                                  WAF-Covered &amp; Non-Urgent Campaigns ({deferredCampaigns.length})
+                                </span>
+                              </span>
+                              <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                {coveredDeferredCount > 0 && <span>{coveredDeferredCount} WAF Covered</span>}
+                                {nonUrgentDeferredCount > 0 && <span>{nonUrgentDeferredCount} Non-Urgent</span>}
+                                <span className="text-[var(--color-brand-text)] font-semibold">
+                                  {isCampaignZippyExpanded ? 'Hide' : 'Inspect'}
+                                </span>
+                              </span>
+                            </button>
+                            {isCampaignZippyExpanded && (
+                              <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                                {deferredCampaigns.map(({ camp, idx }) => renderExternalCampaignCard(camp, idx))}
                               </div>
                             )}
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
               {(partitionedExternalActions.visibleActions.length > 0 ||
                 partitionedExternalActions.hiddenActions.length > 0 ||
-                partitionedExternalActions.suppressedCoveredCount > 0) && (
-                <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
-                      External Cloudflare Actions ({partitionedExternalActions.visibleActions.length})
-                    </div>
-                    {partitionedExternalActions.suppressedCoveredCount > 0 && (
-                      <StatusBadge
-                        label={`${partitionedExternalActions.suppressedCoveredCount} covered by WAF`}
-                        variant="success"
-                      />
-                    )}
-                  </div>
-                  {partitionedExternalActions.visibleActions.length === 0 ? (
-                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-                      {partitionedExternalActions.hiddenActions.length > 0
-                        ? 'All remaining external Cloudflare actions are snoozed or permanently dismissed.'
-                        : 'All suggested Cloudflare WAF additions are already covered by active rules.'}
-                    </div>
-                  ) : (
-                    partitionedExternalActions.visibleActions.map((item, idx) =>
-                      renderActionRow(item.action, idx, 'ext-act', item.coverage)
-                    )
-                  )}
-                  {partitionedExternalActions.hiddenActions.length > 0 && (
-                    <div className="space-y-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowHiddenActions((p) => !p)}
-                        className="btn-secondary text-xs whitespace-nowrap flex-shrink-0"
-                      >
-                        {showHiddenActions ? 'Hide' : 'Show'} Snoozed &amp; Permanently Dismissed Actions (
-                        {partitionedExternalActions.hiddenActions.length})
-                      </button>
-                      {showHiddenActions && (
-                        <div className="space-y-2">
-                          {partitionedExternalActions.hiddenActions.map((item, idx) =>
-                            renderActionRow(item.action, idx, 'ext-hidden-act', item.coverage, {
-                              disposition: item.disposition,
-                              key: item.key,
-                            })
-                          )}
-                        </div>
+                partitionedExternalActions.suppressedCoveredCount > 0) && (() => {
+                const urgentExtActions = partitionedExternalActions.visibleActions.filter((i) =>
+                  isUrgentActionPriority(i.action.priority)
+                );
+                const nonUrgentExtActions = partitionedExternalActions.visibleActions.filter(
+                  (i) => !isUrgentActionPriority(i.action.priority)
+                );
+                const deferredExtCount =
+                  nonUrgentExtActions.length + partitionedExternalActions.hiddenActions.length;
+
+                return (
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
+                        Urgent External Cloudflare Actions ({urgentExtActions.length})
+                      </div>
+                      {partitionedExternalActions.suppressedCoveredCount > 0 && (
+                        <StatusBadge
+                          label={`${partitionedExternalActions.suppressedCoveredCount} covered by WAF`}
+                          variant="success"
+                        />
                       )}
                     </div>
-                  )}
-                </div>
-              )}
+                    {urgentExtActions.length === 0 ? (
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span>
+                          {deferredExtCount > 0
+                            ? '0 urgent external Cloudflare actions. Non-urgent advisories and snoozed/dismissed items are collapsed below.'
+                            : 'All suggested Cloudflare WAF additions are already covered by active rules.'}
+                        </span>
+                      </div>
+                    ) : (
+                      urgentExtActions.map((item, idx) =>
+                        renderActionRow(item.action, idx, 'ext-act', item.coverage)
+                      )
+                    )}
+                    {deferredExtCount > 0 && (
+                      <div
+                        data-testid="external-nonurgent-actions-zippy"
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          data-testid="external-nonurgent-actions-zippy-toggle"
+                          aria-expanded={showNonUrgentExternalActions}
+                          onClick={() => setShowNonUrgentExternalActions((p) => !p)}
+                          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {showNonUrgentExternalActions ? (
+                              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span>
+                              Non-Urgent, Snoozed &amp; Dismissed Actions ({deferredExtCount})
+                            </span>
+                          </span>
+                          <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            {nonUrgentExtActions.length > 0 && (
+                              <span>{nonUrgentExtActions.length} Non-Urgent</span>
+                            )}
+                            {partitionedExternalActions.hiddenActions.length > 0 && (
+                              <span>
+                                {partitionedExternalActions.hiddenActions.length} Snoozed/Dismissed
+                              </span>
+                            )}
+                            <span className="text-[var(--color-brand-text)] font-semibold">
+                              {showNonUrgentExternalActions ? 'Hide' : 'Inspect'}
+                            </span>
+                          </span>
+                        </button>
+                        {showNonUrgentExternalActions && (
+                          <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                            {nonUrgentExtActions.map((item, idx) =>
+                              renderActionRow(item.action, idx, 'ext-nonurgent-act', item.coverage)
+                            )}
+                            {partitionedExternalActions.hiddenActions.map((item, idx) =>
+                              renderActionRow(item.action, idx, 'ext-hidden-act', item.coverage, {
+                                disposition: item.disposition,
+                                key: item.key,
+                              })
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -2933,50 +3139,100 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
           {/* Internal Security Campaigns & Deterministic Findings */}
           {(internalCampaigns.length > 0 || internalFindings.length > 0 || internalActions.length > 0) && (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
-              {internalCampaigns.length > 0 && (
-                <div className="space-y-2.5">
-                  <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
-                    Internal Security Campaigns ({internalCampaigns.length})
-                  </div>
-                  <div className="space-y-2.5">
-                    {internalCampaigns.map((camp, idx) => (
-                      <div
-                        key={`int-camp-${camp.name}-${idx}`}
-                        className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <StatusBadge
-                              label={camp.severity}
-                              variant={severityToBadgeVariant(camp.severity)}
-                            />
-                            {classifyCampaignSurface(camp) === 'crossover' && (
-                              <StatusBadge label="Cross-Surface" variant="accent" />
-                            )}
-                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {camp.name}
-                            </span>
-                            <span className="text-xs font-mono text-slate-500 tabular-nums">
-                              ~{camp.countEstimate} events
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {camp.targetHosts.map((h) => (
-                              <span
-                                key={h}
-                                className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300"
-                              >
-                                {h}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                        <p className="text-xs text-slate-700 dark:text-slate-300">{camp.pattern}</p>
+              {internalCampaigns.length > 0 && (() => {
+                const urgentIntCampaigns = internalCampaigns.filter((c) =>
+                  isUrgentSeverity(c.severity)
+                );
+                const nonUrgentIntCampaigns = internalCampaigns.filter(
+                  (c) => !isUrgentSeverity(c.severity)
+                );
+
+                const renderInternalCampaignCard = (camp: (typeof internalCampaigns)[number], idx: number) => (
+                  <div
+                    key={`int-camp-${camp.name}-${idx}`}
+                    className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge
+                          label={camp.severity}
+                          variant={severityToBadgeVariant(camp.severity)}
+                        />
+                        {classifyCampaignSurface(camp) === 'crossover' && (
+                          <StatusBadge label="Cross-Surface" variant="accent" />
+                        )}
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {camp.name}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500 tabular-nums">
+                          ~{camp.countEstimate} events
+                        </span>
                       </div>
-                    ))}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {camp.targetHosts.map((h) => (
+                          <span
+                            key={h}
+                            className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-300"
+                          >
+                            {h}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-700 dark:text-slate-300">{camp.pattern}</p>
                   </div>
-                </div>
-              )}
+                );
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
+                      Internal Security Campaigns ({urgentIntCampaigns.length} urgent
+                      {nonUrgentIntCampaigns.length > 0
+                        ? ` · ${nonUrgentIntCampaigns.length} non-urgent`
+                        : ''}
+                      )
+                    </div>
+                    {urgentIntCampaigns.length > 0 && (
+                      <div className="space-y-2.5">
+                        {urgentIntCampaigns.map((camp, idx) => renderInternalCampaignCard(camp, idx))}
+                      </div>
+                    )}
+                    {nonUrgentIntCampaigns.length > 0 && (
+                      <div
+                        data-testid="internal-nonurgent-campaigns-zippy"
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          data-testid="internal-nonurgent-campaigns-zippy-toggle"
+                          aria-expanded={showNonUrgentInternalCampaigns}
+                          onClick={() => setShowNonUrgentInternalCampaigns((prev) => !prev)}
+                          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {showNonUrgentInternalCampaigns ? (
+                              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span>Non-Urgent Internal Campaigns ({nonUrgentIntCampaigns.length})</span>
+                          </span>
+                          <span className="text-[11px] font-mono text-[var(--color-brand-text)] font-semibold">
+                            {showNonUrgentInternalCampaigns ? 'Hide' : 'Inspect'}
+                          </span>
+                        </button>
+                        {showNonUrgentInternalCampaigns && (
+                          <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                            {nonUrgentIntCampaigns.map((camp, idx) =>
+                              renderInternalCampaignCard(camp, idx)
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {(internalFindings.length > 0 || internalActions.length > 0) && (() => {
                 const actionableIntList = internalFindings.filter((f) =>
@@ -2985,6 +3241,26 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                 const infoIntList = internalFindings.filter(
                   (f) => !isFindingActionable(f, wafRules)
                 );
+                const resolvedIntCount = infoIntList.filter((f) => {
+                  const d = getFindingDisposition(f);
+                  return d === 'RESOLVED' || d === 'DISMISSED' || d === 'AUTO_SUPPRESSED_FP';
+                }).length;
+                const snoozedIntCount = infoIntList.filter(
+                  (f) => getFindingDisposition(f) === 'SNOOZED'
+                ).length;
+                const nonUrgentIntCount = Math.max(
+                  0,
+                  infoIntList.length - resolvedIntCount - snoozedIntCount
+                );
+                const urgentIntActions = internalActionsState.active.filter((i) =>
+                  isUrgentActionPriority(i.action.priority)
+                );
+                const nonUrgentIntActions = internalActionsState.active.filter(
+                  (i) => !isUrgentActionPriority(i.action.priority)
+                );
+                const deferredIntActionsCount =
+                  nonUrgentIntActions.length + internalActionsState.hidden.length;
+
                 return (
                   <>
                     <div className="flex items-center gap-2">
@@ -3005,44 +3281,103 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                       </div>
                     )}
                     {infoIntList.length > 0 && (
-                      <div className="space-y-2.5">
+                      <div
+                        data-testid="internal-nonurgent-findings-zippy"
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                      >
                         <button
                           type="button"
+                          data-testid="internal-nonurgent-findings-zippy-toggle"
+                          aria-expanded={showInternalInformationalFindings}
                           onClick={() =>
                             setShowInternalInformationalFindings((prev) => !prev)
                           }
-                          className="btn-secondary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
                         >
-                          <span>
-                            {showInternalInformationalFindings ? 'Hide' : 'Show'} Informational &amp; Resolved Internal Telemetry ({infoIntList.length})
+                          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {showInternalInformationalFindings ? (
+                              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span>
+                              Resolved &amp; Non-Urgent Internal Findings ({infoIntList.length})
+                            </span>
+                          </span>
+                          <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            {resolvedIntCount > 0 && <span>{resolvedIntCount} Resolved</span>}
+                            {snoozedIntCount > 0 && <span>{snoozedIntCount} Snoozed</span>}
+                            {nonUrgentIntCount > 0 && <span>{nonUrgentIntCount} Informational</span>}
+                            <span className="text-[var(--color-brand-text)] font-semibold">
+                              {showInternalInformationalFindings ? 'Hide' : 'Inspect'}
+                            </span>
                           </span>
                         </button>
                         {showInternalInformationalFindings && (
-                          <div className="space-y-3">{infoIntList.map(renderFindingRow)}</div>
+                          <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                            {infoIntList.map(renderFindingRow)}
+                          </div>
                         )}
                       </div>
                     )}
-                    {(internalActionsState.active.length > 0 ||
-                      internalActionsState.hidden.length > 0) && (
+                    {(urgentIntActions.length > 0 || deferredIntActionsCount > 0) && (
                       <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
                         <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wider tabular-nums">
-                          Recommended Internal Actions ({internalActionsState.active.length})
+                          Urgent Internal Actions ({urgentIntActions.length})
                         </div>
-                        {internalActionsState.active.map((item, idx) =>
-                          renderActionRow(item.action, idx, 'int-act')
+                        {urgentIntActions.length > 0 ? (
+                          urgentIntActions.map((item, idx) =>
+                            renderActionRow(item.action, idx, 'int-act')
+                          )
+                        ) : (
+                          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                            <span>
+                              0 urgent internal actions. Non-urgent advisories and snoozed/dismissed items are collapsed below.
+                            </span>
+                          </div>
                         )}
-                        {internalActionsState.hidden.length > 0 && (
-                          <div className="space-y-2 pt-1">
+                        {deferredIntActionsCount > 0 && (
+                          <div
+                            data-testid="internal-nonurgent-actions-zippy"
+                            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                          >
                             <button
                               type="button"
-                              onClick={() => setShowHiddenActions((p) => !p)}
-                              className="btn-secondary text-xs whitespace-nowrap flex-shrink-0"
+                              data-testid="internal-nonurgent-actions-zippy-toggle"
+                              aria-expanded={showNonUrgentInternalActions}
+                              onClick={() => setShowNonUrgentInternalActions((p) => !p)}
+                              className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
                             >
-                              {showHiddenActions ? 'Hide' : 'Show'} Snoozed &amp; Permanently Dismissed Actions (
-                              {internalActionsState.hidden.length})
+                              <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                                {showNonUrgentInternalActions ? (
+                                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                                )}
+                                <span>
+                                  Non-Urgent, Snoozed &amp; Dismissed Actions ({deferredIntActionsCount})
+                                </span>
+                              </span>
+                              <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                {nonUrgentIntActions.length > 0 && (
+                                  <span>{nonUrgentIntActions.length} Non-Urgent</span>
+                                )}
+                                {internalActionsState.hidden.length > 0 && (
+                                  <span>
+                                    {internalActionsState.hidden.length} Snoozed/Dismissed
+                                  </span>
+                                )}
+                                <span className="text-[var(--color-brand-text)] font-semibold">
+                                  {showNonUrgentInternalActions ? 'Hide' : 'Inspect'}
+                                </span>
+                              </span>
                             </button>
-                            {showHiddenActions && (
-                              <div className="space-y-2">
+                            {showNonUrgentInternalActions && (
+                              <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                                {nonUrgentIntActions.map((item, idx) =>
+                                  renderActionRow(item.action, idx, 'int-nonurgent-act')
+                                )}
                                 {internalActionsState.hidden.map((item, idx) =>
                                   renderActionRow(item.action, idx, 'int-hidden-act', null, {
                                     disposition: item.disposition,
@@ -3241,122 +3576,179 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
                     absent-stack CMS scanners were cleanly separated from Core Private Intrusion Posture.
                   </span>
                 </div>
-              ) : (
-                <div className="space-y-3">
-                  {publicEdgeSummary.abuseFlags.map((flag, idx) => (
-                    <div
-                      key={`${flag.code}-${flag.actorIp || 'none'}-${idx}`}
-                      className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <StatusBadge
-                            label={flag.severity}
-                            variant={flag.severity === 'SEVERE' ? 'warning' : 'info'}
-                          />
-                          <span className="text-[11px] font-mono text-slate-500">{flag.code}</span>
-                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                            {flag.title}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {onStageWafDefense && flag.actorIp && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onStageWafDefense({
-                                    title: `Parakith Edge Challenge: ${flag.actorIp} (${flag.code})`,
-                                    targetZone: 'parakith.com',
-                                    targetHost: flag.host,
-                                    actionType: 'managed_challenge',
-                                    targetIps: [flag.actorIp!],
-                                    targetAsns: [],
-                                    rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
-                                  })
-                                }
-                                className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                              >
-                                <ShieldAlert className="w-3.5 h-3.5 text-[var(--color-brand-text)]" />
-                                <span>Stage WAF Challenge (60m)</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onStageWafDefense({
-                                    title: `Parakith Edge Block: ${flag.actorIp} (${flag.code})`,
-                                    targetZone: 'parakith.com',
-                                    targetHost: flag.host,
-                                    actionType: 'block',
-                                    targetIps: [flag.actorIp!],
-                                    targetAsns: [],
-                                    rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
-                                  })
-                                }
-                                className="btn-danger text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                              >
-                                <Shield className="w-3.5 h-3.5" />
-                                <span>Stage WAF Block</span>
-                              </button>
-                            </>
-                          )}
-                          {onAskOtto && (
+              ) : (() => {
+                const renderPublicEdgeFlagCard = (
+                  flag: (typeof publicEdgeSummary.abuseFlags)[number],
+                  idx: number
+                ) => (
+                  <div
+                    key={`${flag.code}-${flag.actorIp || 'none'}-${idx}`}
+                    className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <StatusBadge
+                          label={flag.severity}
+                          variant={flag.severity === 'SEVERE' ? 'warning' : 'info'}
+                        />
+                        <span className="text-[11px] font-mono text-slate-500">{flag.code}</span>
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {flag.title}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {onStageWafDefense && flag.actorIp && (
+                          <>
                             <button
                               type="button"
                               onClick={() =>
-                                onAskOtto({
-                                  kind: 'threat_finding',
-                                  entityId: `public-edge-${flag.code}-${flag.actorIp || idx}`,
-                                  originView: 'security',
-                                  title: `Public Edge Advisory: ${flag.title}`,
-                                  severity: flag.severity,
-                                  summary: flag.detail,
-                                  metadata: {
-                                    track: 'PUBLIC_EDGE_PARAKITH',
-                                    code: flag.code,
-                                    host: flag.host,
-                                    actorIp: flag.actorIp,
-                                    actorAsn: flag.actorAsn,
-                                    hitCount: flag.hitCount,
-                                    samplePaths: flag.samplePaths,
-                                  },
-                                  starterPrompts: [
-                                    `Review this isolated parakith.com Public Edge advisory (${flag.code} from ${flag.actorIp || 'actor'}) and recommend the minimal Cloudflare WAF/Rate-Limit rule.`,
-                                  ],
+                                void onStageWafDefense({
+                                  title: `Parakith Edge Challenge: ${flag.actorIp} (${flag.code})`,
+                                  targetZone: 'parakith.com',
+                                  targetHost: flag.host,
+                                  actionType: 'managed_challenge',
+                                  targetIps: [flag.actorIp!],
+                                  targetAsns: [],
+                                  rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
                                 })
                               }
-                              className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                              className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
                             >
-                              <OttoIcon className="w-3.5 h-3.5" />
-                              <span>Ask Otto</span>
+                              <ShieldAlert className="w-3.5 h-3.5 text-[var(--color-brand-text)]" />
+                              <span>Stage WAF Challenge (60m)</span>
                             </button>
-                          )}
-                        </div>
-                      </div>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                        {flag.detail}
-                      </p>
-                      {(flag.samplePaths.length > 0 || flag.sampleRayIds.length > 0) && (
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500">
-                          {flag.samplePaths.slice(0, 4).map((p) => (
-                            <span
-                              key={p}
-                              className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onStageWafDefense({
+                                  title: `Parakith Edge Block: ${flag.actorIp} (${flag.code})`,
+                                  targetZone: 'parakith.com',
+                                  targetHost: flag.host,
+                                  actionType: 'block',
+                                  targetIps: [flag.actorIp!],
+                                  targetAsns: [],
+                                  rcaSummary: `${flag.detail} Staged from isolated Public Edge (Parakith) tab.`,
+                                })
+                              }
+                              className="btn-danger text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
                             >
-                              {p}
-                            </span>
-                          ))}
-                          {flag.sampleRayIds.slice(0, 2).map((rid) => (
-                            <span key={rid} className="text-slate-400">
-                              ray:{rid}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                              <Shield className="w-3.5 h-3.5" />
+                              <span>Stage WAF Block</span>
+                            </button>
+                          </>
+                        )}
+                        {onAskOtto && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onAskOtto({
+                                kind: 'threat_finding',
+                                entityId: `public-edge-${flag.code}-${flag.actorIp || idx}`,
+                                originView: 'security',
+                                title: `Public Edge Advisory: ${flag.title}`,
+                                severity: flag.severity,
+                                summary: flag.detail,
+                                metadata: {
+                                  track: 'PUBLIC_EDGE_PARAKITH',
+                                  code: flag.code,
+                                  host: flag.host,
+                                  actorIp: flag.actorIp,
+                                  actorAsn: flag.actorAsn,
+                                  hitCount: flag.hitCount,
+                                  samplePaths: flag.samplePaths,
+                                },
+                                starterPrompts: [
+                                  `Review this isolated parakith.com Public Edge advisory (${flag.code} from ${flag.actorIp || 'actor'}) and recommend the minimal Cloudflare WAF/Rate-Limit rule.`,
+                                ],
+                              })
+                            }
+                            className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          >
+                            <OttoIcon className="w-3.5 h-3.5" />
+                            <span>Ask Otto</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {flag.detail}
+                    </p>
+                    {(flag.samplePaths.length > 0 || flag.sampleRayIds.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500">
+                        {flag.samplePaths.slice(0, 4).map((p) => (
+                          <span
+                            key={p}
+                            className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                          >
+                            {p}
+                          </span>
+                        ))}
+                        {flag.sampleRayIds.slice(0, 2).map((rid) => (
+                          <span key={rid} className="text-slate-400">
+                            ray:{rid}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+
+                const severeFlags = publicEdgeSummary.abuseFlags.filter((f) =>
+                  isUrgentSeverity(f.severity)
+                );
+                const advisoryFlags = publicEdgeSummary.abuseFlags.filter(
+                  (f) => !isUrgentSeverity(f.severity)
+                );
+
+                return (
+                  <div className="space-y-3">
+                    {severeFlags.length > 0 ? (
+                      <div className="space-y-3">
+                        {severeFlags.map((flag, idx) => renderPublicEdgeFlagCard(flag, idx))}
+                      </div>
+                    ) : (
+                      <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          0 Severe Public Edge Abuse Alerts
+                        </span>
+                      </div>
+                    )}
+
+                    {advisoryFlags.length > 0 && (
+                      <div
+                        data-testid="public-edge-advisories-zippy"
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          data-testid="public-edge-advisories-zippy-toggle"
+                          aria-expanded={showNonUrgentPublicEdgeAdvisories}
+                          onClick={() => setShowNonUrgentPublicEdgeAdvisories((prev) => !prev)}
+                          className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {showNonUrgentPublicEdgeAdvisories ? (
+                              <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span>Non-Urgent Edge Advisories ({advisoryFlags.length})</span>
+                          </span>
+                          <span className="text-[11px] font-mono text-[var(--color-brand-text)] font-semibold">
+                            {showNonUrgentPublicEdgeAdvisories ? 'Hide' : 'Inspect'}
+                          </span>
+                        </button>
+                        {showNonUrgentPublicEdgeAdvisories && (
+                          <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                            {advisoryFlags.map((flag, idx) => renderPublicEdgeFlagCard(flag, idx))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -3412,96 +3804,152 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
               <div className="p-5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
                 No synced Cloudflare Access emails recorded yet. Click &quot;Sync Access Emails Now&quot; or run a 360° Threat Audit.
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                {effectiveQuarantinedEmails.map((q) => {
-                  const grants = parsePolicyGrants(q.policyGrantsJson);
-                  const badgeVariant =
-                    q.status === 'APPROVED'
-                      ? 'success'
-                      : q.status === 'PENDING'
-                      ? 'warning'
-                      : q.status === 'REJECTED'
-                      ? 'danger'
-                      : 'neutral';
-                  const firstPolicyName = grants[0]?.policyName;
-                  return (
-                    <div
-                      key={`quar-row-${q.email}`}
-                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusBadge label={q.status} variant={badgeVariant} />
-                          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                            <CopyableValue value={q.email} label="quarantined email" />
-                          </span>
-                          <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                            First: {formatLocalDateTime(q.firstSeenAt)} • Last: {formatLocalDateTime(q.lastSeenAt)}
-                          </span>
-                        </div>
-                        <PolicyGrantProvenanceChips grants={grants} />
-                        {q.reviewNote && (
-                          <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                            Note: {q.reviewNote}
-                          </div>
-                        )}
-                      </div>
+            ) : (() => {
+              const pendingRows = effectiveQuarantinedEmails.filter((q) => q.status === 'PENDING');
+              const resolvedRows = effectiveQuarantinedEmails.filter((q) => q.status !== 'PENDING');
+              const approvedCount = resolvedRows.filter((q) => q.status === 'APPROVED').length;
+              const rejectedCount = resolvedRows.filter((q) => q.status === 'REJECTED').length;
+              const removedCount = resolvedRows.filter((q) => q.status === 'REMOVED').length;
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {q.status !== 'APPROVED' && q.status !== 'REMOVED' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleApproveQuarantinedEmail(
-                                q.email,
-                                firstPolicyName ? `${firstPolicyName} (wsh Access)` : undefined
-                              )
-                            }
-                            className="btn-primary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Approve &amp; Allow</span>
-                          </button>
-                        )}
-                        {q.status !== 'REJECTED' && q.status !== 'REMOVED' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleRejectQuarantinedEmail(q.email)}
-                            className="btn-danger text-xs whitespace-nowrap flex-shrink-0"
-                          >
-                            {q.status === 'APPROVED' ? 'Revoke / Reject' : 'Reject'}
-                          </button>
-                        )}
-                        {onAskOtto && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onAskOtto({
-                                kind: 'quarantined_email',
-                                entityId: q.email,
-                                originView: 'security',
-                                title: `Quarantined Zero Trust Email: ${q.email}`,
-                                severity: 'MEDIUM',
-                                summary: `Cloudflare Access policy grant status=${q.status}, first seen ${q.firstSeenAt}.`,
-                                metadata: { email: q.email, status: q.status, grants },
-                                starterPrompts: [
-                                  `Audit Zero Trust email ${q.email} and explain its policy provenance and risk posture.`,
-                                ],
-                              })
-                            }
-                            className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                          >
-                            <OttoIcon className="w-3.5 h-3.5" />
-                            <span>Ask Otto</span>
-                          </button>
-                        )}
+              const renderQuarantineRow = (q: QuarantinedAccessEmailRow) => {
+                const grants = parsePolicyGrants(q.policyGrantsJson);
+                const badgeVariant =
+                  q.status === 'APPROVED'
+                    ? 'success'
+                    : q.status === 'PENDING'
+                    ? 'warning'
+                    : q.status === 'REJECTED'
+                    ? 'danger'
+                    : 'neutral';
+                const firstPolicyName = grants[0]?.policyName;
+                return (
+                  <div
+                    key={`quar-row-${q.email}`}
+                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge label={q.status} variant={badgeVariant} />
+                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          <CopyableValue value={q.email} label="quarantined email" />
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                          First: {formatLocalDateTime(q.firstSeenAt)} • Last: {formatLocalDateTime(q.lastSeenAt)}
+                        </span>
                       </div>
+                      <PolicyGrantProvenanceChips grants={grants} />
+                      {q.reviewNote && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                          Note: {q.reviewNote}
+                        </div>
+                      )}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {q.status !== 'APPROVED' && q.status !== 'REMOVED' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleApproveQuarantinedEmail(
+                              q.email,
+                              firstPolicyName ? `${firstPolicyName} (wsh Access)` : undefined
+                            )
+                          }
+                          className="btn-primary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Approve &amp; Allow</span>
+                        </button>
+                      )}
+                      {q.status !== 'REJECTED' && q.status !== 'REMOVED' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRejectQuarantinedEmail(q.email)}
+                          className="btn-danger text-xs whitespace-nowrap flex-shrink-0"
+                        >
+                          {q.status === 'APPROVED' ? 'Revoke / Reject' : 'Reject'}
+                        </button>
+                      )}
+                      {onAskOtto && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAskOtto({
+                              kind: 'quarantined_email',
+                              entityId: q.email,
+                              originView: 'security',
+                              title: `Quarantined Zero Trust Email: ${q.email}`,
+                              severity: 'MEDIUM',
+                              summary: `Cloudflare Access policy grant status=${q.status}, first seen ${q.firstSeenAt}.`,
+                              metadata: { email: q.email, status: q.status, grants },
+                              starterPrompts: [
+                                `Audit Zero Trust email ${q.email} and explain its policy provenance and risk posture.`,
+                              ],
+                            })
+                          }
+                          className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                        >
+                          <OttoIcon className="w-3.5 h-3.5" />
+                          <span>Ask Otto</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              };
+
+              return (
+                <div className="space-y-3">
+                  {pendingRows.length > 0 ? (
+                    <div className="space-y-2.5">{pendingRows.map(renderQuarantineRow)}</div>
+                  ) : (
+                    <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-emerald-500/30 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        0 Emails Pending Quarantine Approval
+                      </span>
+                    </div>
+                  )}
+
+                  {resolvedRows.length > 0 && (
+                    <div
+                      data-testid="allowlist-resolved-quarantine-zippy"
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        data-testid="allowlist-resolved-quarantine-zippy-toggle"
+                        aria-expanded={showResolvedQuarantinedEmails}
+                        onClick={() => setShowResolvedQuarantinedEmails((prev) => !prev)}
+                        className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                          {showResolvedQuarantinedEmails ? (
+                            <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                          )}
+                          <span>Resolved &amp; Reviewed Access Emails ({resolvedRows.length})</span>
+                        </span>
+                        <span className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          {approvedCount > 0 && <span>{approvedCount} Approved</span>}
+                          {rejectedCount > 0 && <span>{rejectedCount} Rejected</span>}
+                          {removedCount > 0 && <span>{removedCount} Removed</span>}
+                          <span className="text-[var(--color-brand-text)] font-semibold">
+                            {showResolvedQuarantinedEmails ? 'Hide' : 'Inspect'}
+                          </span>
+                        </span>
+                      </button>
+                      {showResolvedQuarantinedEmails && (
+                        <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                          {resolvedRows.map(renderQuarantineRow)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Card 2: Attached wsh.panoramadr.com Cloudflare Access Policies */}
@@ -3519,53 +3967,97 @@ export const ThreatIntelView: React.FC<ThreatIntelViewProps> = ({
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
                 No attached policy snapshot recorded yet. Click &quot;Sync Access Emails Now&quot; to inspect live policies.
               </div>
-            ) : (
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-                {effectiveAttachedPolicies.map((pol) => (
-                  <div
-                    key={`${pol.appUid}-${pol.policyId}`}
-                    className={`p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border space-y-2 text-xs ${
-                      pol.broadRules.length > 0
-                        ? 'border-rose-500/60'
-                        : 'border-slate-200 dark:border-slate-800'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-bold text-slate-900 dark:text-slate-100">
-                          {pol.policyName}
-                        </span>
-                        <StatusBadge label={`#${pol.precedence}`} variant="neutral" />
-                        <StatusBadge
-                          label={pol.decision.toUpperCase()}
-                          variant={pol.decision === 'allow' ? 'info' : 'warning'}
-                        />
-                        <StatusBadge
-                          label={pol.reusable ? 'Reusable' : 'App-Local'}
-                          variant="accent"
-                        />
-                        {pol.broadRules.length > 0 && (
-                          <StatusBadge
-                            label={`BROAD RULE: ${pol.broadRules.join(', ')}`}
-                            variant="danger"
-                          />
-                        )}
-                      </div>
-                      <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
-                        {pol.emailCount} email{pol.emailCount === 1 ? '' : 's'}
-                      </span>
-                    </div>
+            ) : (() => {
+              const broadPolicies = effectiveAttachedPolicies.filter((p) => p.broadRules.length > 0);
+              const scopedPolicies = effectiveAttachedPolicies.filter((p) => p.broadRules.length === 0);
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                      <span>App: {pol.appDomain}</span>
-                      {pol.sessionDuration && <span>Session: {pol.sessionDuration}</span>}
-                      {pol.policyCreatedAt && <span>Created: {pol.policyCreatedAt.slice(0, 10)}</span>}
-                      {pol.policyUpdatedAt && <span>Updated: {pol.policyUpdatedAt.slice(0, 10)}</span>}
+              const renderPolicyCard = (pol: CfAttachedAccessPolicyDto) => (
+                <div
+                  key={`${pol.appUid}-${pol.policyId}`}
+                  className={`p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border space-y-2 text-xs ${
+                    pol.broadRules.length > 0
+                      ? 'border-rose-500/60'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-slate-900 dark:text-slate-100">
+                        {pol.policyName}
+                      </span>
+                      <StatusBadge label={`#${pol.precedence}`} variant="neutral" />
+                      <StatusBadge
+                        label={pol.decision.toUpperCase()}
+                        variant={pol.decision === 'allow' ? 'info' : 'warning'}
+                      />
+                      <StatusBadge
+                        label={pol.reusable ? 'Reusable' : 'App-Local'}
+                        variant="accent"
+                      />
+                      {pol.broadRules.length > 0 && (
+                        <StatusBadge
+                          label={`BROAD RULE: ${pol.broadRules.join(', ')}`}
+                          variant="danger"
+                        />
+                      )}
                     </div>
+                    <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                      {pol.emailCount} email{pol.emailCount === 1 ? '' : 's'}
+                    </span>
                   </div>
-                ))}
-              </div>
-            )}
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                    <span>App: {pol.appDomain}</span>
+                    {pol.sessionDuration && <span>Session: {pol.sessionDuration}</span>}
+                    {pol.policyCreatedAt && <span>Created: {pol.policyCreatedAt.slice(0, 10)}</span>}
+                    {pol.policyUpdatedAt && <span>Updated: {pol.policyUpdatedAt.slice(0, 10)}</span>}
+                  </div>
+                </div>
+              );
+
+              return (
+                <div className="space-y-3">
+                  {broadPolicies.length > 0 && (
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                      {broadPolicies.map(renderPolicyCard)}
+                    </div>
+                  )}
+                  {scopedPolicies.length > 0 && (
+                    <div
+                      data-testid="allowlist-scoped-policies-zippy"
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        data-testid="allowlist-scoped-policies-zippy-toggle"
+                        aria-expanded={showScopedAccessPolicies}
+                        onClick={() => setShowScopedAccessPolicies((prev) => !prev)}
+                        className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                          {showScopedAccessPolicies ? (
+                            <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
+                          )}
+                          <span>
+                            Verified Scoped Access Policies ({scopedPolicies.length} · 0 Broad Rules)
+                          </span>
+                        </span>
+                        <span className="text-[11px] font-mono text-[var(--color-brand-text)] font-semibold">
+                          {showScopedAccessPolicies ? 'Hide' : 'Inspect'}
+                        </span>
+                      </button>
+                      {showScopedAccessPolicies && (
+                        <div className="p-3.5 pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 xl:grid-cols-2 gap-3">
+                          {scopedPolicies.map(renderPolicyCard)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Cross-Surface Allowlist Rules Manager */}

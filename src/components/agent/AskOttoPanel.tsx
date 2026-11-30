@@ -119,6 +119,9 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
   const shouldAutoScrollChatRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastConsumedSeedNonceRef = useRef<number>(0);
+  const activeThreadIdRef = useRef<string | null>(null);
+  const skipNextLoadForThreadRef = useRef<string | null>(null);
+  activeThreadIdRef.current = activeThreadId;
 
   const loadThreadsAndPrompts = useCallback(async () => {
     try {
@@ -126,11 +129,16 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
         invoke<OttoChatThreadRow[]>('get_otto_chat_threads', { limit: 50 }),
         invoke<OttoSavedPromptRow[]>('get_otto_saved_prompts'),
       ]);
-      setThreads(Array.isArray(tList) ? tList : []);
+      const incoming = Array.isArray(tList) ? tList : [];
+      setThreads((prev) => {
+        const currentId = activeThreadIdRef.current;
+        if (!currentId || incoming.some((t) => t.id === currentId)) {
+          return incoming;
+        }
+        const activeRow = prev.find((t) => t.id === currentId);
+        return activeRow ? [activeRow, ...incoming] : incoming;
+      });
       setSavedPrompts(Array.isArray(pList) ? pList : []);
-      if (Array.isArray(tList) && tList.length > 0) {
-        setActiveThreadId((prev) => (prev && tList.some((t) => t.id === prev) ? prev : tList[0].id));
-      }
     } catch (err) {
       console.warn('[AskOtto] Failed to load threads/prompts:', err);
     }
@@ -139,6 +147,7 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
   const loadMessages = useCallback(async (threadId: string) => {
     try {
       const list = await invoke<OttoChatMessageRow[]>('get_otto_chat_messages', { threadId });
+      if (activeThreadIdRef.current !== threadId) return;
       setMessages(Array.isArray(list) ? list : []);
     } catch (err) {
       console.warn('[AskOtto] Failed to load messages:', err);
@@ -151,6 +160,10 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
 
   useEffect(() => {
     if (activeThreadId) {
+      if (skipNextLoadForThreadRef.current === activeThreadId) {
+        skipNextLoadForThreadRef.current = null;
+        return;
+      }
       void loadMessages(activeThreadId);
     } else {
       setMessages([]);
@@ -227,24 +240,13 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
       .slice(0, 6);
   }, [apps, mentionQuery]);
 
-  const handleCreateNewThread = async () => {
-    try {
-      const created = await invoke<OttoChatThreadRow>('create_otto_chat_thread', {
-        input: {
-          title: `SRE Session ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-          contextSeedJson: null,
-          originView: 'agent',
-          originEntityId: null,
-        },
-      });
-      setThreads((prev) => [created, ...prev]);
-      setActiveThreadId(created.id);
-      setMessages([]);
-      setChatError(null);
-      setTimeout(() => textareaRef.current?.focus({ preventScroll: true }), 50);
-    } catch (err) {
-      setChatError(String(err));
-    }
+  const handleCreateNewThread = () => {
+    setActiveThreadId(null);
+    setMessages([]);
+    setDraft('');
+    setChatError(null);
+    setMentionQuery(null);
+    setTimeout(() => textareaRef.current?.focus({ preventScroll: true }), 50);
   };
 
   const handleDeleteThread = async (threadId: string) => {
@@ -253,7 +255,8 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
       setThreads((prev) => {
         const next = prev.filter((t) => t.id !== threadId);
         if (activeThreadId === threadId) {
-          setActiveThreadId(next[0]?.id ?? null);
+          setActiveThreadId(null);
+          setMessages([]);
         }
         return next;
       });
@@ -280,6 +283,7 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
           },
         });
         setThreads((prev) => [created, ...prev]);
+        skipNextLoadForThreadRef.current = created.id;
         setActiveThreadId(created.id);
         targetThreadId = created.id;
       } catch (err) {
@@ -367,7 +371,7 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
             </h2>
             <button
               type="button"
-              onClick={() => void handleCreateNewThread()}
+              onClick={handleCreateNewThread}
               className="btn-primary text-xs px-2.5 py-1 min-h-[34px] flex items-center gap-1 whitespace-nowrap flex-shrink-0"
             >
               <MessageSquarePlus className="w-3.5 h-3.5" />
@@ -570,7 +574,7 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
           className="flex-1 overflow-y-auto p-4 space-y-4 min-h-[340px] max-h-[540px]"
         >
           {messages.length === 0 ? (
-            <div className="py-6 space-y-4">
+            <div data-testid="ask-otto-empty-session" className="py-6 space-y-4">
               <div className="flex flex-col items-center text-center max-w-lg mx-auto space-y-2">
                 <OttoIcon className="w-14 h-14" state={runtimeState} />
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">

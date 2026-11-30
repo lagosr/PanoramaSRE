@@ -559,4 +559,299 @@ describe('High-threat triage visibility and direct HUD drill-down', () => {
     expect(externalCard).not.toContain('lg:flex-row');
     expect(externalCard).not.toContain('flex-wrap items-center gap-2 shrink-0');
   });
+
+  it('collapses resolved, mitigated, and non-urgent items behind default-closed zippies across all Threat & Zero Trust tabs', () => {
+    const run = makeRun();
+    run.geminiBriefJson = JSON.stringify({
+      overallSeverity: 'HIGH',
+      intrusionVerdict: 'SUSPECTED_INTRUSION',
+      executiveSummary: 'Urgent origin breach requires review; routine scanners mitigated.',
+      zeroTrustAssessment: 'Hidden background Zero Trust essay even on active run.',
+      internalNetworkAssessment: 'Hidden background Internal LAN essay even on active run.',
+      attackCampaigns: [
+        {
+          name: 'Urgent External Exploit Burst',
+          severity: 'HIGH',
+          sourceLayers: ['CLOUDFLARE'],
+          countEstimate: 42,
+          pattern: 'Direct API auth exploit attempts.',
+          targetHosts: ['wsh.panoramadr.com'],
+          sampleRayIds: ['ray-high-1'],
+        },
+        {
+          name: 'Routine Low-Priority External Scanner',
+          severity: 'LOW',
+          sourceLayers: ['CLOUDFLARE'],
+          countEstimate: 12,
+          pattern: 'Generic bot crawl.',
+          targetHosts: ['parakith.com'],
+          sampleRayIds: ['ray-low-1'],
+        },
+        {
+          name: 'Routine Low-Priority Internal Broadcast',
+          severity: 'LOW',
+          sourceLayers: ['UNIFI'],
+          countEstimate: 8,
+          pattern: 'Benign mDNS chatter.',
+          targetHosts: ['wsh'],
+          sampleRayIds: [],
+        },
+      ],
+      recommendedActions: [
+        {
+          priority: 'IMMEDIATE',
+          surface: 'CLOUDFLARE_WAF',
+          action: 'Challenge urgent external exploit source',
+          rationale: 'Active high-severity probing.',
+        },
+        {
+          priority: 'MONITOR',
+          surface: 'CLOUDFLARE_WAF',
+          action: 'Keep monitoring low external bot noise',
+          rationale: 'Routine background scan.',
+        },
+        {
+          priority: 'SOON',
+          surface: 'INTERNAL_UNIFI',
+          action: 'Audit unexpected internal SSH attempt',
+          rationale: 'Unrecognized LAN source.',
+        },
+        {
+          priority: 'LONG_TERM',
+          surface: 'INTERNAL_UNIFI',
+          action: 'Periodic quarterly VLAN documentation review',
+          rationale: 'Non-urgent hygiene task.',
+        },
+      ],
+    });
+    run.publicEdgeSummaryJson = JSON.stringify({
+      capturedAt: '2026-11-29T12:00:00Z',
+      overallStatus: 'SEVERE_ABUSE',
+      hostnames: ['www.parakith.com'],
+      totalRequests: 400,
+      normalPublicRequests: 320,
+      droppedBotNoiseRequests: 60,
+      droppedBotNoiseActors: 3,
+      optInPostCount: 20,
+      optIn400Count: 20,
+      optIn5xxCount: 0,
+      healthSigned200Count: 40,
+      healthUnauth404Count: 2,
+      injectionAttemptCount: 0,
+      abuseFlags: [
+        {
+          code: 'PARAKITH_D1_OPTIN_FLOOD',
+          severity: 'SEVERE',
+          title: 'Severe Parakith Opt-In Flood',
+          detail: '20 abusive POST requests.',
+          actorIp: '203.0.113.88',
+          host: 'www.parakith.com',
+          hitCount: 20,
+          samplePaths: ['POST /api/opt-in'],
+          sampleRayIds: ['ray-sev-1'],
+        },
+        {
+          code: 'PARAKITH_HEALTH_UNAUTH_PROBE',
+          severity: 'ADVISORY',
+          title: 'Low-Priority Unauth Health Probe',
+          detail: 'Stealth 404 served safely.',
+          actorIp: '203.0.113.19',
+          host: 'www.parakith.com',
+          hitCount: 2,
+          samplePaths: ['/api/health'],
+          sampleRayIds: ['ray-adv-2'],
+        },
+      ],
+      topAbuseActors: [],
+    });
+
+    const parsedZt = JSON.parse(run.zeroTrustSummaryJson || '{}');
+    parsedZt.attachedAccessPolicies = [
+      {
+        appUid: 'app-wsh',
+        appName: 'WSH',
+        appDomain: 'wsh.panoramadr.com',
+        policyId: 'pol-broad',
+        policyName: 'Overbroad Wildcard Policy',
+        decision: 'allow',
+        precedence: 1,
+        reusable: false,
+        sessionDuration: '24h',
+        emailCount: 0,
+        emails: [],
+        broadRules: ['everyone'],
+      },
+      {
+        appUid: 'app-wsh',
+        appName: 'WSH',
+        appDomain: 'wsh.panoramadr.com',
+        policyId: 'pol-scoped',
+        policyName: 'Clean Scoped Family Policy',
+        decision: 'allow',
+        precedence: 2,
+        reusable: true,
+        sessionDuration: '730h',
+        emailCount: 2,
+        emails: ['approved@example.com'],
+        broadRules: [],
+      },
+    ];
+    run.zeroTrustSummaryJson = JSON.stringify(parsedZt);
+
+    const findings: ThreatFindingRow[] = [
+      makeHighFinding(),
+      {
+        ...makeHighFinding(),
+        id: 'f-ext-resolved',
+        title: 'Already Resolved External Finding',
+        disposition: 'RESOLVED',
+      },
+      {
+        ...makeHighFinding(),
+        id: 'f-int-active',
+        sourceLayer: 'UNIFI',
+        ruleId: 'UNIFI_ROGUE_LAN_CLIENT',
+        severity: 'HIGH',
+        title: 'Active Urgent Rogue LAN Device',
+        disposition: 'ACTIVE',
+      },
+      {
+        ...makeHighFinding(),
+        id: 'f-int-resolved',
+        sourceLayer: 'UNIFI',
+        ruleId: 'UNIFI_INFO_EVENT',
+        severity: 'LOW',
+        title: 'Resolved Low Internal Telemetry',
+        disposition: 'RESOLVED',
+      },
+    ];
+
+    const detail: ThreatRunDetailDto = { run, findings };
+
+    // 1. Triage & Brief: domain essays & non-urgent advisories collapsed even when active threats exist
+    const overviewHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={detail}
+        runs={[run]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="overview"
+      />
+    );
+    expect(overviewHtml).toContain('data-testid="toggle-domain-assessments"');
+    expect(overviewHtml).not.toContain('Hidden background Zero Trust essay even on active run.');
+    expect(overviewHtml).toContain('Challenge urgent external exploit source');
+    expect(overviewHtml).not.toContain('Keep monitoring low external bot noise');
+
+    // 2. External tab: urgent finding/campaign/action visible; resolved/low items behind collapsed zippies
+    const externalHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={detail}
+        runs={[run]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="external"
+      />
+    );
+    expect(externalHtml).toContain('Untrusted Origin Response on Strict Private Route');
+    expect(externalHtml).toContain('data-testid="external-nonurgent-findings-zippy"');
+    expect(externalHtml).not.toContain('Already Resolved External Finding');
+    expect(externalHtml).toContain('Urgent External Exploit Burst');
+    expect(externalHtml).toContain('data-testid="external-nonurgent-campaigns-zippy"');
+    expect(externalHtml).not.toContain('Routine Low-Priority External Scanner');
+    expect(externalHtml).toContain('Challenge urgent external exploit source');
+    expect(externalHtml).toContain('data-testid="external-nonurgent-actions-zippy"');
+    expect(externalHtml).not.toContain('Keep monitoring low external bot noise');
+
+    // 3. Internal tab: urgent finding/action visible; low campaign, resolved finding & long-term action collapsed
+    const internalHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={detail}
+        runs={[run]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="internal"
+      />
+    );
+    expect(internalHtml).toContain('Active Urgent Rogue LAN Device');
+    expect(internalHtml).toContain('data-testid="internal-nonurgent-findings-zippy"');
+    expect(internalHtml).not.toContain('Resolved Low Internal Telemetry');
+    expect(internalHtml).toContain('data-testid="internal-nonurgent-campaigns-zippy"');
+    expect(internalHtml).not.toContain('Routine Low-Priority Internal Broadcast');
+    expect(internalHtml).toContain('Audit unexpected internal SSH attempt');
+    expect(internalHtml).toContain('data-testid="internal-nonurgent-actions-zippy"');
+    expect(internalHtml).not.toContain('Periodic quarterly VLAN documentation review');
+
+    // 4. Public Edge tab: SEVERE abuse visible; ADVISORY collapsed behind zippy
+    const publicEdgeHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={detail}
+        runs={[run]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="public_edge"
+      />
+    );
+    expect(publicEdgeHtml).toContain('Severe Parakith Opt-In Flood');
+    expect(publicEdgeHtml).toContain('data-testid="public-edge-advisories-zippy"');
+    expect(publicEdgeHtml).not.toContain('Low-Priority Unauth Health Probe');
+
+    // 5. Allowlist tab: PENDING email & broad-rule policy visible; APPROVED email & clean scoped policy collapsed
+    const allowlistHtml = renderToStaticMarkup(
+      <ThreatIntelView
+        latestDetail={detail}
+        runs={[run]}
+        settings={null}
+        isRunningAudit={false}
+        onRunAuditNow={vi.fn()}
+        onEscalateRunToCarbon={vi.fn()}
+        onSelectRunId={vi.fn()}
+        onRefreshAll={vi.fn()}
+        onNavigateToSettings={vi.fn()}
+        initialSubView="allowlist"
+        quarantinedAccessEmails={[
+          {
+            email: 'pending-user@example.com',
+            status: 'PENDING',
+            policyGrantsJson: '[]',
+            firstSeenAt: '2026-11-29T10:00:00Z',
+            lastSeenAt: '2026-11-29T10:00:00Z',
+          },
+          {
+            email: 'already-approved@example.com',
+            status: 'APPROVED',
+            policyGrantsJson: '[]',
+            firstSeenAt: '2026-11-20T10:00:00Z',
+            lastSeenAt: '2026-11-29T10:00:00Z',
+          },
+        ]}
+      />
+    );
+    expect(allowlistHtml).toContain('pending-user@example.com');
+    expect(allowlistHtml).toContain('data-testid="allowlist-resolved-quarantine-zippy"');
+    expect(allowlistHtml).not.toContain('already-approved@example.com');
+    expect(allowlistHtml).toContain('Overbroad Wildcard Policy');
+    expect(allowlistHtml).toContain('data-testid="allowlist-scoped-policies-zippy"');
+    expect(allowlistHtml).not.toContain('Clean Scoped Family Policy');
+  });
 });

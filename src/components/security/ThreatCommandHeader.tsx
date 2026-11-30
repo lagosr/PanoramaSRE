@@ -141,7 +141,7 @@ export const ThreatCommandHeader: React.FC<ThreatCommandHeaderProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <div className="w-36">
+          <div className="min-w-[152px] w-40">
             <CustomSelect
               value={lookbackHours}
               onChange={onChangeLookbackHours}

@@ -171,8 +171,18 @@ describe('Otto Phase 3 — Dual-Perimeter Defense & Ask Otto Entry Points', () =
     expect(html).toContain('(ip.src in {192.0.2.99})');
     expect(html).toContain('Revert Rule Now');
     expect(html).toContain('Suspected Detection Bug');
-    expect(html).toContain('185.220.101.4');
     expect(html).toContain('Stage Safe RFC 5737 Test Lease');
+
+    // Time-window dropdown must have sufficient width so "15m window" / "60m window" never truncates
+    expect(html).toContain('min-w-[152px] w-40');
+    expect(html).not.toContain('class="w-28"');
+
+    // Dropped Noise Audit Trail defaults to a collapsed zippy (hides sampled noise rows until opened)
+    expect(html).toContain('data-testid="defense-dropped-noise-zippy"');
+    expect(html).toContain('data-testid="defense-dropped-noise-zippy-toggle"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('Dropped Noise Audit Trail — Last 24h (1 Sampled Actor)');
+    expect(html).not.toContain('185.220.101.4');
   });
 
   it('renders Defense Plans & Leases tab inside OttoAgentView cleanly', () => {
