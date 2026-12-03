@@ -637,4 +637,22 @@ describe('PanoramaSRE MCP Server & Zero-Trust Named Pipe Client', () => {
     })) as { result: { prompts: Array<{ name: string }> } };
     expect(promptList.result.prompts.map((p) => p.name)).toContain('otto_handoff');
   });
+
+  it('exposes cleanCache boolean option on sre_dev_start and sre_dev_restart tools', () => {
+    const tools = getAllRegisteredTools();
+    const startTool = tools.find((t) => t.name === 'sre_dev_start');
+    const restartTool = tools.find((t) => t.name === 'sre_dev_restart');
+
+    expect(startTool?.inputSchema.properties).toHaveProperty('cleanCache');
+    expect(startTool?.inputSchema.properties.cleanCache).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+
+    expect(restartTool?.inputSchema.properties).toHaveProperty('cleanCache');
+    expect(restartTool?.inputSchema.properties.cleanCache).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+  });
 });

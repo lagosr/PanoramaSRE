@@ -10,7 +10,7 @@ interface LocalDevViewProps {
   onStart: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
   onStartAuthAndApp: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
   onStop: (appId: string, port?: number) => void;
-  onRestart: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
+  onRestart: (appId: string, workspacePath: string, devCommand: string, port?: number, cleanCache?: boolean) => void;
   onStartAll: () => void;
   onStopAll: () => void;
   onOpenInBottomConsole?: (tabId?: string) => void;

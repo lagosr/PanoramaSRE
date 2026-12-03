@@ -2096,6 +2096,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let unlistenAction: (() => void) | undefined;
     let unlistenAlert: (() => void) | undefined;
+    let unlistenHmrLoop: (() => void) | undefined;
 
     listen<{ action: string; slug: string; message: string }>('sre://agent-action', (event) => {
       const msg = event.payload?.message || `AI Agent executed ${event.payload?.action || 'action'}`;
@@ -2123,9 +2124,22 @@ export const App: React.FC = () => {
       unlistenAlert = unsub;
     });
 
+    listen<{ appId: string; port?: number; compileCount: number; windowSecs: number; message: string }>(
+      'sre://hmr-loop-detected',
+      (event) => {
+        const msg =
+          event.payload?.message ||
+          `Detected rapid HMR recompile loop in ${event.payload?.appId || 'Next.js app'} — run Clean Restart`;
+        showActionFeedback(msg, 'error', 9000);
+      }
+    ).then((unsub) => {
+      unlistenHmrLoop = unsub;
+    });
+
     return () => {
       if (unlistenAction) unlistenAction();
       if (unlistenAlert) unlistenAlert();
+      if (unlistenHmrLoop) unlistenHmrLoop();
     };
   }, [showActionFeedback, refreshDevServers, refreshMcpStatus, syncFullTelemetry]);
 
@@ -2360,9 +2374,20 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRestartDevServer = async (appId: string, workspacePath: string, devCommand: string, port?: number) => {
+  const handleRestartDevServer = async (
+    appId: string,
+    workspacePath: string,
+    devCommand: string,
+    port?: number,
+    cleanCache = false
+  ) => {
     try {
-      showActionFeedback(`Restarting ${appId}...`, 'pending');
+      showActionFeedback(
+        cleanCache
+          ? `Clean-restarting ${appId} (purging .next/dev)...`
+          : `Restarting ${appId}...`,
+        'pending'
+      );
       await invoke('stop_dev_server', { appId, port });
       setTimeout(async () => {
         try {
@@ -2371,8 +2396,15 @@ export const App: React.FC = () => {
             workspacePath,
             devCommand,
             port,
+            cleanCache,
           });
-          showActionFeedback(`Dev server ${appId} restarted`, 'success', 3000);
+          showActionFeedback(
+            cleanCache
+              ? `Dev server ${appId} clean-restarted`
+              : `Dev server ${appId} restarted`,
+            'success',
+            3000
+          );
           refreshDevServers();
         } catch (startErr) {
           console.error('Failed to start during restart:', startErr);

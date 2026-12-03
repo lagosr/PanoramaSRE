@@ -771,6 +771,11 @@ pub async fn process_ipc_message(
                 Err(e) => return IpcResponse::err(&req.id, "INVALID_SLUG", e),
             };
             let with_auth_param = req.params.get("withAuth").and_then(|v| v.as_bool());
+            let clean_cache = req
+                .params
+                .get("cleanCache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let apps = match discover_suite_apps_internal(sre_db, None) {
                 Ok(a) => a,
@@ -796,7 +801,7 @@ pub async fn process_ipc_message(
                         Ok(c) => c,
                         Err(e) => return IpcResponse::err(&req.id, "UNSAFE_DEV_COMMAND", e),
                     };
-                    if let Ok(pid) = dev_supervisor.start_app_internal(
+                    if let Ok(pid) = dev_supervisor.start_app_internal_with_options(
                         app_handle.as_ref(),
                         sre_db,
                         &app_id,
@@ -804,6 +809,7 @@ pub async fn process_ipc_message(
                         Some(&clean_cmd),
                         Some(auth_app.manifest.port),
                         "mcp",
+                        clean_cache,
                     ) {
                         started_results.push(json!({
                             "slug": auth_app.manifest.slug,
@@ -833,7 +839,7 @@ pub async fn process_ipc_message(
                         Ok(c) => c,
                         Err(e) => return IpcResponse::err(&req.id, "UNSAFE_DEV_COMMAND", e),
                     };
-                    if let Ok(pid) = dev_supervisor.start_app_internal(
+                    if let Ok(pid) = dev_supervisor.start_app_internal_with_options(
                         app_handle.as_ref(),
                         sre_db,
                         &app_id,
@@ -841,6 +847,7 @@ pub async fn process_ipc_message(
                         Some(&clean_cmd),
                         Some(app.manifest.port),
                         "mcp",
+                        clean_cache,
                     ) {
                         started_results.push(json!({
                             "slug": app.manifest.slug,
@@ -929,7 +936,7 @@ pub async fn process_ipc_message(
                     Err(e) => return IpcResponse::err(&req.id, "UNSAFE_DEV_COMMAND", e),
                 };
 
-                match dev_supervisor.start_app_internal(
+                match dev_supervisor.start_app_internal_with_options(
                     app_handle.as_ref(),
                     sre_db,
                     &app_id,
@@ -937,6 +944,7 @@ pub async fn process_ipc_message(
                     Some(&clean_cmd),
                     Some(target_app.manifest.port),
                     "mcp",
+                    clean_cache,
                 ) {
                     Ok(pid) => {
                         started_results.push(json!({
@@ -1111,6 +1119,11 @@ pub async fn process_ipc_message(
                 .clone()
                 .unwrap_or_else(|| target_app.manifest.slug.clone());
             let requested_mode = req.params.get("mode").and_then(|v| v.as_str()).unwrap_or("dev");
+            let clean_cache = req
+                .params
+                .get("cleanCache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let raw_cmd = if requested_mode == "preview" {
                 target_app
                     .manifest
@@ -1139,7 +1152,7 @@ pub async fn process_ipc_message(
             );
             tokio::time::sleep(Duration::from_millis(600)).await;
 
-            match dev_supervisor.start_app_internal(
+            match dev_supervisor.start_app_internal_with_options(
                 app_handle.as_ref(),
                 sre_db,
                 &app_id,
@@ -1147,14 +1160,20 @@ pub async fn process_ipc_message(
                 Some(&clean_cmd),
                 Some(target_app.manifest.port),
                 "mcp",
+                clean_cache,
             ) {
                 Ok(pid) => {
                     if let Ok(guard) = sre_db.lock() {
                         let _ = guard.log_action(
                             "AGENT_IPC",
                             "INFO",
-                            &format!("Agent restarted dev server '{}' (pid={})", slug, pid),
-                            Some(&format!("caller_pid={}", attestation.pid)),
+                            &format!(
+                                "Agent {}restarted dev server '{}' (pid={})",
+                                if clean_cache { "clean-" } else { "" },
+                                slug,
+                                pid
+                            ),
+                            Some(&format!("caller_pid={}, clean_cache={}", attestation.pid, clean_cache)),
                         );
                     }
                     record_telemetry_action("dev.restart", Some(&slug), true, Some(&format!("Restarted {}", slug)));
@@ -1165,7 +1184,12 @@ pub async fn process_ipc_message(
                         json!({
                             "action": "restart",
                             "slug": slug,
-                            "message": format!("AI Agent restarted dev server ({})", slug),
+                            "cleanCache": clean_cache,
+                            "message": format!(
+                                "AI Agent {}restarted dev server ({})",
+                                if clean_cache { "clean-" } else { "" },
+                                slug
+                            ),
                         }),
                     );
                     IpcResponse::success(
@@ -1175,6 +1199,7 @@ pub async fn process_ipc_message(
                             "appId": app_id,
                             "pid": pid,
                             "port": target_app.manifest.port,
+                            "cleanCache": clean_cache,
                             "managedApps": dev_supervisor.managed_app_ids(),
                         }),
                     )

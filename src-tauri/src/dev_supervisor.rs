@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,6 +277,189 @@ impl DevSupervisor {
 }
 
 const BOOT_CAPTURE_MAX_LINES: usize = 400;
+const NEXT_CACHE_FINGERPRINT_FILE: &str = ".sre-cache-fingerprint";
+const HMR_LOOP_WINDOW_SECS: u64 = 5;
+const HMR_LOOP_THRESHOLD: usize = 15;
+const HMR_LOOP_COOLDOWN_SECS: u64 = 30;
+
+const NEXT_FINGERPRINT_INPUTS: [&str; 6] = [
+    "next.config.ts",
+    "next.config.mjs",
+    "next.config.js",
+    "package-lock.json",
+    "node_modules/next/package.json",
+    "node_modules/@lagosr/panorama-ui-kit/package.json",
+];
+
+/// Returns true when a workspace contains a Next.js configuration file.
+pub fn is_nextjs_workspace(workspace: &Path) -> bool {
+    ["next.config.ts", "next.config.mjs", "next.config.js"]
+        .iter()
+        .any(|name| workspace.join(name).exists())
+}
+
+/// Computes a SHA-256 fingerprint across dependency lockfiles, Next.js config, and suite UI packages.
+pub fn compute_nextjs_cache_fingerprint(workspace: &Path) -> String {
+    let mut hasher = Sha256::new();
+    for rel in NEXT_FINGERPRINT_INPUTS {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        match std::fs::read(workspace.join(rel)) {
+            Ok(bytes) => {
+                hasher.update(bytes.len().to_le_bytes());
+                hasher.update(&bytes);
+            }
+            Err(_) => {
+                hasher.update(b"__MISSING__");
+            }
+        }
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachePrepOutcome {
+    NotNextJs,
+    CleanUnchanged,
+    InitializedFingerprint,
+    PurgedManual,
+    PurgedFingerprintDrift,
+    PurgeFailed(String),
+}
+
+fn remove_nextjs_dev_artifacts(next_dir: &Path) -> Result<(), String> {
+    for sub in ["dev", "types"] {
+        let target = next_dir.join(sub);
+        if target.exists() {
+            std::fs::remove_dir_all(&target).map_err(|e| {
+                format!("Failed removing {}: {}", target.display(), e)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates the Next.js workspace dependency fingerprint and auto-purges `.next/dev` on drift or manual request.
+pub fn prepare_nextjs_dev_cache(workspace: &Path, force_clean: bool) -> CachePrepOutcome {
+    if !is_nextjs_workspace(workspace) {
+        return CachePrepOutcome::NotNextJs;
+    }
+
+    let current_fp = compute_nextjs_cache_fingerprint(workspace);
+    let next_dir = workspace.join(".next");
+    let dev_dir = next_dir.join("dev");
+    let types_dir = next_dir.join("types");
+    let fp_path = next_dir.join(NEXT_CACHE_FINGERPRINT_FILE);
+    let stored_fp = std::fs::read_to_string(&fp_path)
+        .ok()
+        .map(|s| s.trim().to_string());
+
+    let drifted = stored_fp.as_deref() != Some(current_fp.as_str());
+
+    if force_clean {
+        if let Err(err) = remove_nextjs_dev_artifacts(&next_dir) {
+            return CachePrepOutcome::PurgeFailed(err);
+        }
+        if let Err(err) = std::fs::create_dir_all(&next_dir)
+            .and_then(|_| std::fs::write(&fp_path, &current_fp))
+        {
+            return CachePrepOutcome::PurgeFailed(format!(
+                "Failed writing cache fingerprint {}: {}",
+                fp_path.display(),
+                err
+            ));
+        }
+        return CachePrepOutcome::PurgedManual;
+    }
+
+    if drifted && (dev_dir.exists() || types_dir.exists()) {
+        if let Err(err) = remove_nextjs_dev_artifacts(&next_dir) {
+            return CachePrepOutcome::PurgeFailed(err);
+        }
+        if let Err(err) = std::fs::create_dir_all(&next_dir)
+            .and_then(|_| std::fs::write(&fp_path, &current_fp))
+        {
+            return CachePrepOutcome::PurgeFailed(format!(
+                "Failed writing cache fingerprint {}: {}",
+                fp_path.display(),
+                err
+            ));
+        }
+        return CachePrepOutcome::PurgedFingerprintDrift;
+    }
+
+    if drifted {
+        if let Err(err) = std::fs::create_dir_all(&next_dir)
+            .and_then(|_| std::fs::write(&fp_path, &current_fp))
+        {
+            return CachePrepOutcome::PurgeFailed(format!(
+                "Failed initializing cache fingerprint {}: {}",
+                fp_path.display(),
+                err
+            ));
+        }
+        return CachePrepOutcome::InitializedFingerprint;
+    }
+
+    CachePrepOutcome::CleanUnchanged
+}
+
+/// Returns true when a Next.js dev server log line represents an incremental HMR compilation.
+pub fn is_hmr_compile_line(raw_line: &str) -> bool {
+    strip_ansi_basic(raw_line)
+        .to_ascii_lowercase()
+        .contains("compiled in ")
+}
+
+/// Sliding-window watchdog detecting rapid HMR recompile loops with alert cooldown.
+#[derive(Debug)]
+pub struct HmrLoopDetector {
+    timestamps: VecDeque<Instant>,
+    last_alert: Option<Instant>,
+    window: Duration,
+    threshold: usize,
+    cooldown: Duration,
+}
+
+impl HmrLoopDetector {
+    pub fn new(window: Duration, threshold: usize, cooldown: Duration) -> Self {
+        Self {
+            timestamps: VecDeque::new(),
+            last_alert: None,
+            window,
+            threshold,
+            cooldown,
+        }
+    }
+
+    pub fn record_compile(&mut self, now: Instant) -> Option<usize> {
+        while let Some(&front) = self.timestamps.front() {
+            if now.duration_since(front) > self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.timestamps.push_back(now);
+
+        if self.timestamps.len() >= self.threshold {
+            let cooldown_elapsed = self
+                .last_alert
+                .map(|prev| now.duration_since(prev) >= self.cooldown)
+                .unwrap_or(true);
+            if cooldown_elapsed {
+                self.last_alert = Some(now);
+                return Some(self.timestamps.len());
+            }
+        }
+        None
+    }
+}
 
 /// Strip basic ANSI CSI escape sequences so dev server readiness detection matches colored banners cleanly.
 fn strip_ansi_basic(input: &str) -> String {
@@ -423,6 +607,7 @@ fn spawn_boot_pipe_reader<R: Read + Send + 'static>(
     db: Arc<Mutex<crate::db::SreDatabase>>,
     boot_completed: Arc<AtomicBool>,
     boot_lines: Arc<Mutex<Vec<String>>>,
+    hmr_detector: Arc<Mutex<HmrLoopDetector>>,
     session_id: String,
     title: String,
     app_id: String,
@@ -435,8 +620,42 @@ fn spawn_boot_pipe_reader<R: Read + Send + 'static>(
             let Ok(raw_line) = line_res else {
                 break;
             };
-            // Fast-path: drain OS pipe in Rust with zero allocations/IPC once startup completes
+            // Fast-path: drain OS pipe in Rust with zero allocations once startup completes,
+            // while still checking for rapid Next.js HMR compile loops.
             if boot_completed.load(Ordering::Acquire) {
+                if raw_line.contains("Compiled in ") && is_hmr_compile_line(&raw_line) {
+                    if let Ok(mut detector) = hmr_detector.lock() {
+                        if let Some(count) = detector.record_compile(Instant::now()) {
+                            let msg = format!(
+                                "Detected rapid HMR recompile loop in {} ({} compiles in {}s) — run Clean Cache & Restart",
+                                app_id, count, HMR_LOOP_WINDOW_SECS
+                            );
+                            if let Ok(guard) = db.lock() {
+                                let _ = guard.log_action(
+                                    "DEV_SUPERVISOR",
+                                    "WARN",
+                                    &msg,
+                                    Some(&format!(
+                                        "port={:?}, compiles={}, window_secs={}",
+                                        port, count, HMR_LOOP_WINDOW_SECS
+                                    )),
+                                );
+                            }
+                            if let Some(ref app) = app_handle {
+                                let _ = app.emit(
+                                    "sre://hmr-loop-detected",
+                                    json!({
+                                        "appId": app_id,
+                                        "port": port,
+                                        "compileCount": count,
+                                        "windowSecs": HMR_LOOP_WINDOW_SECS,
+                                        "message": msg,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let scrubbed = crate::scrubber::scrub_secrets(&raw_line);
@@ -488,6 +707,31 @@ impl DevSupervisor {
         port: Option<u16>,
         source: &str,
     ) -> Result<u32, String> {
+        self.start_app_internal_with_options(
+            app_handle,
+            db,
+            app_id,
+            workspace_path,
+            dev_command,
+            port,
+            source,
+            false,
+        )
+    }
+
+    /// Start a dev server with optional manual `.next/dev` cache purge and fingerprint auto-purge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_app_internal_with_options(
+        &self,
+        app_handle: Option<&tauri::AppHandle>,
+        db: &Arc<Mutex<crate::db::SreDatabase>>,
+        app_id: &str,
+        workspace_path: &str,
+        dev_command: Option<&str>,
+        port: Option<u16>,
+        source: &str,
+        clean_cache: bool,
+    ) -> Result<u32, String> {
         let session_id = format!(
             "dev-boot-{}-{}",
             app_id.to_lowercase(),
@@ -530,6 +774,23 @@ impl DevSupervisor {
                 }
             }
         }
+
+        let cache_outcome = prepare_nextjs_dev_cache(Path::new(workspace_path), clean_cache);
+        let cache_log_line = match &cache_outcome {
+            CachePrepOutcome::PurgedManual => Some(format!(
+                "[DEV:{}] [CACHE] Cleared .next/dev cache cleanly (requested Clean Restart)",
+                app_id
+            )),
+            CachePrepOutcome::PurgedFingerprintDrift => Some(format!(
+                "[DEV:{}] [CACHE] Auto-cleared stale .next/dev cache (dependency/config fingerprint changed)",
+                app_id
+            )),
+            CachePrepOutcome::PurgeFailed(err) => Some(format!(
+                "[DEV:{}] [WARN] Cache hygiene check reported: {}",
+                app_id, err
+            )),
+            _ => None,
+        };
 
         let raw_cmd = dev_command.unwrap_or("npm run dev").to_string();
         if raw_cmd.trim().is_empty() {
@@ -577,12 +838,35 @@ impl DevSupervisor {
             app_id, cmd_str, pid, port, workspace_path
         );
         emit_dev_stream_start(&app_handle_owned, &session_id, &title, app_id, port, source);
+        let mut initial_boot_lines = Vec::new();
+        if let Some(ref cache_line) = cache_log_line {
+            emit_dev_stream_line(&app_handle_owned, &session_id, app_id, cache_line);
+            initial_boot_lines.push(cache_line.clone());
+        }
         emit_dev_stream_line(&app_handle_owned, &session_id, app_id, &initial_line);
+        initial_boot_lines.push(initial_line);
 
         let boot_completed = Arc::new(AtomicBool::new(false));
-        let boot_lines = Arc::new(Mutex::new(vec![initial_line]));
+        let boot_lines = Arc::new(Mutex::new(initial_boot_lines));
+        let hmr_detector = Arc::new(Mutex::new(HmrLoopDetector::new(
+            Duration::from_secs(HMR_LOOP_WINDOW_SECS),
+            HMR_LOOP_THRESHOLD,
+            Duration::from_secs(HMR_LOOP_COOLDOWN_SECS),
+        )));
 
         if let Ok(guard) = db.lock() {
+            if let Some(ref cache_line) = cache_log_line {
+                let level = match &cache_outcome {
+                    CachePrepOutcome::PurgeFailed(_) => "WARN",
+                    _ => "INFO",
+                };
+                let _ = guard.log_action(
+                    "DEV_SUPERVISOR",
+                    level,
+                    cache_line,
+                    Some(&format!("app={}, path={}", app_id, workspace_path)),
+                );
+            }
             let _ = guard.log_action(
                 "DEV_SUPERVISOR",
                 "INFO",
@@ -611,6 +895,7 @@ impl DevSupervisor {
                 Arc::clone(db),
                 Arc::clone(&boot_completed),
                 Arc::clone(&boot_lines),
+                Arc::clone(&hmr_detector),
                 session_id.clone(),
                 title.clone(),
                 app_id.to_string(),
@@ -626,6 +911,7 @@ impl DevSupervisor {
                 Arc::clone(db),
                 Arc::clone(&boot_completed),
                 Arc::clone(&boot_lines),
+                Arc::clone(&hmr_detector),
                 session_id.clone(),
                 title.clone(),
                 app_id.to_string(),
@@ -890,8 +1176,9 @@ pub async fn start_dev_server(
     workspace_path: String,
     dev_command: Option<String>,
     port: Option<u16>,
+    clean_cache: Option<bool>,
 ) -> Result<u32, String> {
-    supervisor.start_app_internal(
+    supervisor.start_app_internal_with_options(
         Some(&app),
         &db,
         &app_id,
@@ -899,6 +1186,7 @@ pub async fn start_dev_server(
         dev_command.as_deref(),
         port,
         "ui",
+        clean_cache.unwrap_or(false),
     )
 }
 
@@ -939,5 +1227,131 @@ mod tests {
         );
         assert!(!is_dev_server_ready_line(" ○ Compiling /page ..."));
         assert!(!is_dev_server_ready_line("GET /biomed/api/health 200 in 18ms"));
+    }
+
+    fn make_temp_workspace(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "panorama_sre_cache_test_{}_{}",
+            tag,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_nextjs_cache_fingerprint_detects_dependency_and_config_changes() {
+        let dir = make_temp_workspace("fp");
+        std::fs::write(dir.join("next.config.ts"), "export default {};").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}").unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/@lagosr/panorama-ui-kit")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/@lagosr/panorama-ui-kit/package.json"),
+            "{\"version\":\"0.13.1\"}",
+        )
+        .unwrap();
+
+        let fp1 = compute_nextjs_cache_fingerprint(&dir);
+        let fp1_again = compute_nextjs_cache_fingerprint(&dir);
+        assert_eq!(fp1, fp1_again);
+        assert_eq!(fp1.len(), 64);
+
+        // Bump ui-kit version -> fingerprint must change
+        std::fs::write(
+            dir.join("node_modules/@lagosr/panorama-ui-kit/package.json"),
+            "{\"version\":\"0.13.2\"}",
+        )
+        .unwrap();
+        let fp2 = compute_nextjs_cache_fingerprint(&dir);
+        assert_ne!(fp1, fp2);
+
+        // Change next.config.ts -> fingerprint must change again
+        std::fs::write(
+            dir.join("next.config.ts"),
+            "export default { experimental: { turbopackFileSystemCacheForDev: false } };",
+        )
+        .unwrap();
+        let fp3 = compute_nextjs_cache_fingerprint(&dir);
+        assert_ne!(fp2, fp3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepare_nextjs_dev_cache_auto_purges_on_drift_and_manual_clean() {
+        let non_next_dir = make_temp_workspace("non_next");
+        assert_eq!(
+            prepare_nextjs_dev_cache(&non_next_dir, true),
+            CachePrepOutcome::NotNextJs
+        );
+        let _ = std::fs::remove_dir_all(&non_next_dir);
+
+        let dir = make_temp_workspace("purge");
+        std::fs::write(dir.join("next.config.ts"), "export default {};").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":1}").unwrap();
+
+        // First run with no .next/dev initializes fingerprint without purging
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::InitializedFingerprint
+        );
+
+        // Simulate Next.js creating .next/dev
+        let dev_marker = dir.join(".next/dev/stale.txt");
+        std::fs::create_dir_all(dev_marker.parent().unwrap()).unwrap();
+        std::fs::write(&dev_marker, "cached").unwrap();
+
+        // Unchanged fingerprint leaves .next/dev intact
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::CleanUnchanged
+        );
+        assert!(dev_marker.exists());
+
+        // Lockfile drift auto-purges .next/dev
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::PurgedFingerprintDrift
+        );
+        assert!(!dir.join(".next/dev").exists());
+
+        // Manual clean force-purges even when fingerprint matches
+        std::fs::create_dir_all(dev_marker.parent().unwrap()).unwrap();
+        std::fs::write(&dev_marker, "cached-again").unwrap();
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, true),
+            CachePrepOutcome::PurgedManual
+        );
+        assert!(!dir.join(".next/dev").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hmr_loop_detector_threshold_window_and_cooldown() {
+        assert!(is_hmr_compile_line("\x1b[32m✓\x1b[39m Compiled in 4ms"));
+        assert!(!is_hmr_compile_line("GET /auth/login 200 in 12ms"));
+
+        let mut detector = HmrLoopDetector::new(
+            Duration::from_secs(5),
+            4,
+            Duration::from_secs(30),
+        );
+        let t0 = Instant::now();
+        assert_eq!(detector.record_compile(t0), None);
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(200)), None);
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(400)), None);
+        // 4th compile within 5s window triggers alert
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(600)), Some(4));
+        // Cooldown suppresses repeated alerts within 30s
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(800)), None);
+
+        // After window + cooldown expire, compiles below threshold don't alert; hitting threshold again does
+        let t_later = t0 + Duration::from_secs(36);
+        assert_eq!(detector.record_compile(t_later), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(100)), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(200)), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(300)), Some(4));
     }
 }

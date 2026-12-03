@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { RotateCcw } from 'lucide-react';
 import { DiscoveredApp } from '../../lib/types';
 
 interface DevServerCardProps {
@@ -6,7 +7,7 @@ interface DevServerCardProps {
   onStart: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
   onStartAuthAndApp: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
   onStop: (appId: string, port?: number) => void;
-  onRestart: (appId: string, workspacePath: string, devCommand: string, port?: number) => void;
+  onRestart: (appId: string, workspacePath: string, devCommand: string, port?: number, cleanCache?: boolean) => void;
   isActionPending?: boolean;
 }
 
@@ -31,6 +32,7 @@ export function DevServerCard({
   const cleanBasePath = app.manifest.basePath === '/' ? '' : app.manifest.basePath;
   const normalizedHref = dev?.local_url || `http://localhost:${app.manifest.port}${cleanBasePath}`;
   const isEdgePages = app.manifest.hostingTarget === 'cloudflare-pages';
+  const supportsCleanCacheRestart = !isEdgePages && app.manifest.slug !== 'res';
 
   const formatBytes = (bytes: number | null | undefined) => {
     if (!bytes) return '0 B';
@@ -185,7 +187,8 @@ export function DevServerCard({
                   app.manifest.appId,
                   app.workspacePath,
                   activeDevCommand,
-                  app.manifest.port
+                  app.manifest.port,
+                  false
                 )
               }
               disabled={isActionPending}
@@ -193,6 +196,27 @@ export function DevServerCard({
             >
               Restart
             </button>
+            {supportsCleanCacheRestart && (
+              <button
+                type="button"
+                onClick={() =>
+                  onRestart(
+                    app.manifest.appId,
+                    app.workspacePath,
+                    activeDevCommand,
+                    app.manifest.port,
+                    true
+                  )
+                }
+                disabled={isActionPending}
+                className="btn-ghost text-xs justify-center px-2.5 gap-1 whitespace-nowrap flex-shrink-0"
+                title="Purge .next/dev cache and restart"
+                aria-label="Clean cache and restart"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Clean Restart</span>
+              </button>
+            )}
             <button
               onClick={() => onStop(app.manifest.appId, app.manifest.port)}
               disabled={isActionPending}
@@ -214,7 +238,8 @@ export function DevServerCard({
                   app.manifest.appId,
                   app.workspacePath,
                   activeDevCommand,
-                  app.manifest.port
+                  app.manifest.port,
+                  false
                 )
               }
               disabled={isActionPending}
@@ -222,6 +247,27 @@ export function DevServerCard({
             >
               Restart
             </button>
+            {supportsCleanCacheRestart && (
+              <button
+                type="button"
+                onClick={() =>
+                  onRestart(
+                    app.manifest.appId,
+                    app.workspacePath,
+                    activeDevCommand,
+                    app.manifest.port,
+                    true
+                  )
+                }
+                disabled={isActionPending}
+                className="btn-ghost text-xs justify-center px-2.5 gap-1 whitespace-nowrap flex-shrink-0"
+                title="Purge .next/dev cache and restart"
+                aria-label="Clean cache and restart"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Clean Restart</span>
+              </button>
+            )}
             <button
               onClick={() => onStop(app.manifest.appId, app.manifest.port)}
               disabled={isActionPending}

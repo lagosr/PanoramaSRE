@@ -46,7 +46,10 @@ mod tests {
         ConsoleSessionRecord, LanClientBaselineRow, OptInCacheRow, SreDatabase, ThreatActorRow,
         ThreatAllowlistRow, ThreatAuditRunRow, ThreatFindingRow,
     };
-    use panorama_sre_lib::dev_supervisor::{is_dev_server_ready_line, DevSupervisor};
+    use panorama_sre_lib::dev_supervisor::{
+        compute_nextjs_cache_fingerprint, is_dev_server_ready_line, is_hmr_compile_line,
+        prepare_nextjs_dev_cache, CachePrepOutcome, DevSupervisor, HmrLoopDetector,
+    };
     use panorama_sre_lib::ipc_security::validate_dev_command;
     use panorama_sre_lib::scheduler::{evaluate_due_tiers, TelemetryScheduler};
     use panorama_sre_lib::scrubber::scrub_secrets;
@@ -139,6 +142,124 @@ mod tests {
         assert!(is_dev_server_ready_line("Listening on http://127.0.0.1:3001"));
         assert!(!is_dev_server_ready_line(" ○ Compiling /page ..."));
         assert!(!is_dev_server_ready_line("GET /biomed/api/health 200 in 18ms"));
+    }
+
+    #[test]
+    fn test_nextjs_cache_fingerprint_detects_dependency_and_config_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "panorama_sre_main_fp_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/@lagosr/panorama-ui-kit")).unwrap();
+        std::fs::write(dir.join("next.config.ts"), "export default {};").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"lockfileVersion\":3}").unwrap();
+        std::fs::write(
+            dir.join("node_modules/@lagosr/panorama-ui-kit/package.json"),
+            "{\"version\":\"0.13.1\"}",
+        )
+        .unwrap();
+
+        let fp1 = compute_nextjs_cache_fingerprint(&dir);
+        assert_eq!(fp1, compute_nextjs_cache_fingerprint(&dir));
+        assert_eq!(fp1.len(), 64);
+
+        std::fs::write(
+            dir.join("node_modules/@lagosr/panorama-ui-kit/package.json"),
+            "{\"version\":\"0.13.2\"}",
+        )
+        .unwrap();
+        let fp2 = compute_nextjs_cache_fingerprint(&dir);
+        assert_ne!(fp1, fp2);
+
+        std::fs::write(
+            dir.join("next.config.ts"),
+            "export default { experimental: { turbopackFileSystemCacheForDev: false } };",
+        )
+        .unwrap();
+        let fp3 = compute_nextjs_cache_fingerprint(&dir);
+        assert_ne!(fp2, fp3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepare_nextjs_dev_cache_auto_purges_on_drift_and_manual_clean() {
+        let non_next_dir = std::env::temp_dir().join(format!(
+            "panorama_sre_main_non_next_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&non_next_dir).unwrap();
+        assert_eq!(
+            prepare_nextjs_dev_cache(&non_next_dir, true),
+            CachePrepOutcome::NotNextJs
+        );
+        let _ = std::fs::remove_dir_all(&non_next_dir);
+
+        let dir = std::env::temp_dir().join(format!(
+            "panorama_sre_main_purge_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("next.config.ts"), "export default {};").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":1}").unwrap();
+
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::InitializedFingerprint
+        );
+
+        let dev_marker = dir.join(".next/dev/stale.txt");
+        std::fs::create_dir_all(dev_marker.parent().unwrap()).unwrap();
+        std::fs::write(&dev_marker, "cached").unwrap();
+
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::CleanUnchanged
+        );
+        assert!(dev_marker.exists());
+
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, false),
+            CachePrepOutcome::PurgedFingerprintDrift
+        );
+        assert!(!dir.join(".next/dev").exists());
+
+        std::fs::create_dir_all(dev_marker.parent().unwrap()).unwrap();
+        std::fs::write(&dev_marker, "cached-again").unwrap();
+        assert_eq!(
+            prepare_nextjs_dev_cache(&dir, true),
+            CachePrepOutcome::PurgedManual
+        );
+        assert!(!dir.join(".next/dev").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hmr_loop_detector_threshold_window_and_cooldown() {
+        use std::time::{Duration, Instant};
+
+        assert!(is_hmr_compile_line("\x1b[32m✓\x1b[39m Compiled in 4ms"));
+        assert!(!is_hmr_compile_line("GET /auth/login 200 in 12ms"));
+
+        let mut detector = HmrLoopDetector::new(
+            Duration::from_secs(5),
+            4,
+            Duration::from_secs(30),
+        );
+        let t0 = Instant::now();
+        assert_eq!(detector.record_compile(t0), None);
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(200)), None);
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(400)), None);
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(600)), Some(4));
+        assert_eq!(detector.record_compile(t0 + Duration::from_millis(800)), None);
+
+        let t_later = t0 + Duration::from_secs(36);
+        assert_eq!(detector.record_compile(t_later), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(100)), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(200)), None);
+        assert_eq!(detector.record_compile(t_later + Duration::from_millis(300)), Some(4));
     }
 
     #[test]

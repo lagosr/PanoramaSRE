@@ -89,6 +89,12 @@ export const devServersDomain: SreToolDomain = {
             description:
               'Whether to also ensure PanoramaAuth (:3000) is started first. Defaults to the app manifest requiresAuthInDev setting.',
           },
+          cleanCache: {
+            type: 'boolean',
+            description:
+              'Purge `.next/dev` and `.next/types` cleanly before spawning the dev server.',
+            default: false,
+          },
           waitForReady: {
             type: 'boolean',
             description:
@@ -122,6 +128,9 @@ export const devServersDomain: SreToolDomain = {
         }
         if (typeof args.withAuth === 'boolean') {
           params.withAuth = args.withAuth;
+        }
+        if (typeof args.cleanCache === 'boolean') {
+          params.cleanCache = args.cleanCache;
         }
 
         const startResult = await callSrePipe<{
@@ -228,6 +237,12 @@ export const devServersDomain: SreToolDomain = {
             enum: ['dev', 'preview'],
             default: 'dev',
           },
+          cleanCache: {
+            type: 'boolean',
+            description:
+              'Purge `.next/dev` and `.next/types` cleanly before restarting the dev server.',
+            default: false,
+          },
           waitForReady: {
             type: 'boolean',
             description:
@@ -258,6 +273,9 @@ export const devServersDomain: SreToolDomain = {
         const restartParams: Record<string, unknown> = { slug };
         if (typeof args.mode === 'string' && args.mode.trim() !== '') {
           restartParams.mode = args.mode.trim();
+        }
+        if (typeof args.cleanCache === 'boolean') {
+          restartParams.cleanCache = args.cleanCache;
         }
 
         const restartResult = await callSrePipe<{
