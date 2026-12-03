@@ -16,7 +16,12 @@ import {
   SystemEventItem,
 } from './components/layout/SreEventsConsolePanel';
 import { CommandCenterView } from './components/hud/CommandCenterView';
-import { OttoAgentView, type OttoSubView } from './components/agent/OttoAgentView';
+import {
+  OttoAgentView,
+  consumeOttoInspectTrace,
+  resolveOttoNavigationTransition,
+  type OttoSubView,
+} from './components/agent/OttoAgentView';
 import { LocalDevView } from './components/local-dev/LocalDevView';
 import { SettingsView, type SettingsTab } from './components/settings/SettingsView';
 import { TopologyStacksView, type TopologyIngressTab } from './components/topology/TopologyStacksView';
@@ -651,20 +656,19 @@ export const App: React.FC = () => {
           nonce: prev.nonce + 1,
         }));
       }
-      if (
-        ctx?.tab !== undefined &&
-        view === 'agent' &&
-        (ctx.tab === 'ask' ||
-          ctx.tab === 'traces' ||
-          ctx.tab === 'upgrades' ||
-          ctx.tab === 'defense' ||
-          ctx.tab === 'approvals' ||
-          ctx.tab === 'policies')
-      ) {
-        setOttoNav((prev) => ({
-          tab: ctx.tab as OttoSubView,
-          nonce: prev.nonce + 1,
-        }));
+      if (view === 'agent') {
+        const requestedSubTab = ctx?.tab;
+        setOttoNav((prevNav) =>
+          resolveOttoNavigationTransition({
+            currentActiveTab: activeTab,
+            requestedSubTab,
+            prevNav,
+            prevInspectTrace: { id: null, nonce: 0 },
+          }).nextNav
+        );
+        if (requestedSubTab !== 'traces') {
+          setOttoInspectTrace(consumeOttoInspectTrace);
+        }
       }
       if (ctx?.tab !== undefined && view === 'settings') {
         setSettingsNav((prev) => ({
@@ -1669,6 +1673,10 @@ export const App: React.FC = () => {
     void refreshOttoState();
   }, [refreshOttoState]);
 
+  const handleConsumeOttoInspectTrace = useCallback(() => {
+    setOttoInspectTrace(consumeOttoInspectTrace);
+  }, []);
+
   const openOttoWithContext = useCallback(
     (seed: OttoContextSeed) => {
       if (
@@ -1684,6 +1692,7 @@ export const App: React.FC = () => {
       ) {
         setIsDrawerOpen(false);
       }
+      setOttoInspectTrace(consumeOttoInspectTrace);
       setOttoPendingSeed((prev) => ({ seed, nonce: prev.nonce + 1 }));
       navigateTo('agent', { tab: 'ask', returnFromCurrent: true });
     },
@@ -5230,6 +5239,7 @@ export const App: React.FC = () => {
               }
               initialInspectTraceId={ottoInspectTrace.id}
               initialInspectTraceNonce={ottoInspectTrace.nonce}
+              onConsumeInspectTrace={handleConsumeOttoInspectTrace}
               onRefreshOtto={refreshOttoState}
               onToggleKillSwitch={handleToggleOttoKillSwitch}
               onAbortStep={handleAbortOttoStep}

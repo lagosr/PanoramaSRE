@@ -4,7 +4,11 @@ import { OttoIcon } from '../../components/agent/OttoAvatar';
 import { OttoMarkdownRenderer } from '../../components/agent/OttoMarkdownRenderer';
 import { TopLiveSyncBar } from '../../components/layout/TopLiveSyncBar';
 import { SidebarRail } from '../../components/layout/SidebarRail';
-import { OttoAgentView } from '../../components/agent/OttoAgentView';
+import {
+  OttoAgentView,
+  consumeOttoInspectTrace,
+  resolveOttoNavigationTransition,
+} from '../../components/agent/OttoAgentView';
 import { AskOttoPanel } from '../../components/agent/AskOttoPanel';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
@@ -401,5 +405,87 @@ describe('Otto AI SRE — Phase 1 UI, Avatar, Global Pill & Console Isolation', 
     );
     expect(src).not.toContain('tList[0].id');
     expect(src).not.toContain('next[0]?.id');
+  });
+
+  it('consumes stale inspect trace state and resets Otto sub-tab to ask on sidebar/Ask Otto navigation', () => {
+    const consumed = consumeOttoInspectTrace({ id: 'trace-be7933cf', nonce: 2 });
+    expect(consumed).toEqual({ id: null, nonce: 2 });
+    expect(consumeOttoInspectTrace(consumed)).toBe(consumed);
+
+    // 1. Deep-linking directly to 'traces' preserves the requested trace
+    const toTraces = resolveOttoNavigationTransition({
+      currentActiveTab: 'hud',
+      requestedSubTab: 'traces',
+      prevNav: { tab: 'ask', nonce: 1 },
+      prevInspectTrace: { id: 'trace-be7933cf', nonce: 2 },
+    });
+    expect(toTraces.nextNav).toEqual({ tab: 'traces', nonce: 2 });
+    expect(toTraces.nextInspectTrace).toEqual({ id: 'trace-be7933cf', nonce: 2 });
+
+    // 2. Navigating from another page to Otto via sidebar (no sub-tab) resets to 'ask' and clears trace
+    const sidebarVisit = resolveOttoNavigationTransition({
+      currentActiveTab: 'hud',
+      requestedSubTab: undefined,
+      prevNav: { tab: 'traces', nonce: 2 },
+      prevInspectTrace: { id: 'trace-be7933cf', nonce: 2 },
+    });
+    expect(sidebarVisit.nextNav).toEqual({ tab: 'ask', nonce: 3 });
+    expect(sidebarVisit.nextInspectTrace).toEqual({ id: null, nonce: 2 });
+
+    // 3. Navigating explicitly to 'ask' or 'approvals' clears any stale inspect trace
+    const toAsk = resolveOttoNavigationTransition({
+      currentActiveTab: 'security',
+      requestedSubTab: 'ask',
+      prevNav: { tab: 'traces', nonce: 3 },
+      prevInspectTrace: { id: 'trace-be7933cf', nonce: 2 },
+    });
+    expect(toAsk.nextNav).toEqual({ tab: 'ask', nonce: 4 });
+    expect(toAsk.nextInspectTrace).toEqual({ id: null, nonce: 2 });
+
+    const toApprovals = resolveOttoNavigationTransition({
+      currentActiveTab: 'hud',
+      requestedSubTab: 'approvals',
+      prevNav: { tab: 'traces', nonce: 4 },
+      prevInspectTrace: { id: 'trace-be7933cf', nonce: 2 },
+    });
+    expect(toApprovals.nextNav).toEqual({ tab: 'approvals', nonce: 5 });
+    expect(toApprovals.nextInspectTrace).toEqual({ id: null, nonce: 2 });
+
+    // 4. Consumed initialInspectTraceId=null keeps trace drawer closed on remount
+    const remountHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[]}
+        status={SAMPLE_STATUS}
+        policies={SAMPLE_POLICIES}
+        l4Invariants={SAMPLE_L4}
+        traces={SAMPLE_TRACES}
+        proposals={SAMPLE_PROPOSALS}
+        initialSubView="ask"
+        initialSubViewNonce={3}
+        initialInspectTraceId={null}
+        initialInspectTraceNonce={2}
+        onConsumeInspectTrace={vi.fn()}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(remountHtml).not.toContain('Otto Verbose Execution Trace');
+
+    // 5. Source wiring guards in OttoAgentView.tsx and App.tsx
+    const agentViewSrc = readFileSync(
+      resolve(__dirname, '../../components/agent/OttoAgentView.tsx'),
+      'utf8'
+    );
+    expect(agentViewSrc).toContain('onConsumeInspectTrace?.()');
+    expect(agentViewSrc).toContain('setInspectedTraceId(null)');
+
+    const appSrc = readFileSync(resolve(__dirname, '../../App.tsx'), 'utf8');
+    expect(appSrc).toContain('onConsumeInspectTrace={handleConsumeOttoInspectTrace}');
+    expect(appSrc).toContain('consumeOttoInspectTrace');
+    expect(appSrc).toContain('resolveOttoNavigationTransition');
   });
 });

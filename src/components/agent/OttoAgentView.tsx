@@ -66,6 +66,62 @@ import { OttoTraceInspectorDrawer } from './OttoTraceInspectorDrawer';
 
 export type OttoSubView = 'ask' | 'traces' | 'upgrades' | 'defense' | 'approvals' | 'policies';
 
+export interface OttoNavState {
+  tab: OttoSubView;
+  nonce: number;
+}
+
+export interface OttoInspectTraceState {
+  id: string | null;
+  nonce: number;
+}
+
+export function consumeOttoInspectTrace(
+  prev: OttoInspectTraceState
+): OttoInspectTraceState {
+  return prev.id ? { id: null, nonce: prev.nonce } : prev;
+}
+
+export function resolveOttoNavigationTransition(params: {
+  currentActiveTab: string;
+  requestedSubTab?: string;
+  prevNav: OttoNavState;
+  prevInspectTrace: OttoInspectTraceState;
+}): { nextNav: OttoNavState; nextInspectTrace: OttoInspectTraceState } {
+  const { currentActiveTab, requestedSubTab, prevNav, prevInspectTrace } = params;
+  const validSubTab: OttoSubView | null =
+    requestedSubTab === 'ask' ||
+    requestedSubTab === 'traces' ||
+    requestedSubTab === 'upgrades' ||
+    requestedSubTab === 'defense' ||
+    requestedSubTab === 'approvals' ||
+    requestedSubTab === 'policies'
+      ? requestedSubTab
+      : null;
+
+  if (validSubTab) {
+    return {
+      nextNav: { tab: validSubTab, nonce: prevNav.nonce + 1 },
+      nextInspectTrace:
+        validSubTab === 'traces'
+          ? prevInspectTrace
+          : consumeOttoInspectTrace(prevInspectTrace),
+    };
+  }
+
+  if (currentActiveTab !== 'agent') {
+    return {
+      nextNav: { tab: 'ask', nonce: prevNav.nonce + 1 },
+      nextInspectTrace: consumeOttoInspectTrace(prevInspectTrace),
+    };
+  }
+
+  return {
+    nextNav: prevNav,
+    nextInspectTrace: consumeOttoInspectTrace(prevInspectTrace),
+  };
+}
+
 interface OttoAgentViewProps {
   apps: DiscoveredApp[];
   status: OttoStatusDto | null;
@@ -84,6 +140,7 @@ interface OttoAgentViewProps {
   onConsumeContextSeed?: () => void;
   initialInspectTraceId?: string | null;
   initialInspectTraceNonce?: number;
+  onConsumeInspectTrace?: () => void;
   onRefreshOtto: () => Promise<void>;
   onToggleKillSwitch: (active: boolean) => Promise<void>;
   onAbortStep: () => Promise<void>;
@@ -166,6 +223,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   onConsumeContextSeed,
   initialInspectTraceId = null,
   initialInspectTraceNonce = 0,
+  onConsumeInspectTrace,
   onRefreshOtto,
   onToggleKillSwitch,
   onAbortStep,
@@ -442,14 +500,16 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   useEffect(() => {
     if (pendingContextSeed && pendingContextNonce > 0) {
       setSubView('ask');
+      setInspectedTraceId(null);
     }
   }, [pendingContextSeed, pendingContextNonce]);
 
   useEffect(() => {
     if (initialInspectTraceId && initialInspectTraceNonce > 0) {
       setInspectedTraceId(initialInspectTraceId);
+      onConsumeInspectTrace?.();
     }
-  }, [initialInspectTraceId, initialInspectTraceNonce]);
+  }, [initialInspectTraceId, initialInspectTraceNonce, onConsumeInspectTrace]);
 
   const lifecycle = status?.lifecycle;
   const runtimeState: OttoRuntimePhase = lifecycle?.state ?? 'IDLE';
