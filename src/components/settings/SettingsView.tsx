@@ -8,9 +8,6 @@ import {
   Info,
   Trash2,
   Search,
-  Sun,
-  Moon,
-  Laptop,
   FolderOpen,
   Copy,
   Pin,
@@ -31,7 +28,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { CustomSelect } from '../ui/CustomSelect';
-import { SegmentedControl, StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
+import { AppearancePreferencesCard, SegmentedControl, StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
 import { formatConsoleLine, stripAnsiCodes } from '../layout/ConsoleColorizer';
 import { useSmartAutoScroll } from '../../hooks/useSmartAutoScroll';
 import { APP_VERSION_INFO } from '../../lib/version';
@@ -53,7 +50,6 @@ import {
   WorktreePruneSummary,
   WshSnapshot,
 } from '../../lib/types';
-import { useTheme } from '../../context/ThemeContext';
 
 function formatStorageBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -177,7 +173,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onRefreshSuricata,
   onNavigateToAgentPolicies,
 }) => {
-  const { theme, resolvedTheme, setTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
 
   useEffect(() => {
@@ -1088,37 +1083,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {activeTab === 'general' && (
           <div className="w-full max-w-[1600px] mx-auto space-y-5">
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-              {/* Appearance & Theme Preference */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Appearance &amp; Theme Preference
-                    </h3>
-                    <p className="text-xs text-slate-600 dark:text-slate-400">
-                      Applies immediately and synchronizes across PanoramaDrSuite.
-                    </p>
-                  </div>
-                  <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 uppercase whitespace-nowrap flex-shrink-0">
-                    Active: {resolvedTheme}
-                  </span>
-                </div>
-
-                <SegmentedControl<'dark' | 'light' | 'system'>
-                  activeVariant="brand"
-                  fullWidth
-                  value={theme}
-                  onChange={(val) => {
-                    setTheme(val);
-                    triggerInstantSaved('Theme');
-                  }}
-                  options={[
-                    { value: 'dark', label: 'Dark Mode', icon: <Moon className="w-4 h-4" /> },
-                    { value: 'light', label: 'Light Mode', icon: <Sun className="w-4 h-4" /> },
-                    { value: 'system', label: 'System Sync', icon: <Laptop className="w-4 h-4" /> },
-                  ]}
-                />
-              </div>
+              {/* Appearance & Suite-Congruent Local Preferences */}
+              <AppearancePreferencesCard syncMode="local" className="xl:col-span-2" />
 
               {/* Unified Console Dock Defaults (Instant Local Preferences) */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-sm">

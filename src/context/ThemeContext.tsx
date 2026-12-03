@@ -1,10 +1,14 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { ThemeProvider as UiKitThemeProvider } from '@lagosr/panorama-ui-kit';
+import React, { createContext, useContext, useMemo } from 'react';
+import {
+  ThemeProvider as UiKitThemeProvider,
+  useTheme as useUiKitTheme,
+  type ThemeContextType as UiKitThemeContextType,
+} from '@lagosr/panorama-ui-kit';
 
 export type Theme = 'dark' | 'light' | 'system';
 export type ResolvedTheme = 'dark' | 'light';
 
-export interface ThemeContextType {
+export interface ThemeContextType extends Omit<UiKitThemeContextType, 'theme' | 'setTheme'> {
   theme: Theme;
   resolvedTheme: ResolvedTheme;
   setTheme: (theme: Theme) => void;
@@ -14,6 +18,7 @@ export interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const THEME_STORAGE_KEY = 'panoramasre_theme';
+export const UI_PREFS_STORAGE_KEY = 'panoramasre_ui_prefs';
 export const THEME_BROADCAST_CHANNEL = 'panorama_theme_sync';
 
 export function getSystemTheme(): ResolvedTheme {
@@ -29,7 +34,7 @@ export function readStoredTheme(): Theme {
       return val;
     }
   } catch {}
-  return 'dark'; // Dark is canonical default across PanoramaDrSuite
+  return 'dark';
 }
 
 export function writeStoredTheme(theme: Theme): void {
@@ -59,87 +64,42 @@ export function applyThemeToDom(theme: Theme): ResolvedTheme {
   return resolved;
 }
 
+const ThemeBridge: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const uiKit = useUiKitTheme();
+
+  const value = useMemo<ThemeContextType>(
+    () => ({
+      ...uiKit,
+      theme: uiKit.mode,
+      resolvedTheme: uiKit.resolvedMode,
+      setTheme: (next: Theme) => {
+        uiKit.setMode(next);
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, next);
+        } catch {}
+      },
+    }),
+    [uiKit]
+  );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+};
+
 export const ThemeProvider: React.FC<{ children: React.ReactNode; initialTheme?: Theme }> = ({
   children,
   initialTheme,
 }) => {
-  const [theme, setThemeState] = useState<Theme>(() => initialTheme || readStoredTheme());
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    applyThemeToDom(initialTheme || readStoredTheme())
-  );
-
-  const applyAndSave = useCallback((newTheme: Theme, broadcast = true) => {
-    setThemeState(newTheme);
-    const resolved = applyThemeToDom(newTheme);
-    setResolvedTheme(resolved);
-    writeStoredTheme(newTheme);
-
-    if (broadcast && typeof window !== 'undefined' && 'BroadcastChannel' in window) {
-      try {
-        const channel = new BroadcastChannel(THEME_BROADCAST_CHANNEL);
-        channel.postMessage({ type: 'THEME_CHANGED', theme: newTheme });
-        channel.close();
-      } catch {}
-    }
-  }, []);
-
-  const setTheme = useCallback(
-    (newTheme: Theme) => {
-      applyAndSave(newTheme, true);
-    },
-    [applyAndSave]
-  );
-
-  const toggleTheme = useCallback(() => {
-    const next: Theme = resolvedTheme === 'dark' ? 'light' : 'dark';
-    applyAndSave(next, true);
-  }, [resolvedTheme, applyAndSave]);
-
-  // Listen to system preference changes if 'system' is selected
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const media = window.matchMedia('(prefers-color-scheme: light)');
-    const handleSystemChange = () => {
-      if (theme === 'system') {
-        const resolved = applyThemeToDom('system');
-        setResolvedTheme(resolved);
-      }
-    };
-
-    media.addEventListener('change', handleSystemChange);
-    return () => media.removeEventListener('change', handleSystemChange);
-  }, [theme]);
-
-  // Cross-window / cross-service broadcast listener
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
-    try {
-      const channel = new BroadcastChannel(THEME_BROADCAST_CHANNEL);
-      channel.onmessage = (event) => {
-        if (event.data?.type === 'THEME_CHANGED' && event.data?.theme) {
-          const incoming = event.data.theme as Theme;
-          if (incoming === 'dark' || incoming === 'light' || incoming === 'system') {
-            applyAndSave(incoming, false);
-          }
-        }
-      };
-      return () => {
-        channel.close();
-      };
-    } catch {}
-  }, [applyAndSave]);
-
-  // Initial apply on mount
-  useEffect(() => {
-    const resolved = applyThemeToDom(theme);
-    setResolvedTheme(resolved);
-  }, [theme]);
+  const resolvedInitialMode = initialTheme || readStoredTheme();
 
   return (
-    <UiKitThemeProvider initialTheme={resolvedTheme} brand="sre">
-      <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme, toggleTheme }}>
-        {children}
-      </ThemeContext.Provider>
+    <UiKitThemeProvider
+      brand="sre"
+      syncMode="local"
+      storageKey={UI_PREFS_STORAGE_KEY}
+      initialTheme={resolvedInitialMode === 'light' ? 'light' : 'dark'}
+      initialPreferences={{ mode: resolvedInitialMode }}
+    >
+      <ThemeBridge>{children}</ThemeBridge>
     </UiKitThemeProvider>
   );
 };
