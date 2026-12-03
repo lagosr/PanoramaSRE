@@ -282,6 +282,7 @@ pub fn run_gatekeeper_verb(
 
     let mut cmd = Command::new("ssh.exe");
     cmd.args([
+        "-4",
         "-o",
         "BatchMode=yes",
         "-o",

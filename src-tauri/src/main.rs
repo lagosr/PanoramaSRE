@@ -12,7 +12,7 @@ mod tests {
     use panorama_sre_lib::commands::workspace::{compute_normalized_lf_sha256, SreConfigDto};
     use panorama_sre_lib::commands::monitor::{
         build_parakith_stealth_headers, extract_cloudflared_version, extract_url_pathname,
-        is_latest_version_newer,
+        is_latest_version_newer, select_probe_socket_addrs,
     };
     use panorama_sre_lib::commands::optin_ops::{
         format_opt_ins_csv, mask_phone_number, parse_wrangler_d1_opt_ins_json,
@@ -6990,5 +6990,54 @@ mod tests {
             .expect("Case 5c finding");
         assert_eq!(f_5c.severity, "HIGH");
         assert!(triage_5c.hard_hit);
+    }
+
+    #[test]
+    fn test_select_probe_socket_addrs_suppresses_public_ssh_on_split_dns() {
+        let cf_v6_1: std::net::IpAddr = "2606:4700:3030::ac43:b912".parse().unwrap();
+        let cf_v6_2: std::net::IpAddr = "2606:4700:3036::6815:4c12".parse().unwrap();
+        let cf_v4: std::net::IpAddr = "104.21.76.18".parse().unwrap();
+        let wsh_v4: std::net::IpAddr = "172.25.25.5".parse().unwrap();
+
+        let ssh_addrs = vec![
+            std::net::SocketAddr::new(cf_v6_1, 22),
+            std::net::SocketAddr::new(cf_v6_2, 22),
+            std::net::SocketAddr::new(wsh_v4, 22),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(ssh_addrs, 22),
+            vec![std::net::SocketAddr::new(wsh_v4, 22)]
+        );
+
+        let https_addrs = vec![
+            std::net::SocketAddr::new(cf_v6_1, 443),
+            std::net::SocketAddr::new(wsh_v4, 443),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(https_addrs, 443),
+            vec![
+                std::net::SocketAddr::new(wsh_v4, 443),
+                std::net::SocketAddr::new(cf_v6_1, 443),
+            ]
+        );
+
+        let public_only_ssh = vec![
+            std::net::SocketAddr::new(cf_v6_1, 22),
+            std::net::SocketAddr::new(cf_v4, 22),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(public_only_ssh, 22),
+            vec![
+                std::net::SocketAddr::new(cf_v4, 22),
+                std::net::SocketAddr::new(cf_v6_1, 22),
+            ]
+        );
+
+        assert_eq!(
+            panorama_sre_lib::otto_upgrade::build_wsh_apt_upgrade_ssh_args("C:\\key")
+                .first()
+                .map(|s| s.as_str()),
+            Some("-4")
+        );
     }
 }

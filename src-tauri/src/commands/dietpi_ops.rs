@@ -120,6 +120,7 @@ pub async fn fetch_wsh_snapshot(
         let mut child = if use_ssh_exe {
             let mut cmd = Command::new("ssh.exe");
             cmd.args([
+                "-4",
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=10",
@@ -133,6 +134,7 @@ pub async fn fetch_wsh_snapshot(
         } else {
             let mut cmd = Command::new("plink.exe");
             cmd.args([
+                "-4",
                 "-batch",
                 "-ssh",
                 "-i", &key,

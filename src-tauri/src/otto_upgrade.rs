@@ -3159,6 +3159,7 @@ pub async fn execute_l3_deploy_verified_patch(
 /// config preservation (`--force-confdef --force-confold`), and a single-SYN reboot-required probe.
 pub fn build_wsh_apt_upgrade_ssh_args(ssh_key: &str) -> Vec<String> {
     vec![
+        "-4".to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),

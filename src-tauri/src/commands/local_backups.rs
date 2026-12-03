@@ -279,6 +279,7 @@ pub async fn check_pageant_status(custom_key_path: Option<String>) -> Result<Pag
         // Using plink -v in batch mode against localhost or remote to test agent query
         let mut plink_cmd = Command::new("plink.exe");
         plink_cmd.args([
+            "-4",
             "-v",
             "-batch",
             "-ssh",

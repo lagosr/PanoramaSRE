@@ -360,6 +360,28 @@ pub async fn detect_network_posture(target_host: Option<String>) -> NetworkPostu
     .unwrap_or(NetworkPosture::Offline)
 }
 
+/// Orders resolved socket addresses (private IPv4 -> private IPv6 -> public IPv4 -> public IPv6)
+/// and suppresses public SSH (:22) targets whenever a private/loopback split-DNS address exists
+/// so an unreachable LAN host never falls through to Cloudflare's public IPv6 proxy and trips Suricata.
+pub fn select_probe_socket_addrs(
+    mut addrs: Vec<std::net::SocketAddr>,
+    target_port: u16,
+) -> Vec<std::net::SocketAddr> {
+    if target_port == 22 && addrs.iter().any(|sa| is_private_or_loopback_ip(&sa.ip())) {
+        addrs.retain(|sa| is_private_or_loopback_ip(&sa.ip()));
+    }
+    addrs.sort_by_key(|sa| {
+        let private = is_private_or_loopback_ip(&sa.ip());
+        match (private, sa.is_ipv4()) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        }
+    });
+    addrs
+}
+
 /// Probes whether a specific host and port (defaulting to wsh.panoramadr.com:22) is actively accepting TCP connections.
 /// Used for reboot lifecycle monitoring and host recovery detection.
 #[tauri::command]
@@ -376,7 +398,8 @@ pub async fn probe_host_tcp(
         let addr_str = format!("{}:{}", target_host, target_port);
         match addr_str.to_socket_addrs() {
             Ok(addrs) => {
-                for addr in addrs {
+                let candidates = select_probe_socket_addrs(addrs.collect(), target_port);
+                for addr in candidates {
                     if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(ms)).is_ok() {
                         return true;
                     }
@@ -1173,6 +1196,48 @@ mod tests {
             NetworkPosture::WanCloudflare
         );
         assert_eq!(classify_resolved_posture(&[]), NetworkPosture::Offline);
+    }
+
+    #[test]
+    fn probe_socket_addrs_filters_public_ssh_when_private_split_dns_exists() {
+        let cf_v6_1: std::net::IpAddr = "2606:4700:3030::ac43:b912".parse().unwrap();
+        let cf_v6_2: std::net::IpAddr = "2606:4700:3036::6815:4c12".parse().unwrap();
+        let cf_v4: std::net::IpAddr = "104.21.76.18".parse().unwrap();
+        let wsh_v4: std::net::IpAddr = "172.25.25.5".parse().unwrap();
+
+        let ssh_addrs = vec![
+            std::net::SocketAddr::new(cf_v6_1, 22),
+            std::net::SocketAddr::new(cf_v6_2, 22),
+            std::net::SocketAddr::new(wsh_v4, 22),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(ssh_addrs, 22),
+            vec![std::net::SocketAddr::new(wsh_v4, 22)]
+        );
+
+        let https_addrs = vec![
+            std::net::SocketAddr::new(cf_v6_1, 443),
+            std::net::SocketAddr::new(wsh_v4, 443),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(https_addrs, 443),
+            vec![
+                std::net::SocketAddr::new(wsh_v4, 443),
+                std::net::SocketAddr::new(cf_v6_1, 443),
+            ]
+        );
+
+        let public_only_ssh = vec![
+            std::net::SocketAddr::new(cf_v6_1, 22),
+            std::net::SocketAddr::new(cf_v4, 22),
+        ];
+        assert_eq!(
+            select_probe_socket_addrs(public_only_ssh, 22),
+            vec![
+                std::net::SocketAddr::new(cf_v4, 22),
+                std::net::SocketAddr::new(cf_v6_1, 22),
+            ]
+        );
     }
 
     #[test]

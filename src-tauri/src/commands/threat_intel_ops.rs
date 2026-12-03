@@ -2098,6 +2098,7 @@ pub async fn collect_wsh_security_probe(hours: u32, force: bool) -> Result<WshSe
         let mut child = if use_ssh_exe {
             let mut cmd = Command::new("ssh.exe");
             cmd.args([
+                "-4",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -2117,6 +2118,7 @@ pub async fn collect_wsh_security_probe(hours: u32, force: bool) -> Result<WshSe
         } else {
             let mut cmd = Command::new("plink.exe");
             cmd.args([
+                "-4",
                 "-batch",
                 "-ssh",
                 "-i",
