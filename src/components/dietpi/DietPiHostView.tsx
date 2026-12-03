@@ -41,6 +41,8 @@ interface DietPiHostViewProps {
   suricataStatus?: SuricataGatekeeperStatusDto | null;
   wshUpgradeProposal?: OttoProposalRow | null;
   onQueueWshUpgradeInOtto?: () => void;
+  onCueOttoProposal?: (proposal: OttoProposalRow) => void;
+  onCueWshUpgradeInOtto?: () => void;
   onOpenOttoApprovals?: () => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
 }
@@ -73,6 +75,8 @@ export function DietPiHostView({
   suricataStatus = null,
   wshUpgradeProposal = null,
   onQueueWshUpgradeInOtto,
+  onCueOttoProposal,
+  onCueWshUpgradeInOtto,
   onOpenOttoApprovals,
   onAskOtto,
 }: DietPiHostViewProps) {
@@ -455,13 +459,39 @@ export function DietPiHostView({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {wshUpgradeProposal && onCueOttoProposal && (
+                <button
+                  type="button"
+                  data-testid="dietpi-cue-otto-wsh-btn"
+                  onClick={() => onCueOttoProposal(wshUpgradeProposal)}
+                  className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  title="Cue Otto to execute the WSH DietPi / APT upgrade now (simulating autonomous mode)"
+                >
+                  <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                  <span>Let Otto Handle It</span>
+                </button>
+              )}
+              {!wshUpgradeProposal && onCueWshUpgradeInOtto && (
+                <button
+                  type="button"
+                  data-testid="dietpi-cue-otto-wsh-btn"
+                  onClick={onCueWshUpgradeInOtto}
+                  className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  title="Stage & execute the WSH DietPi / APT upgrade via Otto now (simulating autonomous mode)"
+                >
+                  <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                  <span>Let Otto Handle It</span>
+                </button>
+              )}
               {wshUpgradeProposal && onOpenOttoApprovals ? (
                 <button
                   type="button"
                   data-testid="dietpi-review-in-otto-btn"
                   onClick={onOpenOttoApprovals}
-                  className="btn-primary text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  className={`${
+                    onCueOttoProposal ? 'btn-secondary' : 'btn-primary'
+                  } text-xs py-1.5 px-3 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
                 >
                   <span>Review in Otto</span>
                   <ArrowRight className="w-3.5 h-3.5" />

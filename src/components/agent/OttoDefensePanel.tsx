@@ -199,8 +199,12 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
     setConfirmApplyProposal(null);
     setIsBusyId(proposal.id);
     setFeedback(null);
+    const isShadow = proposal.status === 'SHADOW_LOGGED';
     try {
-      const updated = await onDecideProposal(proposal.id, 'APPROVE');
+      const updated = await onDecideProposal(
+        proposal.id,
+        isShadow ? 'SHADOW_AGREE_AND_RUN' : 'APPROVE'
+      );
       if (updated && (updated.status === 'FAILED' || updated.status === 'BLOCKED')) {
         setFeedback({
           ok: false,
@@ -209,7 +213,9 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
       } else {
         setFeedback({
           ok: true,
-          text: `Applied & verified Cloudflare WAF plan '${proposal.title}' (prior snapshot saved).`,
+          text: isShadow
+            ? `Recorded +1 Shadow agreement and applied & verified Cloudflare WAF plan '${proposal.title}' (prior snapshot saved).`
+            : `Applied & verified Cloudflare WAF plan '${proposal.title}' (prior snapshot saved).`,
         });
       }
       await Promise.all([onRefreshDefense(), onRefreshOtto()]);
@@ -721,8 +727,19 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
                         <>
                           <button
                             type="button"
+                            data-testid={`defense-cue-otto-${prop.id}`}
+                            disabled={isBusyId === prop.id}
+                            onClick={() => setConfirmApplyProposal(prop)}
+                            className="btn-primary text-xs py-1 px-3 flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                            title="Record +1 Shadow agreement and apply this Cloudflare WAF rule now (simulating autonomous mode)"
+                          >
+                            <OttoIcon state="IDLE" className="w-3.5 h-3.5" />
+                            <span>{isBusyId === prop.id ? 'Applying...' : 'Let Otto Handle It'}</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => void onDecideProposal(prop.id, 'SHADOW_AGREE')}
-                            className="btn-primary text-xs py-1 px-2.5 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                            className="btn-tonal text-xs py-1 px-2.5 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                           >
                             <ThumbsUp className="w-3.5 h-3.5" />
                             <span>Agree (+1)</span>
@@ -916,20 +933,30 @@ export const OttoDefensePanel: React.FC<OttoDefensePanelProps> = ({
         }}
       />
 
-      {/* Confirm L3 Apply Cloudflare WAF Plan Modal */}
+      {/* Confirm L3 Apply / Shadow Simulation Cloudflare WAF Plan Modal */}
       <ConfirmDangerModal
         isOpen={Boolean(confirmApplyProposal)}
         title={
           confirmApplyProposal
-            ? `Approve & Apply Cloudflare WAF: ${confirmApplyProposal.title}`
+            ? confirmApplyProposal.status === 'SHADOW_LOGGED'
+              ? `Let Otto Handle It (Shadow Simulation): ${confirmApplyProposal.title}`
+              : `Approve & Apply Cloudflare WAF: ${confirmApplyProposal.title}`
             : 'Apply Cloudflare WAF'
         }
         description={
           confirmApplyProposal
-            ? `Otto will capture a full prior ruleset snapshot on Cloudflare, re-validate Home WAN & Family Access L4-06 protections, apply '${confirmApplyProposal.actionId}' on '${confirmApplyProposal.assetSlug}', and register a 1-Click Revert lease.\n\n${confirmApplyProposal.diffPreview || confirmApplyProposal.rcaSummary}`
+            ? `${
+                confirmApplyProposal.status === 'SHADOW_LOGGED'
+                  ? 'Otto will record +1 Shadow agreement, capture '
+                  : 'Otto will capture '
+              }a full prior ruleset snapshot on Cloudflare, re-validate Home WAN & Family Access L4-06 protections, apply '${confirmApplyProposal.actionId}' on '${confirmApplyProposal.assetSlug}', and register a 1-Click Revert lease.\n\n${confirmApplyProposal.diffPreview || confirmApplyProposal.rcaSummary}`
             : ''
         }
-        confirmLabel="Approve & Apply WAF"
+        confirmLabel={
+          confirmApplyProposal?.status === 'SHADOW_LOGGED'
+            ? 'Let Otto Handle It'
+            : 'Approve & Apply WAF'
+        }
         isProcessing={Boolean(confirmApplyProposal && isBusyId === confirmApplyProposal.id)}
         onCancel={() => setConfirmApplyProposal(null)}
         onConfirm={() => {

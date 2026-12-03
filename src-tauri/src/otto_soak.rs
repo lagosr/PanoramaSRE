@@ -777,7 +777,10 @@ pub async fn execute_compiled_otto_action(
             "DEFENSE"
         } else if matches!(
             action_id,
-            "wsh_apt_dist_upgrade" | "stage_worktree_patch" | "deploy_verified_patch"
+            "wsh_apt_dist_upgrade"
+                | "upgrade_cloudflared_tunnel"
+                | "stage_worktree_patch"
+                | "deploy_verified_patch"
         ) {
             "UPGRADE"
         } else {
@@ -1283,7 +1286,10 @@ pub async fn execute_compiled_otto_action(
 
         "renew_ssl_cert" => {
             emit_agent_stream_start(app, &job_id, &stream_title, asset_slug, is_human_approved_l3);
-            let tools_dir = suite_root.join("PanoramaDrSuite").join("tools");
+            let tools_dir = suite_root
+                .join("PanoramaDrSuite")
+                .join("tools")
+                .join("ssl-cert-manager");
             let tools_str = tools_dir.to_string_lossy().to_string();
             let args = vec![
                 "-NoProfile".to_string(),
@@ -1308,6 +1314,12 @@ pub async fn execute_compiled_otto_action(
             match run_res {
                 Ok((code, tail)) => {
                     let ok = code == 0;
+                    if ok {
+                        let _ = app.emit(
+                            "sre://agent-upgrade-radar-updated",
+                            json!({ "actionId": "renew_ssl_cert", "status": "VERIFIED" }),
+                        );
+                    }
                     emit_agent_stream_end(app, &job_id, code);
                     (
                         ok,
@@ -1798,6 +1810,42 @@ pub async fn execute_compiled_otto_action(
             }
             emit_agent_stream_start(app, &job_id, &stream_title, "wsh", true);
             match crate::otto_upgrade::execute_l3_wsh_apt_upgrade(app, job_manager, &job_id).await {
+                Ok((ok, detail, proof)) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO VERIFY] {}", detail));
+                    emit_agent_stream_end(app, &job_id, if ok { 0 } else { 1 });
+                    (
+                        ok,
+                        detail.clone(),
+                        ok,
+                        proof.to_string(),
+                        if ok { "VERIFIED".to_string() } else { "FAILED".to_string() },
+                    )
+                }
+                Err(err) => {
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", err));
+                    emit_agent_stream_end(app, &job_id, 1);
+                    (false, err.clone(), false, err, "FAILED".to_string())
+                }
+            }
+        }
+
+        "upgrade_cloudflared_tunnel" => {
+            if !is_human_approved_l3 {
+                return Err(
+                    "upgrade_cloudflared_tunnel strictly requires Desktop L3 Human Approval"
+                        .to_string(),
+                );
+            }
+            emit_agent_stream_start(app, &job_id, &stream_title, "wsh", true);
+            match crate::otto_upgrade::execute_l3_cloudflared_tunnel_upgrade(
+                app,
+                db,
+                job_manager,
+                &job_id,
+                &suite_root,
+            )
+            .await
+            {
                 Ok((ok, detail, proof)) => {
                     emit_agent_stream_line(app, &job_id, &format!("[OTTO VERIFY] {}", detail));
                     emit_agent_stream_end(app, &job_id, if ok { 0 } else { 1 });

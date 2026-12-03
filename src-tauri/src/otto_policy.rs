@@ -205,6 +205,16 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             cooldown_secs: 3600,
         },
         ActionCatalogSpec {
+            action_id: "upgrade_cloudflared_tunnel",
+            domain: "UPGRADE",
+            label: "Cloudflare Tunnel (cloudflared) Upgrade",
+            description: "Pull and roll out the latest cloudflared container on wsh.panoramadr.com via deploy-cloudflare-tunnel.ps1 -Update under WshRemoteMutation lock with post-rollout version & health verification.",
+            asset_tier: AssetTier::Tier0Critical,
+            default_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L3Approval,
+            cooldown_secs: 3600,
+        },
+        ActionCatalogSpec {
             action_id: "create_bug_handoff",
             domain: "BUG_DIAGNOSTIC",
             label: "Detection-Defect Antigravity Handoff",
@@ -911,5 +921,39 @@ mod tests {
         // Production deploy ceiling is strictly L3Approval even if L2Auto requested
         let deploy = base_req("deploy_verified_patch");
         assert_eq!(evaluate_policy_decision(&deploy).verdict, PolicyVerdict::RequireL3Approval);
+    }
+
+    #[test]
+    fn cloudflared_tunnel_upgrade_is_cataloged_and_clamped_to_l3_approval() {
+        let catalog = compiled_action_catalog();
+        let spec = catalog
+            .iter()
+            .find(|s| s.action_id == "upgrade_cloudflared_tunnel")
+            .expect("upgrade_cloudflared_tunnel registered in compiled catalog");
+        assert_eq!(spec.domain, "UPGRADE");
+        assert_eq!(spec.asset_tier, AssetTier::Tier0Critical);
+        assert_eq!(spec.default_mode, AutonomyMode::L3Approval);
+        assert_eq!(spec.max_allowed_mode, AutonomyMode::L3Approval);
+
+        let mut req = base_req("upgrade_cloudflared_tunnel");
+        req.asset_slug = "wsh".to_string();
+        req.asset_tier = AssetTier::Tier0Critical;
+        req.configured_mode = AutonomyMode::L2Auto;
+        assert_eq!(
+            evaluate_policy_decision(&req).verdict,
+            PolicyVerdict::RequireL3Approval
+        );
+
+        req.configured_mode = AutonomyMode::Shadow;
+        assert_eq!(
+            evaluate_policy_decision(&req).verdict,
+            PolicyVerdict::ShadowOnly
+        );
+
+        req.kill_switch_active = true;
+        assert_eq!(
+            evaluate_policy_decision(&req).verdict,
+            PolicyVerdict::DenyKillSwitch
+        );
     }
 }

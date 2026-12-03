@@ -276,6 +276,8 @@ pub fn run() {
             resolve_otto_handoff_packet,
             clear_open_otto_handoff_packets,
             queue_otto_wsh_upgrade_proposal,
+            queue_otto_cloudflared_upgrade_proposal,
+            cue_otto_upgrade_radar_item,
             set_otto_burn_in_preset
         ])
         .setup(move |app| {

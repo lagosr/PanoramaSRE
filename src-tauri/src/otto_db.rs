@@ -2429,6 +2429,113 @@ impl SreDatabase {
         Ok(())
     }
 
+    pub fn mark_otto_upgrade_radar_item_resolved(&self, id: &str, scanned_at: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE agent_upgrade_radar_items SET status = 'RESOLVED', snoozed_until = NULL, last_scanned_at = ?1 WHERE id = ?2",
+            params![scanned_at, id],
+        )?;
+        Ok(())
+    }
+
+    /// Reconciles the single `infra:cloudflared:version` Upgrade Radar item during
+    /// steady-state sweeps or post-upgrade checks without touching APT/npm/SSL rows.
+    pub fn reconcile_otto_cloudflared_radar_item(
+        &self,
+        item: Option<&OttoUpgradeRadarItemRow>,
+        scanned_at: &str,
+    ) -> Result<()> {
+        const CF_RADAR_ID: &str = "infra:cloudflared:version";
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn();
+
+        let Some(row) = item else {
+            let _ = conn.execute(
+                "UPDATE agent_upgrade_radar_items
+                 SET status = 'RESOLVED', snoozed_until = NULL, last_scanned_at = ?1
+                 WHERE id = ?2 AND status != 'RESOLVED'",
+                params![scanned_at, CF_RADAR_ID],
+            );
+            return Ok(());
+        };
+
+        let existing: Option<(String, Option<String>, Option<String>, String)> = conn
+            .query_row(
+                "SELECT status, snoozed_until, staged_proposal_id, created_at
+                 FROM agent_upgrade_radar_items WHERE id = ?1",
+                params![row.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let (final_status, final_snoozed_until, final_staged_id, final_created_at) = match existing {
+            Some((st, sn, sp, cr)) => {
+                if st == "SNOOZED"
+                    && sn.as_deref().map(|u| u > now.as_str()).unwrap_or(false)
+                {
+                    ("SNOOZED".to_string(), sn, sp, cr)
+                } else {
+                    ("OPEN".to_string(), None, sp, cr)
+                }
+            }
+            None => (
+                row.status.clone(),
+                row.snoozed_until.clone(),
+                row.staged_proposal_id.clone(),
+                if row.created_at.is_empty() {
+                    now.clone()
+                } else {
+                    row.created_at.clone()
+                },
+            ),
+        };
+
+        conn.execute(
+            "INSERT INTO agent_upgrade_radar_items
+             (id, asset_slug, asset_name, hosting_target, category, package_name, current_version, target_version,
+              semver_change, severity, stageable, advisory_summary, evidence_json, status, snoozed_until,
+              staged_proposal_id, last_scanned_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(id) DO UPDATE SET
+                asset_slug = excluded.asset_slug,
+                asset_name = excluded.asset_name,
+                hosting_target = excluded.hosting_target,
+                category = excluded.category,
+                package_name = excluded.package_name,
+                current_version = excluded.current_version,
+                target_version = excluded.target_version,
+                semver_change = excluded.semver_change,
+                severity = excluded.severity,
+                stageable = excluded.stageable,
+                advisory_summary = excluded.advisory_summary,
+                evidence_json = excluded.evidence_json,
+                status = excluded.status,
+                snoozed_until = excluded.snoozed_until,
+                staged_proposal_id = excluded.staged_proposal_id,
+                last_scanned_at = excluded.last_scanned_at",
+            params![
+                row.id,
+                row.asset_slug,
+                row.asset_name,
+                row.hosting_target,
+                row.category,
+                row.package_name,
+                row.current_version,
+                row.target_version,
+                row.semver_change,
+                row.severity,
+                if row.stageable { 1i64 } else { 0i64 },
+                scrub_secrets(&row.advisory_summary),
+                scrub_secrets(&row.evidence_json),
+                final_status,
+                final_snoozed_until,
+                final_staged_id,
+                scanned_at,
+                final_created_at
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_verified_patch_counts_by_app(&self) -> Result<std::collections::HashMap<String, i64>> {
         let mut stmt = self.conn().prepare(
             "SELECT asset_slug, COUNT(*)

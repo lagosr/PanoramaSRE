@@ -3234,6 +3234,219 @@ pub async fn execute_l3_wsh_apt_upgrade(
     ))
 }
 
+/// Builds the exact compiled argument vector for L3 Human-Approved `cloudflared` tunnel rollout.
+pub fn build_cloudflared_upgrade_ps_args() -> Vec<String> {
+    vec![
+        "-NoProfile".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-File".to_string(),
+        r".\deploy-cloudflare-tunnel.ps1".to_string(),
+        "-Update".to_string(),
+    ]
+}
+
+/// Builds a policy-aware `upgrade_cloudflared_tunnel` proposal row for Shadow Burn-In or Desktop L3 Approval.
+pub fn build_cloudflared_upgrade_proposal_row(
+    running_version: Option<&str>,
+    latest_version: Option<&str>,
+    configured_mode: AutonomyMode,
+    trace_run_id: Option<String>,
+    now_iso: &str,
+) -> Option<OttoProposalRow> {
+    if configured_mode == AutonomyMode::Observe {
+        return None;
+    }
+    let status = if configured_mode == AutonomyMode::Shadow {
+        "SHADOW_LOGGED"
+    } else {
+        "PENDING_APPROVAL"
+    };
+    let cur = running_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("current");
+    let lat = latest_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("latest");
+
+    let title = format!(
+        "{}Cloudflare Tunnel Update Ready: cloudflared ({} -> {})",
+        if configured_mode == AutonomyMode::Shadow {
+            "[Shadow Burn-In] "
+        } else {
+            ""
+        },
+        cur,
+        lat
+    );
+
+    let rca_summary = if configured_mode == AutonomyMode::Shadow {
+        format!(
+            "Shadow Burn-In: Otto detected new cloudflared release ({} -> {}) and would cue L3 rollout via deploy-cloudflare-tunnel.ps1 -Update under WshRemoteMutation lock.",
+            cur, lat
+        )
+    } else {
+        format!(
+            "New cloudflared release available ({} -> {}). Approve to run deploy-cloudflare-tunnel.ps1 -Update (pulls cloudflare/cloudflared:latest and verifies container health) under WshRemoteMutation lock.",
+            cur, lat
+        )
+    };
+
+    Some(OttoProposalRow {
+        id: format!("prop-cf-tunnel-{}", &Uuid::new_v4().to_string()[..12]),
+        trace_run_id,
+        domain: "UPGRADE".to_string(),
+        classification: "UPGRADE".to_string(),
+        asset_slug: "wsh".to_string(),
+        asset_tier: AssetTier::Tier0Critical.as_str().to_string(),
+        action_id: "upgrade_cloudflared_tunnel".to_string(),
+        params_json: json!({
+            "packageName": "cloudflared",
+            "currentVersion": running_version,
+            "targetVersion": latest_version,
+            "radarItemId": "infra:cloudflared:version"
+        })
+        .to_string(),
+        title,
+        severity: "MEDIUM".to_string(),
+        confidence: 0.97,
+        rca_summary,
+        evidence_json: json!({
+            "packageName": "cloudflared",
+            "runningVersion": cur,
+            "latestVersion": lat
+        })
+        .to_string(),
+        diff_preview: Some(format!(
+            "- cloudflared: {}\n+ cloudflared: {} (deploy-cloudflare-tunnel.ps1 -Update -> docker compose pull cloudflared && docker compose up -d --remove-orphans)",
+            cur, lat
+        )),
+        rollback_plan_json: Some(
+            json!({
+                "strategy": "cloudflared is a stateless QUIC tunnel container on isolated cf-egress-net (100.64.250.0/24); re-run deploy-cloudflare-tunnel.ps1 or pin previous tag in /opt/cloudflare-tunnel/docker-compose.yml if needed."
+            })
+            .to_string(),
+        ),
+        blast_radius_flags_json: json!([
+            "TIER0_CRITICAL",
+            "CLOUDFLARE_TUNNEL",
+            "L3_HUMAN_APPROVAL_ONLY"
+        ])
+        .to_string(),
+        status: status.to_string(),
+        snoozed_until: None,
+        created_at: now_iso.to_string(),
+        decided_at: None,
+        executed_at: None,
+        verification_result_json: None,
+    })
+}
+
+/// L3 Human-Approved only: Runs `PanoramaDrSuite/tools/cloudflare-tunnel/deploy-cloudflare-tunnel.ps1 -Update`
+/// under `ResourceLock::WshRemoteMutation`, refreshes WSH snapshot & tunnel version status,
+/// and marks `infra:cloudflared:version` resolved when the container matches upstream.
+pub async fn execute_l3_cloudflared_tunnel_upgrade(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    job_manager: &Arc<JobManager>,
+    job_id: &str,
+    suite_root: &Path,
+) -> Result<(bool, String, Value), String> {
+    let tools_dir = suite_root
+        .join("PanoramaDrSuite")
+        .join("tools")
+        .join("cloudflare-tunnel");
+    let script_path = tools_dir.join("deploy-cloudflare-tunnel.ps1");
+    if !script_path.is_file() {
+        return Err(format!(
+            "Cloudflare Tunnel deployer script not found at '{}'",
+            script_path.display()
+        ));
+    }
+
+    let args = build_cloudflared_upgrade_ps_args();
+    let (code, out) = {
+        let maybe_wsh_lock = job_manager.get_lock(ResourceLock::WshRemoteMutation).await;
+        let _wsh_guard = match &maybe_wsh_lock {
+            Some(arc) => Some(arc.lock().await),
+            None => None,
+        };
+        run_streamed_step(app, job_manager, job_id, "pwsh.exe", &args, &tools_dir, 300).await?
+    };
+
+    if code != 0 {
+        let detail = format!("deploy-cloudflare-tunnel.ps1 -Update exited {}.", code);
+        let proof = json!({
+            "verified": false,
+            "exitCode": code,
+            "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
+        });
+        return Ok((false, detail, proof));
+    }
+
+    emit_upgrade_stream_line(
+        app,
+        job_id,
+        "[OTTO VERIFY] Refreshing WSH snapshot and verifying running cloudflared version...",
+    );
+
+    let fresh_raw = fetch_wsh_snapshot(None, Some("--fast".to_string()), Some(true))
+        .await
+        .ok()
+        .and_then(|snap| {
+            snap.cloudflared
+                .get("version_raw")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let cf_status = check_cloudflare_tunnel_version_internal(fresh_raw, false, db).await;
+    let out_lower = out.to_ascii_lowercase();
+    let script_confirmed = out_lower.contains("deployed successfully")
+        || out_lower.contains("already at the latest version");
+    let ok = !cf_status.update_available || script_confirmed;
+
+    if ok {
+        let now_iso = Utc::now().to_rfc3339();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.mark_otto_upgrade_radar_item_resolved("infra:cloudflared:version", &now_iso);
+        }
+        let _ = app.emit(
+            "sre://agent-upgrade-radar-updated",
+            json!({ "radarItemId": "infra:cloudflared:version", "status": "RESOLVED" }),
+        );
+    }
+
+    let running_label = cf_status.running_version.as_deref().unwrap_or("updated");
+    let latest_label = cf_status.latest_version.as_deref().unwrap_or("latest");
+    let detail = if !cf_status.update_available {
+        format!(
+            "Cloudflare Tunnel upgraded & verified cleanly (cloudflared running {}, latest {}).",
+            running_label, latest_label
+        )
+    } else {
+        format!(
+            "Cloudflare Tunnel rollout completed (running {}, upstream {}).",
+            running_label, latest_label
+        )
+    };
+
+    Ok((
+        ok,
+        detail,
+        json!({
+            "verified": ok,
+            "exitCode": code,
+            "runningVersion": cf_status.running_version,
+            "latestVersion": cf_status.latest_version,
+            "updateAvailable": cf_status.update_available,
+            "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
+        }),
+    ))
+}
+
 // ============================================================================
 // Phase 4 Automated Security, Isolation & Guardrail Unit Tests
 // ============================================================================
@@ -3427,5 +3640,55 @@ mod tests {
         assert_eq!(items[1].category, "WSH_APT_STANDARD");
         assert_eq!(items[1].severity, "LOW");
         assert!(!items[1].stageable);
+    }
+
+    #[test]
+    fn test_cloudflared_upgrade_ps_args_and_proposal_builder() {
+        let args = build_cloudflared_upgrade_ps_args();
+        assert_eq!(
+            args,
+            vec![
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r".\deploy-cloudflare-tunnel.ps1",
+                "-Update"
+            ]
+        );
+
+        assert!(build_cloudflared_upgrade_proposal_row(
+            Some("2026.11.2"),
+            Some("2026.12.0"),
+            AutonomyMode::Observe,
+            None,
+            "2026-12-03T00:00:00Z"
+        )
+        .is_none());
+
+        let shadow = build_cloudflared_upgrade_proposal_row(
+            Some("2026.11.2"),
+            Some("2026.12.0"),
+            AutonomyMode::Shadow,
+            Some("trace-1".to_string()),
+            "2026-12-03T00:00:00Z",
+        )
+        .expect("shadow cloudflared proposal");
+        assert_eq!(shadow.status, "SHADOW_LOGGED");
+        assert_eq!(shadow.action_id, "upgrade_cloudflared_tunnel");
+        assert_eq!(shadow.asset_tier, "TIER0_CRITICAL");
+        assert!(shadow.title.contains("[Shadow Burn-In]"));
+
+        let l3 = build_cloudflared_upgrade_proposal_row(
+            Some("2026.11.2"),
+            Some("2026.12.0"),
+            AutonomyMode::L3Approval,
+            Some("trace-2".to_string()),
+            "2026-12-03T00:00:00Z",
+        )
+        .expect("l3 cloudflared proposal");
+        assert_eq!(l3.status, "PENDING_APPROVAL");
+        assert_eq!(l3.action_id, "upgrade_cloudflared_tunnel");
+        assert!(l3.title.contains("2026.11.2 -> 2026.12.0"));
     }
 }

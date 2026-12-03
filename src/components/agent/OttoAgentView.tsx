@@ -59,6 +59,7 @@ import { AskOttoPanel } from './AskOttoPanel';
 import { OttoDefensePanel } from './OttoDefensePanel';
 import {
   OttoUpgradeRadarPanel,
+  getOttoRadarCueAction,
   isHighImpactActionableRadarItem,
 } from './OttoUpgradeRadarPanel';
 import { OttoIcon } from './OttoAvatar';
@@ -151,6 +152,7 @@ interface OttoAgentViewProps {
   onEvaluateSteadyState?: () => Promise<string | void>;
   onQueueBuildKitPruneProposal?: () => Promise<void>;
   onQueueWshUpgradeProposal?: () => Promise<void>;
+  onPostProposalExecuted?: (proposal: OttoProposalRow) => Promise<void> | void;
   onApplyBurnInPreset?: (preset: 'full_shadow' | 'hybrid_default') => Promise<void>;
   lastAutoBurnInSweepAt?: string | null;
   onNotify?: (message: string, type?: 'success' | 'error' | 'pending') => void;
@@ -234,6 +236,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   onEvaluateSteadyState,
   onQueueBuildKitPruneProposal,
   onQueueWshUpgradeProposal,
+  onPostProposalExecuted,
   onApplyBurnInPreset,
   lastAutoBurnInSweepAt = null,
   onNotify,
@@ -257,7 +260,9 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [showAddressedProposalsZippy, setShowAddressedProposalsZippy] = useState(false);
   const [expandedProposalIds, setExpandedProposalIds] = useState<Record<string, boolean>>({});
   const [confirmApproveProposal, setConfirmApproveProposal] = useState<OttoProposalRow | null>(null);
+  const [confirmCueRadarItem, setConfirmCueRadarItem] = useState<OttoUpgradeRadarItemRow | null>(null);
   const [isExecutingProposalId, setIsExecutingProposalId] = useState<string | null>(null);
+  const [cueingRadarItemId, setCueingRadarItemId] = useState<string | null>(null);
   const [radarSnapshot, setRadarSnapshot] = useState<OttoUpgradeRadarSnapshot | null>(null);
   const [isLoadingRadar, setIsLoadingRadar] = useState(false);
   const [isScanningRadar, setIsScanningRadar] = useState(false);
@@ -705,8 +710,12 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     setConfirmApproveProposal(null);
     setIsExecutingProposalId(proposal.id);
     setProbeFeedback(null);
+    const isShadow = proposal.status === 'SHADOW_LOGGED';
     try {
-      const updated = await onDecideProposal(proposal.id, 'APPROVE');
+      const updated = await onDecideProposal(
+        proposal.id,
+        isShadow ? 'SHADOW_AGREE_AND_RUN' : 'APPROVE'
+      );
       if (updated && (updated.status === 'FAILED' || updated.status === 'BLOCKED')) {
         let detail = `Action '${proposal.actionId}' ended with status ${updated.status}.`;
         if (updated.verificationResultJson) {
@@ -726,13 +735,54 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
       } else {
         setProbeFeedback({
           ok: true,
-          text: `Executed & verified '${proposal.actionId}' on '${proposal.assetSlug}'.`,
+          text: isShadow
+            ? `Recorded +1 Shadow agreement and executed & verified '${proposal.actionId}' on '${proposal.assetSlug}'.`
+            : `Executed & verified '${proposal.actionId}' on '${proposal.assetSlug}'.`,
         });
       }
     } catch (err) {
       setProbeFeedback({ ok: false, text: `Execution failed: ${String(err)}` });
     } finally {
       setIsExecutingProposalId(null);
+    }
+  };
+
+  const handleConfirmCueRadarItem = async (item: OttoUpgradeRadarItemRow) => {
+    setConfirmCueRadarItem(null);
+    setCueingRadarItemId(item.id);
+    setProbeFeedback(null);
+    try {
+      const updated = await invoke<OttoProposalRow>('cue_otto_upgrade_radar_item', {
+        radarItemId: item.id,
+      });
+      const ok = updated.status !== 'FAILED' && updated.status !== 'BLOCKED';
+      let detail = ok
+        ? `Otto handled '${item.packageName}' via '${updated.actionId}' (${updated.status}).`
+        : `Otto execution for '${item.packageName}' ended with status ${updated.status}.`;
+      if (updated.verificationResultJson) {
+        try {
+          const parsed = JSON.parse(updated.verificationResultJson) as {
+            verifyDetail?: string;
+            execDetail?: string;
+            reason?: string;
+          };
+          if (parsed.reason || parsed.verifyDetail || parsed.execDetail) {
+            detail = parsed.reason || parsed.verifyDetail || parsed.execDetail || detail;
+          }
+        } catch {
+          // keep default detail
+        }
+      }
+      setProbeFeedback({ ok, text: detail });
+      onNotify?.(detail, ok ? 'success' : 'error');
+      await Promise.all([loadUpgradeRadar(), onRefreshOtto()]);
+      await onPostProposalExecuted?.(updated);
+    } catch (err) {
+      const errMsg = `Otto could not execute '${item.packageName}': ${String(err)}`;
+      setProbeFeedback({ ok: false, text: errMsg });
+      onNotify?.(errMsg, 'error');
+    } finally {
+      setCueingRadarItemId(null);
     }
   };
 
@@ -1053,13 +1103,17 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           loading={isLoadingRadar}
           scanning={isScanningRadar}
           stagingItemId={stagingRadarItemId}
+          cueingRadarItemId={cueingRadarItemId}
           killSwitchActive={Boolean(status?.agentState.killSwitchActive)}
           lastStagingResult={lastStagingResult}
           wshUpgradeProposal={activeWshUpgradeProposal}
+          proposals={proposals}
           queuedHandoffs={openHandoffs}
           sendingRadarHandoffId={sendingRadarHandoffId}
           copiedHandoffId={copiedHandoffId}
           onQueueWshUpgrade={onQueueWshUpgradeProposal ? () => void handleQueueWshUpgrade() : undefined}
+          onCueRadarItem={(item) => setConfirmCueRadarItem(item)}
+          onCueProposal={(prop) => setConfirmApproveProposal(prop)}
           onSendRadarItemToMcp={(item) => void handleSendRadarItemToAntigravityMcp(item)}
           onCopyHandoffCommand={(pkt) => void handleCopyHandoffCommand(pkt)}
           onRunScan={(includeApt) => void handleRunUpgradeRadarScan(includeApt)}
@@ -1207,8 +1261,19 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
+                        data-testid={`traces-cue-otto-${sp.id}`}
+                        disabled={isKillSwitchActive || isExecutingProposalId === sp.id}
+                        onClick={() => setConfirmApproveProposal(sp)}
+                        className="btn-primary text-xs py-1 px-2.5 flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                        title="Record +1 Shadow agreement and execute what Otto proposed (simulating autonomous mode)"
+                      >
+                        <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                        <span>{isExecutingProposalId === sp.id ? 'Executing...' : 'Let Otto Handle It'}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void onDecideProposal(sp.id, 'SHADOW_AGREE')}
-                        className="btn-primary text-xs py-1 px-2.5 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                        className="btn-tonal text-xs py-1 px-2.5 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                       >
                         <ThumbsUp className="w-3.5 h-3.5" />
                         <span>Agree (+1)</span>
@@ -1606,8 +1671,19 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                           <>
                             <button
                               type="button"
+                              data-testid={`approvals-cue-otto-${p.id}`}
+                              disabled={isKillSwitchActive || isExecutingThis}
+                              onClick={() => setConfirmApproveProposal(p)}
+                              className="btn-primary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                              title="Record +1 Shadow agreement and execute what Otto proposed (simulating autonomous mode)"
+                            >
+                              <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                              <span>{isExecutingThis ? 'Executing...' : 'Let Otto Handle It'}</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => void onDecideProposal(p.id, 'SHADOW_AGREE')}
-                              className="btn-primary text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                              className="btn-tonal text-xs flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                             >
                               <ThumbsUp className="w-3.5 h-3.5" />
                               <span>Agree (+1)</span>
@@ -1995,23 +2071,31 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
         onClose={() => setInspectedTraceId(null)}
       />
 
-      {/* L3 Desktop Approval Confirmation Modal (Solid Surface + Policy Re-Validation) */}
+      {/* L3 Desktop Approval & Shadow Autonomous Simulation Confirmation Modal */}
       <ConfirmDangerModal
         isOpen={Boolean(confirmApproveProposal)}
         title={
           confirmApproveProposal
-            ? `Approve & Execute: ${confirmApproveProposal.title}`
+            ? confirmApproveProposal.status === 'SHADOW_LOGGED'
+              ? `Let Otto Handle It (Shadow Simulation): ${confirmApproveProposal.title}`
+              : `Approve & Execute: ${confirmApproveProposal.title}`
             : 'Approve L3 Action'
         }
         description={
           confirmApproveProposal
-            ? `Otto will re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
+            ? confirmApproveProposal.status === 'SHADOW_LOGGED'
+              ? `Otto will record +1 Shadow agreement, re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
+              : `Otto will re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
             : ''
         }
         confirmWord={
           confirmApproveProposal?.assetTier === 'TIER0_CRITICAL' ? 'CONFIRM' : undefined
         }
-        confirmLabel="Approve & Execute"
+        confirmLabel={
+          confirmApproveProposal?.status === 'SHADOW_LOGGED'
+            ? 'Let Otto Handle It'
+            : 'Approve & Execute'
+        }
         onCancel={() => setConfirmApproveProposal(null)}
         onConfirm={() => {
           if (confirmApproveProposal) {
@@ -2019,6 +2103,29 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           }
         }}
       />
+
+      {/* Upgrade Radar Autonomous Simulation Confirmation Modal */}
+      {(() => {
+        const cueMeta = confirmCueRadarItem
+          ? getOttoRadarCueAction(confirmCueRadarItem, proposals)
+          : null;
+        return (
+          <ConfirmDangerModal
+            isOpen={Boolean(confirmCueRadarItem && cueMeta)}
+            title={cueMeta?.confirmTitle || 'Let Otto Handle Upgrade'}
+            description={cueMeta?.confirmDescription || ''}
+            confirmWord={cueMeta?.assetTier === 'TIER0_CRITICAL' ? 'CONFIRM' : undefined}
+            confirmLabel={cueMeta?.label || 'Let Otto Handle It'}
+            isProcessing={Boolean(confirmCueRadarItem && cueingRadarItemId === confirmCueRadarItem.id)}
+            onCancel={() => setConfirmCueRadarItem(null)}
+            onConfirm={() => {
+              if (confirmCueRadarItem) {
+                void handleConfirmCueRadarItem(confirmCueRadarItem);
+              }
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

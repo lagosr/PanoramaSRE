@@ -95,6 +95,7 @@ interface CommandCenterViewProps {
   pendingOttoProposals?: OttoProposalRow[];
   onOpenOtto?: () => void;
   onOpenOttoApprovals?: () => void;
+  onCueOttoProposal?: (proposal: OttoProposalRow) => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
 }
 
@@ -146,6 +147,7 @@ export function CommandCenterView({
   pendingOttoProposals = [],
   onOpenOtto,
   onOpenOttoApprovals,
+  onCueOttoProposal,
   onAskOtto,
 }: CommandCenterViewProps) {
   const [selectedApp, setSelectedApp] = useState<DiscoveredApp | null>(null);
@@ -380,6 +382,7 @@ export function CommandCenterView({
         onRunPenetrationAudit={onRunPenetrationAudit}
         onAskOtto={onAskOtto}
         onOpenOttoApprovals={onOpenOttoApprovals ?? onOpenOtto}
+        onCueOttoProposal={onCueOttoProposal}
       />
 
       {/* Zone 2: Symmetric 6-Domain Executive System Posture Scorecard */}

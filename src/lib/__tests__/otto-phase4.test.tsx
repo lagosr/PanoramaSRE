@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { OttoUpgradeRadarPanel } from '../../components/agent/OttoUpgradeRadarPanel';
+import {
+  OttoUpgradeRadarPanel,
+  getOttoRadarCueAction,
+} from '../../components/agent/OttoUpgradeRadarPanel';
 import { OttoAgentView } from '../../components/agent/OttoAgentView';
+import { OttoDefensePanel } from '../../components/agent/OttoDefensePanel';
+import { AskOttoPanel } from '../../components/agent/AskOttoPanel';
+import { PriorityAttentionQueue } from '../../components/hud/PriorityAttentionQueue';
+import { AlertsInboxDrawer } from '../../components/layout/AlertsInboxDrawer';
 import { DietPiHostView } from '../../components/dietpi/DietPiHostView';
 import { McpBridgeBanner } from '../../components/local-dev/McpBridgeBanner';
 import { FleetAppCard } from '../../components/hud/FleetAppCard';
@@ -869,5 +876,326 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(outboxHtml).toContain('approvals-addressed-zippy');
     expect(outboxHtml).toContain('Addressed &amp; History (1)');
     expect(outboxHtml).not.toContain('addressed-proposal-prop-wsh-verified');
+  });
+
+  it('renders Let Otto Handle It autonomous-simulation cues across Upgrade Radar, Shadow cards, Defense, Ask Otto, HUD, Alerts Drawer, and DietPi Host', () => {
+    const cfRadarItem = {
+      id: 'infra:cloudflared:version',
+      assetSlug: 'wsh',
+      assetName: 'Cloudflare Tunnel (cloudflared)',
+      hostingTarget: 'wsh-docker-service',
+      category: 'CLOUDFLARED',
+      packageName: 'cloudflared',
+      currentVersion: '2026.11.2',
+      targetVersion: '2026.12.0',
+      semverChange: 'INFRA',
+      severity: 'MEDIUM',
+      stageable: false,
+      advisorySummary: 'New cloudflared release available (2026.11.2 -> 2026.12.0).',
+      evidenceJson: '{}',
+      status: 'OPEN',
+      snoozedUntil: null,
+      stagedProposalId: null,
+      lastScannedAt: '2026-12-03T12:00:00Z',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    const sslRadarItem = {
+      id: 'infra:ssl:wsh.panoramadr.com',
+      assetSlug: 'pki',
+      assetName: 'Edge TLS / PKI',
+      hostingTarget: 'wsh-host',
+      category: 'SSL_CERT',
+      packageName: 'wsh.panoramadr.com',
+      currentVersion: '14d',
+      targetVersion: '90d',
+      semverChange: 'INFRA',
+      severity: 'HIGH',
+      stageable: false,
+      advisorySummary: 'TLS cert expires in 14d.',
+      evidenceJson: '{}',
+      status: 'OPEN',
+      snoozedUntil: null,
+      stagedProposalId: null,
+      lastScannedAt: '2026-12-03T12:00:00Z',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    const majorCveItem = {
+      id: 'app:water:cve:tar',
+      assetSlug: 'water',
+      assetName: 'WaterAnalyzer',
+      hostingTarget: 'wsh-docker',
+      category: 'NPM_CVE',
+      packageName: 'tar',
+      currentVersion: '<=8.0.1',
+      targetVersion: '8.1.2',
+      semverChange: 'MAJOR',
+      severity: 'HIGH',
+      stageable: false,
+      advisorySummary: 'HIGH prod CVE requiring Major upgrade.',
+      evidenceJson: JSON.stringify({ ownership: 'direct_prod', isDirect: true }),
+      status: 'OPEN',
+      snoozedUntil: null,
+      stagedProposalId: null,
+      lastScannedAt: '2026-12-03T12:00:00Z',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    const stagedPatchItem = {
+      id: 'app:water:cve:dompurify',
+      assetSlug: 'water',
+      assetName: 'WaterAnalyzer',
+      hostingTarget: 'wsh-docker',
+      category: 'NPM_CVE',
+      packageName: 'dompurify',
+      currentVersion: '3.4.10',
+      targetVersion: '3.4.12',
+      semverChange: 'PATCH',
+      severity: 'MEDIUM',
+      stageable: true,
+      advisorySummary: 'Staged verified patch ready.',
+      evidenceJson: JSON.stringify({ ownership: 'direct_prod', isDirect: true }),
+      status: 'STAGED',
+      snoozedUntil: null,
+      stagedProposalId: 'prop-water-staged',
+      lastScannedAt: '2026-12-03T12:00:00Z',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    const stagedPatchProposal: OttoProposalRow = {
+      id: 'prop-water-staged',
+      traceRunId: 'trace-water-1',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'water',
+      assetTier: 'TIER1_CHILD_APP',
+      actionId: 'deploy_verified_patch',
+      paramsJson: '{"packageName":"dompurify","targetVersion":"3.4.12"}',
+      title: 'Verified Patch Ready: WaterAnalyzer (dompurify -> 3.4.12)',
+      severity: 'MEDIUM',
+      confidence: 0.96,
+      rcaSummary: 'Worktree verified.',
+      evidenceJson: '{}',
+      diffPreview: '+ dompurify 3.4.12',
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '[]',
+      status: 'PENDING_APPROVAL',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    expect(getOttoRadarCueAction(cfRadarItem, [])?.actionId).toBe('upgrade_cloudflared_tunnel');
+    expect(getOttoRadarCueAction(sslRadarItem, [])?.actionId).toBe('renew_ssl_cert');
+    expect(getOttoRadarCueAction(majorCveItem, [])).toBeNull();
+    expect(getOttoRadarCueAction(stagedPatchItem, [stagedPatchProposal])?.actionId).toBe(
+      'deploy_verified_patch'
+    );
+
+    const radarSnap = makeRadarSnapshot({
+      items: [cfRadarItem, sslRadarItem, majorCveItem],
+    });
+    const radarHtml = renderToStaticMarkup(
+      <OttoUpgradeRadarPanel
+        snapshot={radarSnap}
+        proposals={[stagedPatchProposal]}
+        onCueRadarItem={vi.fn()}
+        onCueProposal={vi.fn()}
+        onSendRadarItemToMcp={vi.fn()}
+        onRunScan={vi.fn()}
+        onStageItem={vi.fn()}
+        onSnoozeItem={vi.fn()}
+        onPruneWorktrees={vi.fn()}
+        onOpenApprovalQueue={vi.fn()}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+    expect(radarHtml).toContain('radar-cue-otto-btn-infra:cloudflared:version');
+    expect(radarHtml).toContain('radar-cue-otto-btn-infra:ssl:wsh.panoramadr.com');
+    expect(radarHtml).toContain('Let Otto Handle It');
+    expect(radarHtml).toContain('radar-send-mcp-btn-app:water:cve:tar');
+    expect(radarHtml).not.toContain('radar-cue-otto-btn-app:water:cve:tar');
+
+    const shadowCfProposal: OttoProposalRow = {
+      id: 'prop-cf-shadow',
+      traceRunId: 'trace-cf-shadow',
+      domain: 'UPGRADE',
+      classification: 'UPGRADE',
+      assetSlug: 'wsh',
+      assetTier: 'TIER0_CRITICAL',
+      actionId: 'upgrade_cloudflared_tunnel',
+      paramsJson: '{}',
+      title: '[Shadow Burn-In] Cloudflare Tunnel Update Ready: cloudflared (2026.11.2 -> 2026.12.0)',
+      severity: 'MEDIUM',
+      confidence: 0.97,
+      rcaSummary: 'Shadow dry-run would upgrade cloudflared.',
+      evidenceJson: '{}',
+      diffPreview: '- cloudflared: 2026.11.2\n+ cloudflared: 2026.12.0',
+      rollbackPlanJson: '{}',
+      blastRadiusFlagsJson: '["TIER0_CRITICAL"]',
+      status: 'SHADOW_LOGGED',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
+    const shadowApprovalsHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('water', 'WaterAnalyzer')]}
+        status={null}
+        policies={[]}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[shadowCfProposal]}
+        initialSubView="approvals"
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(shadowApprovalsHtml).toContain('approvals-cue-otto-prop-cf-shadow');
+    expect(shadowApprovalsHtml).toContain('Let Otto Handle It');
+    expect(shadowApprovalsHtml).not.toContain('<select');
+
+    const shadowTracesHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('water', 'WaterAnalyzer')]}
+        status={null}
+        policies={[]}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[shadowCfProposal]}
+        initialSubView="traces"
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(shadowTracesHtml).toContain('traces-cue-otto-prop-cf-shadow');
+
+    const defenseShadowProposal: OttoProposalRow = {
+      ...shadowCfProposal,
+      id: 'prop-def-shadow',
+      domain: 'DEFENSE',
+      actionId: 'apply_cf_temp_challenge',
+      assetSlug: 'parakith.com',
+      assetTier: 'TIER2_EXTERNAL_EDGE',
+      title: '[Shadow Burn-In] Temporary 60m Managed Challenge',
+    };
+    const defenseHtml = renderToStaticMarkup(
+      <OttoDefensePanel
+        overview={{
+          cfConfigured: true,
+          exposureProfile: {
+            strictPrivateHosts: ['wsh.panoramadr.com'],
+            publicWebHosts: ['parakith.com'],
+            apexMonitorHosts: ['panoramadr.com'],
+            activeBasePaths: ['/auth', '/water'],
+            lanOnlyAppliances: ['ui.panoramadr.com'],
+            wshStackSummary: 'Next.js 16 + SQLite WAL',
+            publicWebStackSummary: 'CF Pages + D1',
+            zeroWanPortForwards: true,
+          },
+          activeLeases: [],
+          leaseHistory: [],
+          droppedNoise24h: {
+            totalEvents: 0,
+            absentStack: 0,
+            edgeBlockedZeroOrigin: 0,
+            static404Crawler: 0,
+            wanDefaultDeny: 0,
+            totalRequests: 0,
+          },
+          recentDroppedNoise: [],
+          defenseProposals: [defenseShadowProposal],
+        }}
+        onRefreshDefense={vi.fn().mockResolvedValue(undefined)}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onInspectTrace={vi.fn()}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(defenseHtml).toContain('defense-cue-otto-prop-def-shadow');
+    expect(defenseHtml).toContain('Let Otto Handle It');
+
+    const askHtml = renderToStaticMarkup(
+      <AskOttoPanel
+        apps={[]}
+        runtimeState="IDLE"
+        geminiConfigured={true}
+        proposals={[shadowCfProposal]}
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onInspectTrace={vi.fn()}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(askHtml).not.toContain('<select');
+
+    const hudQueueHtml = renderToStaticMarkup(
+      <PriorityAttentionQueue
+        incidents={[]}
+        isInitialSyncComplete={true}
+        pendingOttoProposals={[stagedPatchProposal]}
+        onAction={vi.fn()}
+        onOpenOttoApprovals={vi.fn()}
+        onCueOttoProposal={vi.fn()}
+      />
+    );
+    expect(hudQueueHtml).toContain('hud-cue-otto-prop-water-staged');
+    expect(hudQueueHtml).toContain('Let Otto Handle It');
+
+    const drawerHtml = renderToStaticMarkup(
+      <AlertsInboxDrawer
+        isOpen={true}
+        onClose={vi.fn()}
+        alerts={[]}
+        pendingOttoProposals={[stagedPatchProposal]}
+        onOpenOttoApprovals={vi.fn()}
+        onCueOttoProposal={vi.fn()}
+      />
+    );
+    expect(drawerHtml).toContain('alerts-cue-otto-prop-water-staged');
+    expect(drawerHtml).toContain('Let Otto Handle It');
+
+    const dietpiSnap: WshSnapshot = {
+      mode: '--fast',
+      hostname: 'wsh',
+      kernel: '6.6.62',
+      uptime_secs: 1000,
+      dietpi_version: '9.10.0',
+      dietpi_update_available: '9.11.2',
+      reboot_required: false,
+      rpi_throttled: '0x0',
+      services: {},
+      listening_ports: [],
+      lighttpd_routes_raw: '',
+      containers: [],
+      container_stats: [],
+      images: [],
+      cloudflared: {},
+      apt_upgradable_raw: 'openssl/bookworm-security 3.0.15 arm64 [upgradable from: 3.0.14]',
+      data_volumes_raw: '',
+      docker_df: [],
+      release_ledgers: {},
+    };
+    const dietpiCueHtml = renderToStaticMarkup(
+      <DietPiHostView
+        snapshot={dietpiSnap}
+        isLoading={false}
+        onRefresh={vi.fn()}
+        onTriggerAction={vi.fn()}
+        onTriggerReboot={vi.fn()}
+        wshUpgradeProposal={shadowCfProposal}
+        onOpenOttoApprovals={vi.fn()}
+        onCueOttoProposal={vi.fn()}
+      />
+    );
+    expect(dietpiCueHtml).toContain('dietpi-cue-otto-wsh-btn');
+    expect(dietpiCueHtml).toContain('Let Otto Handle It');
   });
 });

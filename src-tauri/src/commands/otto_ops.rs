@@ -121,7 +121,7 @@ pub struct SendOttoChatMessageResult {
 #[serde(rename_all = "camelCase")]
 pub struct DecideOttoProposalInput {
     pub proposal_id: String,
-    pub decision: String, // APPROVE | REJECT | SNOOZE_24H | SHADOW_AGREE | SHADOW_DISAGREE
+    pub decision: String, // APPROVE | SHADOW_AGREE_AND_RUN | REJECT | SNOOZE_24H | SHADOW_AGREE | SHADOW_DISAGREE
     pub note: Option<String>,
 }
 
@@ -762,7 +762,7 @@ Whenever analyzing Threat SOC findings, internal perimeter alerts, or external a
    - You NEVER emit raw shell commands for autonomous execution.
    - You NEVER propose mutating production SQLite DBs, flushing iptables, touching `.ssh/`, `.env.local.keys`, bumping Major/Minor SemVer versions, or blocking Protected Allowlist/LAN/Cloudflare/health/JWKS targets.
 3. **Optional Structured Proposal Block:**
-   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
+   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
 ```otto-proposal
 {
   "actionId": "create_bug_handoff",
@@ -1136,7 +1136,18 @@ pub async fn decide_otto_proposal(
     };
 
     let norm_decision = input.decision.trim().to_ascii_uppercase();
-    if norm_decision == "APPROVE" {
+    if norm_decision == "APPROVE" || norm_decision == "SHADOW_AGREE_AND_RUN" {
+        if norm_decision == "SHADOW_AGREE_AND_RUN" || existing.status == "SHADOW_LOGGED" {
+            if let Ok(guard) = db.lock() {
+                let _ = guard.record_shadow_feedback(&existing.action_id, true);
+            }
+        }
+        let default_note = if norm_decision == "SHADOW_AGREE_AND_RUN" {
+            Some("Operator cued Otto autonomous simulation from Shadow Burn-In")
+        } else {
+            None
+        };
+        let effective_note = input.note.as_deref().or(default_note);
         let db_arc = Arc::clone(db.inner());
         let rt_arc = Arc::clone(runtime.inner());
         let jm_arc = Arc::clone(job_manager.inner());
@@ -1152,7 +1163,7 @@ pub async fn decide_otto_proposal(
             Some(&existing.id),
             existing.trace_run_id.as_deref(),
             true,
-            input.note.as_deref(),
+            effective_note,
         )
         .await?;
 
@@ -1176,6 +1187,12 @@ pub async fn decide_otto_proposal(
             let _ = app.emit(
                 "sre://agent-handoffs-updated",
                 json!({ "proposalId": existing.id, "resolvedCount": resolved_handoffs }),
+            );
+        }
+        if existing.domain.eq_ignore_ascii_case("UPGRADE") {
+            let _ = app.emit(
+                "sre://agent-upgrade-radar-updated",
+                json!({ "proposalId": existing.id, "status": reloaded.status }),
             );
         }
         return Ok(reloaded);
@@ -3196,6 +3213,99 @@ pub async fn evaluate_otto_steady_state(
                 if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
                     &wsh_items,
                     wsh_mode,
+                    Some(tid.clone()),
+                    &now_iso,
+                ) {
+                    let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                    let title_copy = prop.title.clone();
+                    let rca_copy = prop.rca_summary.clone();
+                    let pid = prop.id.clone();
+                    if guard.insert_otto_proposal(&prop).is_ok() {
+                        proposals_created.push(pid);
+                        if is_l3_pending {
+                            wsh_l3_pushover_items.push(FormattedBulletItem {
+                                label: title_copy,
+                                detail: rca_copy,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Cloudflare Tunnel (cloudflared) Version Sensing (Zero extra SSH SYNs — uses cached/ETag status)
+        if let Some(cf_update_avail) = input.cloudflared_update_available {
+            evaluated_checks += 1;
+            let cf_radar_row = if cf_update_avail {
+                Some(OttoUpgradeRadarItemRow {
+                    id: "infra:cloudflared:version".to_string(),
+                    asset_slug: "wsh".to_string(),
+                    asset_name: "Cloudflare Tunnel (cloudflared)".to_string(),
+                    hosting_target: "wsh-docker-service".to_string(),
+                    category: "CLOUDFLARED".to_string(),
+                    package_name: "cloudflared".to_string(),
+                    current_version: input.cloudflared_running_version.clone(),
+                    target_version: input.cloudflared_latest_version.clone(),
+                    semver_change: "INFRA".to_string(),
+                    severity: "MEDIUM".to_string(),
+                    stageable: false,
+                    advisory_summary: format!(
+                        "New cloudflared release available ({} -> {}). Review and apply via L3 WSH Tunnel rollout.",
+                        input.cloudflared_running_version.as_deref().unwrap_or("unknown"),
+                        input.cloudflared_latest_version.as_deref().unwrap_or("latest")
+                    ),
+                    evidence_json: json!({
+                        "runningVersion": input.cloudflared_running_version,
+                        "latestVersion": input.cloudflared_latest_version,
+                        "source": "steady_state_sweep"
+                    })
+                    .to_string(),
+                    status: "OPEN".to_string(),
+                    snoozed_until: None,
+                    staged_proposal_id: None,
+                    last_scanned_at: now_iso.clone(),
+                    created_at: now_iso.clone(),
+                })
+            } else {
+                None
+            };
+            let _ = guard.reconcile_otto_cloudflared_radar_item(cf_radar_row.as_ref(), &now_iso);
+            wsh_radar_updated = true;
+
+            let _ = guard.append_otto_trace_step(
+                &tid,
+                step_idx,
+                "STAGE0_GATE",
+                &format!(
+                    "Cloudflare Tunnel (cloudflared) check: running={}, latest={}, update_available={}",
+                    input.cloudflared_running_version.as_deref().unwrap_or("unknown"),
+                    input.cloudflared_latest_version.as_deref().unwrap_or("unknown"),
+                    cf_update_avail
+                ),
+                if cf_update_avail { "WARN" } else { "OK" },
+                0,
+                None,
+                Some(
+                    &json!({
+                        "runningVersion": input.cloudflared_running_version,
+                        "latestVersion": input.cloudflared_latest_version,
+                        "updateAvailable": cf_update_avail
+                    })
+                    .to_string(),
+                ),
+            );
+            step_idx += 1;
+
+            if cf_update_avail && !has_open_proposal("upgrade_cloudflared_tunnel", "wsh") {
+                let cf_mode = policies
+                    .iter()
+                    .find(|p| p.action_id == "upgrade_cloudflared_tunnel")
+                    .and_then(|p| AutonomyMode::parse(&p.mode))
+                    .unwrap_or(AutonomyMode::L3Approval);
+                if let Some(prop) = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
+                    input.cloudflared_running_version.as_deref(),
+                    input.cloudflared_latest_version.as_deref(),
+                    cf_mode,
                     Some(tid.clone()),
                     &now_iso,
                 ) {
@@ -5556,6 +5666,366 @@ pub async fn queue_otto_wsh_upgrade_proposal(
     Ok(prop)
 }
 
+/// Stages (or returns existing) Cloudflare Tunnel (`cloudflared`) L3 upgrade proposal for Otto.
+#[tauri::command]
+pub async fn queue_otto_cloudflared_upgrade_proposal(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    force_l3_approval: Option<bool>,
+) -> Result<OttoProposalRow, String> {
+    let cf_status =
+        crate::commands::monitor::check_cloudflare_tunnel_version_internal(None, false, &db).await;
+    let now_iso = Utc::now().to_rfc3339();
+
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let existing = guard.list_otto_proposals(100).unwrap_or_default();
+    if let Some(found) = existing.into_iter().find(|p| {
+        p.action_id == "upgrade_cloudflared_tunnel"
+            && p.asset_slug.eq_ignore_ascii_case("wsh")
+            && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+    }) {
+        return Ok(found);
+    }
+
+    if !cf_status.update_available {
+        return Err(format!(
+            "Cloudflare Tunnel is already up to date ({}).",
+            cf_status.running_version.as_deref().unwrap_or("current")
+        ));
+    }
+
+    let configured_mode = if force_l3_approval.unwrap_or(true) {
+        AutonomyMode::L3Approval
+    } else {
+        guard
+            .list_otto_policies()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.action_id == "upgrade_cloudflared_tunnel")
+                    .and_then(|p| AutonomyMode::parse(&p.mode))
+            })
+            .unwrap_or(AutonomyMode::L3Approval)
+    };
+
+    let trace_id = guard
+        .create_otto_trace_run("MANUAL", "UPGRADE", Some("wsh"), None, None)
+        .ok();
+    let prop = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
+        cf_status.running_version.as_deref(),
+        cf_status.latest_version.as_deref(),
+        configured_mode,
+        trace_id.clone(),
+        &now_iso,
+    )
+    .ok_or_else(|| "Cloudflare Tunnel upgrade policy is currently in OBSERVE mode.".to_string())?;
+
+    guard
+        .insert_otto_proposal(&prop)
+        .map_err(|e| format!("Failed inserting cloudflared upgrade proposal: {}", e))?;
+
+    if let Some(ref tid) = trace_id {
+        let _ = guard.complete_otto_trace_run(
+            tid,
+            "COMPLETED",
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            &format!("Queued Cloudflare Tunnel Upgrade proposal ({})", prop.status),
+            None,
+        );
+    }
+    let _ = guard.append_otto_audit(
+        "CLOUDFLARED_UPGRADE_PROPOSED",
+        Some("upgrade_cloudflared_tunnel"),
+        Some("wsh"),
+        &prop.status,
+        &prop.title,
+        trace_id.as_deref(),
+    );
+    let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+    drop(guard);
+
+    let _ = app.emit("sre://agent-upgrade-radar-updated", &prop);
+    Ok(prop)
+}
+
+/// Cues Otto to immediately handle an actionable Upgrade Radar finding (simulating autonomous
+/// mode under operator confirmation + compiled Rust Policy Kernel + Tier A Console Dock).
+#[tauri::command]
+pub async fn cue_otto_upgrade_radar_item(
+    app: AppHandle,
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    runtime: State<'_, Arc<OttoRuntimeController>>,
+    job_manager: State<'_, Arc<JobManager>>,
+    radar_item_id: String,
+) -> Result<OttoProposalRow, String> {
+    let now_iso = Utc::now().to_rfc3339();
+    let proposal = {
+        let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let item = guard
+            .get_otto_upgrade_radar_item_by_id(&radar_item_id)
+            .map_err(|e| format!("Failed reading radar item: {}", e))?
+            .ok_or_else(|| format!("Upgrade Radar item '{}' not found", radar_item_id))?;
+
+        let open_proposals = guard.list_otto_proposals(120).unwrap_or_default();
+        let find_open = |action_id: &str, slug: &str| -> Option<OttoProposalRow> {
+            open_proposals
+                .iter()
+                .find(|p| {
+                    p.action_id == action_id
+                        && p.asset_slug.eq_ignore_ascii_case(slug)
+                        && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                })
+                .cloned()
+        };
+
+        let resolved_prop = match item.category.as_str() {
+            "CLOUDFLARED" => {
+                if let Some(existing) = find_open("upgrade_cloudflared_tunnel", "wsh") {
+                    existing
+                } else {
+                    let trace_id = guard
+                        .create_otto_trace_run("MANUAL", "UPGRADE", Some("wsh"), None, None)
+                        .ok();
+                    let created = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
+                        item.current_version.as_deref(),
+                        item.target_version.as_deref(),
+                        AutonomyMode::L3Approval,
+                        trace_id.clone(),
+                        &now_iso,
+                    )
+                    .ok_or_else(|| "Could not construct Cloudflare Tunnel upgrade proposal".to_string())?;
+                    guard
+                        .insert_otto_proposal(&created)
+                        .map_err(|e| format!("Failed staging cloudflared proposal: {}", e))?;
+                    if let Some(ref tid) = trace_id {
+                        let _ = guard.complete_otto_trace_run(
+                            tid,
+                            "COMPLETED",
+                            None,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            "Cued Cloudflare Tunnel upgrade from Upgrade Radar",
+                            None,
+                        );
+                    }
+                    created
+                }
+            }
+            "WSH_APT_SECURITY" | "WSH_APT_STANDARD" | "WSH_DIETPI_OS" => {
+                if let Some(existing) = find_open("wsh_apt_dist_upgrade", "wsh") {
+                    existing
+                } else {
+                    let all_radar = guard.list_otto_upgrade_radar_items(200).unwrap_or_default();
+                    let wsh_items: Vec<_> = all_radar
+                        .into_iter()
+                        .filter(|r| {
+                            r.asset_slug.eq_ignore_ascii_case("wsh")
+                                && r.status == "OPEN"
+                                && matches!(
+                                    r.category.as_str(),
+                                    "WSH_APT_SECURITY"
+                                        | "WSH_APT_STANDARD"
+                                        | "WSH_DIETPI_OS"
+                                        | "WSH_REBOOT_REQUIRED"
+                                )
+                        })
+                        .collect();
+                    let trace_id = guard
+                        .create_otto_trace_run("MANUAL", "UPGRADE", Some("wsh"), None, None)
+                        .ok();
+                    let created = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
+                        &wsh_items,
+                        AutonomyMode::L3Approval,
+                        trace_id.clone(),
+                        &now_iso,
+                    )
+                    .ok_or_else(|| {
+                        "No pending WSH APT or DietPi OS items found in Upgrade Radar.".to_string()
+                    })?;
+                    guard
+                        .insert_otto_proposal(&created)
+                        .map_err(|e| format!("Failed staging WSH upgrade proposal: {}", e))?;
+                    if let Some(ref tid) = trace_id {
+                        let _ = guard.complete_otto_trace_run(
+                            tid,
+                            "COMPLETED",
+                            None,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            "Cued WSH DietPi APT upgrade from Upgrade Radar",
+                            None,
+                        );
+                    }
+                    created
+                }
+            }
+            "SSL_CERT" => {
+                if let Some(existing) = find_open("renew_ssl_cert", "pki") {
+                    existing
+                } else {
+                    let trace_id = guard
+                        .create_otto_trace_run("MANUAL", "HEAL", Some("pki"), None, None)
+                        .ok();
+                    let created = OttoProposalRow {
+                        id: format!("prop-ssl-{}", &Uuid::new_v4().to_string()[..12]),
+                        trace_run_id: trace_id.clone(),
+                        domain: "HEAL".to_string(),
+                        classification: "RELIABILITY".to_string(),
+                        asset_slug: "pki".to_string(),
+                        asset_tier: AssetTier::Tier2ExternalEdge.as_str().to_string(),
+                        action_id: "renew_ssl_cert".to_string(),
+                        params_json: json!({
+                            "radarItemId": item.id,
+                            "domain": item.package_name,
+                            "currentStatus": item.current_version
+                        })
+                        .to_string(),
+                        title: format!("Renew & Deploy TLS Certificate: {}", item.package_name),
+                        severity: item.severity.clone(),
+                        confidence: 0.96,
+                        rca_summary: item.advisory_summary.clone(),
+                        evidence_json: item.evidence_json.clone(),
+                        diff_preview: Some(
+                            "pwsh.exe -File ./Get-SSLCerts.ps1 -Unattended (under WshRemoteMutation lock)".to_string(),
+                        ),
+                        rollback_plan_json: Some(
+                            json!({ "strategy": "Get-SSLCerts.ps1 retains prior TLS certificates before atomic Lighttpd reload." }).to_string(),
+                        ),
+                        blast_radius_flags_json: json!(["EDGE_PKI"]).to_string(),
+                        status: "PENDING_APPROVAL".to_string(),
+                        snoozed_until: None,
+                        created_at: now_iso.clone(),
+                        decided_at: None,
+                        executed_at: None,
+                        verification_result_json: None,
+                    };
+                    guard
+                        .insert_otto_proposal(&created)
+                        .map_err(|e| format!("Failed staging SSL renewal proposal: {}", e))?;
+                    if let Some(ref tid) = trace_id {
+                        let _ = guard.complete_otto_trace_run(
+                            tid,
+                            "COMPLETED",
+                            None,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            "Cued SSL certificate renewal from Upgrade Radar",
+                            None,
+                        );
+                    }
+                    created
+                }
+            }
+            _ if item.status == "STAGED" => {
+                if let Some(ref pid) = item.staged_proposal_id {
+                    guard
+                        .get_otto_proposal_by_id(pid)
+                        .ok()
+                        .flatten()
+                        .filter(|p| matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED"))
+                        .or_else(|| find_open("deploy_verified_patch", &item.asset_slug))
+                        .ok_or_else(|| {
+                            format!(
+                                "No open verified patch proposal found for staged item '{}'.",
+                                item.package_name
+                            )
+                        })?
+                } else {
+                    find_open("deploy_verified_patch", &item.asset_slug).ok_or_else(|| {
+                        format!(
+                            "No open verified patch proposal found for staged item '{}'.",
+                            item.package_name
+                        )
+                    })?
+                }
+            }
+            "WSH_REBOOT_REQUIRED" => {
+                return Err("Host reboot requires explicit confirmation from DietPi Host & Crons (never auto-executed from Upgrade Radar).".to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "'{}' ({}) is guarded by L4-03 / Report-Only policy — use 'Stage in Worktree Now' (if stageable) or 'Send to Antigravity MCP'.",
+                    item.package_name, item.category
+                ));
+            }
+        };
+
+        if resolved_prop.status == "SHADOW_LOGGED" {
+            let _ = guard.record_shadow_feedback(&resolved_prop.action_id, true);
+        }
+        resolved_prop
+    };
+
+    let db_arc = Arc::clone(db.inner());
+    let rt_arc = Arc::clone(runtime.inner());
+    let jm_arc = Arc::clone(job_manager.inner());
+    let outcome = execute_compiled_otto_action(
+        &app,
+        &db_arc,
+        &rt_arc,
+        &jm_arc,
+        &proposal.action_id,
+        &proposal.asset_slug,
+        &proposal.params_json,
+        Some(&proposal.classification),
+        Some(&proposal.id),
+        proposal.trace_run_id.as_deref(),
+        true,
+        Some("Operator cued Otto autonomous simulation from Upgrade Radar"),
+    )
+    .await?;
+
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    guard
+        .update_otto_proposal_execution(
+            &proposal.id,
+            &outcome.final_status,
+            Some(&outcome.verification_json),
+            Some(&outcome.trace_run_id),
+        )
+        .map_err(|e| format!("Failed updating cued proposal status: {}", e))?;
+
+    if outcome.success && proposal.action_id == "renew_ssl_cert" {
+        let _ = guard.mark_otto_upgrade_radar_item_resolved(&radar_item_id, &Utc::now().to_rfc3339());
+    }
+
+    let resolved_handoffs = guard.resolve_stale_handoff_packets().unwrap_or(0);
+    let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
+    let reloaded = guard
+        .get_otto_proposal_by_id(&proposal.id)
+        .map_err(|e| format!("Failed reloading cued proposal: {}", e))?
+        .ok_or_else(|| "Proposal disappeared after execution".to_string())?;
+    drop(guard);
+
+    if resolved_handoffs > 0 {
+        let _ = app.emit(
+            "sre://agent-handoffs-updated",
+            json!({ "proposalId": proposal.id, "resolvedCount": resolved_handoffs }),
+        );
+    }
+    let _ = app.emit(
+        "sre://agent-upgrade-radar-updated",
+        json!({ "radarItemId": radar_item_id, "proposalId": proposal.id, "status": reloaded.status }),
+    );
+
+    Ok(reloaded)
+}
+
 #[tauri::command]
 pub fn set_otto_burn_in_preset(
     app: AppHandle,
@@ -5758,5 +6228,56 @@ mod tests {
         assert!(md.contains("Deep-Thinking Rundown"));
         assert!(md.contains("Confirmed zero exposure to WordPress probes."));
         assert!(!md.contains("AIzaSySecretTokenValue"));
+    }
+
+    #[test]
+    fn system_prompt_and_catalog_include_upgrade_cloudflared_tunnel() {
+        let prompt = otto_system_prompt();
+        assert!(prompt.contains("upgrade_cloudflared_tunnel"));
+        assert!(compiled_action_catalog()
+            .iter()
+            .any(|c| c.action_id == "upgrade_cloudflared_tunnel"));
+    }
+
+    #[test]
+    fn reconcile_cloudflared_radar_item_round_trip() {
+        let db = SreDatabase::new(":memory:").expect("in-memory sre db");
+        let now = "2026-12-03T12:00:00Z";
+        let item = OttoUpgradeRadarItemRow {
+            id: "infra:cloudflared:version".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_name: "Cloudflare Tunnel (cloudflared)".to_string(),
+            hosting_target: "wsh-docker-service".to_string(),
+            category: "CLOUDFLARED".to_string(),
+            package_name: "cloudflared".to_string(),
+            current_version: Some("2026.11.2".to_string()),
+            target_version: Some("2026.12.0".to_string()),
+            semver_change: "INFRA".to_string(),
+            severity: "MEDIUM".to_string(),
+            stageable: false,
+            advisory_summary: "New cloudflared release available".to_string(),
+            evidence_json: "{}".to_string(),
+            status: "OPEN".to_string(),
+            snoozed_until: None,
+            staged_proposal_id: None,
+            last_scanned_at: now.to_string(),
+            created_at: now.to_string(),
+        };
+        db.reconcile_otto_cloudflared_radar_item(Some(&item), now)
+            .expect("insert cloudflared radar item");
+        let loaded = db
+            .get_otto_upgrade_radar_item_by_id("infra:cloudflared:version")
+            .expect("query radar item")
+            .expect("cloudflared radar row present");
+        assert_eq!(loaded.status, "OPEN");
+        assert_eq!(loaded.target_version.as_deref(), Some("2026.12.0"));
+
+        db.reconcile_otto_cloudflared_radar_item(None, "2026-12-03T12:05:00Z")
+            .expect("resolve cloudflared radar item");
+        let resolved = db
+            .get_otto_upgrade_radar_item_by_id("infra:cloudflared:version")
+            .expect("query resolved radar item")
+            .expect("resolved row present");
+        assert_eq!(resolved.status, "RESOLVED");
     }
 }

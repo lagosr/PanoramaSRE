@@ -9,6 +9,7 @@ import { TopLiveSyncBar } from './components/layout/TopLiveSyncBar';
 import { ReturnBreadcrumbPill } from './components/layout/ReturnBreadcrumbPill';
 import { CommandPaletteModal, CommandPaletteEntry } from './components/layout/CommandPaletteModal';
 import { AlertsInboxDrawer, UnifiedAlertItem } from './components/layout/AlertsInboxDrawer';
+import { ConfirmDangerModal } from './components/ui/ConfirmDangerModal';
 import {
   SreEventsConsolePanel,
   ConsoleFooterTicker,
@@ -300,6 +301,9 @@ export const App: React.FC = () => {
   const [ottoSoaks, setOttoSoaks] = useState<OttoSoakSessionRow[]>([]);
   const [ottoDefenseOverview, setOttoDefenseOverview] = useState<OttoDefenseOverviewDto | null>(null);
   const [isLoadingOttoDefense, setIsLoadingOttoDefense] = useState<boolean>(false);
+  const [confirmGlobalCueProposal, setConfirmGlobalCueProposal] = useState<OttoProposalRow | null>(null);
+  const [confirmGlobalCueWshUpgrade, setConfirmGlobalCueWshUpgrade] = useState<boolean>(false);
+  const [isGlobalCueExecuting, setIsGlobalCueExecuting] = useState<boolean>(false);
   const ottoSoaksRef = useRef<OttoSoakSessionRow[]>([]);
   ottoSoaksRef.current = ottoSoaks;
   const dockerDiskUsageRef = useRef<LocalDockerDiskUsage | null>(null);
@@ -1748,13 +1752,10 @@ export const App: React.FC = () => {
     []
   );
 
-  const handleDecideOttoProposal = useCallback(
-    async (proposalId: string, decision: string): Promise<OttoProposalRow> => {
-      const updated = await invoke<OttoProposalRow>('decide_otto_proposal', {
-        input: { proposalId, decision, note: null },
-      });
-      await refreshOttoState();
-      if (updated.actionId === 'wsh_apt_dist_upgrade' && updated.status === 'VERIFIED') {
+  const handlePostOttoProposalExecuted = useCallback(
+    async (updated: OttoProposalRow) => {
+      if (updated.status !== 'VERIFIED') return;
+      if (updated.actionId === 'wsh_apt_dist_upgrade') {
         try {
           const freshSnap = await invoke<WshSnapshot>('fetch_wsh_snapshot', {
             mode: '--fast',
@@ -1776,11 +1777,117 @@ export const App: React.FC = () => {
         } catch (refreshErr) {
           console.warn('[PanoramaSRE] Post-upgrade WSH snapshot refresh warning:', refreshErr);
         }
+      } else if (updated.actionId === 'upgrade_cloudflared_tunnel') {
+        try {
+          const freshSnap = await invoke<WshSnapshot>('fetch_wsh_snapshot', {
+            mode: '--fast',
+            force: true,
+          });
+          setWshSnapshot(freshSnap);
+          setLastSecurityAuditTime(new Date().toLocaleTimeString());
+          const cfRaw =
+            typeof freshSnap.cloudflared === 'object' &&
+            freshSnap.cloudflared !== null &&
+            'version_raw' in freshSnap.cloudflared
+              ? String((freshSnap.cloudflared as { version_raw?: string }).version_raw || '')
+              : '';
+          const cfStatus = await invoke<CloudflareTunnelVersionStatus>(
+            'check_cloudflare_tunnel_version',
+            {
+              runningVersionRaw: cfRaw || null,
+              force: false,
+            }
+          ).catch(() => null);
+          if (cfStatus) {
+            setTunnelVersionStatus(cfStatus);
+          }
+          await refreshOttoState();
+        } catch (refreshErr) {
+          console.warn('[PanoramaSRE] Post-cloudflared upgrade refresh warning:', refreshErr);
+        }
+      } else if (updated.actionId === 'renew_ssl_cert') {
+        try {
+          const fleet = await invoke<SslFleetSummary>('get_ssl_fleet_status', {
+            domains: null,
+          });
+          setSslFleet(fleet);
+          await refreshOttoState();
+        } catch (refreshErr) {
+          console.warn('[PanoramaSRE] Post-SSL renewal refresh warning:', refreshErr);
+        }
       }
-      return updated;
     },
     [refreshOttoState]
   );
+
+  const handleDecideOttoProposal = useCallback(
+    async (proposalId: string, decision: string): Promise<OttoProposalRow> => {
+      const updated = await invoke<OttoProposalRow>('decide_otto_proposal', {
+        input: { proposalId, decision, note: null },
+      });
+      await refreshOttoState();
+      await handlePostOttoProposalExecuted(updated);
+      return updated;
+    },
+    [refreshOttoState, handlePostOttoProposalExecuted]
+  );
+
+  const handleConfirmGlobalCueProposal = useCallback(
+    async (proposal: OttoProposalRow) => {
+      setIsGlobalCueExecuting(true);
+      try {
+        const decision =
+          proposal.status === 'SHADOW_LOGGED' ? 'SHADOW_AGREE_AND_RUN' : 'APPROVE';
+        const updated = await handleDecideOttoProposal(proposal.id, decision);
+        if (updated.status === 'FAILED' || updated.status === 'BLOCKED') {
+          showActionFeedback(
+            `Otto execution for '${proposal.actionId}' ended with status ${updated.status}.`,
+            'error',
+            6000
+          );
+        } else {
+          showActionFeedback(
+            `Otto handled '${proposal.title}' (${updated.status}).`,
+            'success',
+            5000
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showActionFeedback(`Otto execution failed: ${msg}`, 'error', 6500);
+      } finally {
+        setIsGlobalCueExecuting(false);
+        setConfirmGlobalCueProposal(null);
+      }
+    },
+    [handleDecideOttoProposal, showActionFeedback]
+  );
+
+  const handleConfirmGlobalCueWshUpgrade = useCallback(async () => {
+    setIsGlobalCueExecuting(true);
+    try {
+      const prop = await invoke<OttoProposalRow>('queue_otto_wsh_upgrade_proposal', {
+        forceL3Approval: true,
+      });
+      const decision = prop.status === 'SHADOW_LOGGED' ? 'SHADOW_AGREE_AND_RUN' : 'APPROVE';
+      const updated = await handleDecideOttoProposal(prop.id, decision);
+      if (updated.status === 'FAILED' || updated.status === 'BLOCKED') {
+        showActionFeedback(
+          `Otto WSH upgrade ended with status ${updated.status}.`,
+          'error',
+          6000
+        );
+      } else {
+        showActionFeedback(`Otto handled '${prop.title}' (${updated.status}).`, 'success', 5000);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showActionFeedback(`Could not cue WSH upgrade in Otto: ${msg}`, 'error', 6500);
+    } finally {
+      setIsGlobalCueExecuting(false);
+      setConfirmGlobalCueWshUpgrade(false);
+    }
+  }, [handleDecideOttoProposal, showActionFeedback]);
 
   const handleCancelOttoSoak = useCallback(
     async (soakId: string) => {
@@ -5246,6 +5353,7 @@ export const App: React.FC = () => {
               onOpenOttoApprovals={() =>
                 navigateTo('agent', { tab: 'approvals', returnFromCurrent: true })
               }
+              onCueOttoProposal={(proposal) => setConfirmGlobalCueProposal(proposal)}
               onAskOtto={openOttoWithContext}
             />
           )}
@@ -5282,6 +5390,7 @@ export const App: React.FC = () => {
               onEvaluateSteadyState={() => handleEvaluateOttoSteadyState(false)}
               onQueueBuildKitPruneProposal={handleQueueBuildKitPruneProposal}
               onQueueWshUpgradeProposal={handleQueueWshUpgradeProposal}
+              onPostProposalExecuted={handlePostOttoProposalExecuted}
               onApplyBurnInPreset={handleApplyOttoBurnInPreset}
               lastAutoBurnInSweepAt={lastAutoBurnInSweepAt}
               onNotify={(message, type) => showActionFeedback(message, type ?? 'success', 6500)}
@@ -5433,6 +5542,8 @@ export const App: React.FC = () => {
                 ) ?? null
               }
               onQueueWshUpgradeInOtto={() => void handleQueueWshUpgradeProposal()}
+              onCueOttoProposal={(proposal) => setConfirmGlobalCueProposal(proposal)}
+              onCueWshUpgradeInOtto={() => setConfirmGlobalCueWshUpgrade(true)}
               onOpenOttoApprovals={() =>
                 navigateTo('agent', { tab: 'approvals', returnFromCurrent: true })
               }
@@ -5878,6 +5989,7 @@ export const App: React.FC = () => {
           setIsAlertsDrawerOpen(false);
           navigateTo('agent', { tab: 'approvals', returnFromCurrent: true });
         }}
+        onCueOttoProposal={(proposal) => setConfirmGlobalCueProposal(proposal)}
         onSnoozeOttoProposal={(proposalId) => void handleDecideOttoProposal(proposalId, 'SNOOZE_24H')}
         onAskOttoProposal={(proposal) => {
           setIsAlertsDrawerOpen(false);
@@ -5900,6 +6012,51 @@ export const App: React.FC = () => {
               `Are there any hidden risks or prerequisite checks before approving ${proposal.actionId} on ${proposal.assetSlug}?`,
             ],
           });
+        }}
+      />
+
+      {/* Global "Let Otto Handle It" Confirmation Modal (HUD, Alerts Drawer & DietPi Host) */}
+      <ConfirmDangerModal
+        isOpen={Boolean(confirmGlobalCueProposal) || confirmGlobalCueWshUpgrade}
+        title={
+          confirmGlobalCueWshUpgrade
+            ? 'Let Otto Handle It: Stage & Execute WSH DietPi Upgrade'
+            : confirmGlobalCueProposal
+            ? confirmGlobalCueProposal.status === 'SHADOW_LOGGED'
+              ? `Let Otto Handle It (Shadow Simulation): ${confirmGlobalCueProposal.title}`
+              : `Let Otto Handle It: ${confirmGlobalCueProposal.title}`
+            : 'Let Otto Handle It'
+        }
+        description={
+          confirmGlobalCueWshUpgrade
+            ? 'Otto will stage the latest DietPi / APT updates on wsh.panoramadr.com, re-validate through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and verify `/var/run/reboot-required`.'
+            : confirmGlobalCueProposal
+            ? `${
+                confirmGlobalCueProposal.status === 'SHADOW_LOGGED'
+                  ? 'Otto will record +1 Shadow agreement, re-validate '
+                  : 'Otto will re-validate '
+              }"${confirmGlobalCueProposal.actionId}" targeting "${confirmGlobalCueProposal.assetSlug}" (${confirmGlobalCueProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmGlobalCueProposal.rcaSummary || confirmGlobalCueProposal.title}`
+            : ''
+        }
+        confirmWord={
+          confirmGlobalCueWshUpgrade || confirmGlobalCueProposal?.assetTier === 'TIER0_CRITICAL'
+            ? 'CONFIRM'
+            : undefined
+        }
+        confirmLabel="Let Otto Handle It"
+        isProcessing={isGlobalCueExecuting}
+        onCancel={() => {
+          if (!isGlobalCueExecuting) {
+            setConfirmGlobalCueProposal(null);
+            setConfirmGlobalCueWshUpgrade(false);
+          }
+        }}
+        onConfirm={() => {
+          if (confirmGlobalCueWshUpgrade) {
+            void handleConfirmGlobalCueWshUpgrade();
+          } else if (confirmGlobalCueProposal) {
+            void handleConfirmGlobalCueProposal(confirmGlobalCueProposal);
+          }
         }}
       />
     </div>

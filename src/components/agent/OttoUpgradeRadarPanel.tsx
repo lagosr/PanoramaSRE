@@ -39,14 +39,18 @@ interface OttoUpgradeRadarPanelProps {
   loading?: boolean;
   scanning?: boolean;
   stagingItemId?: string | null;
+  cueingRadarItemId?: string | null;
   killSwitchActive?: boolean;
   lastStagingResult?: WorktreeStagingResult | null;
   wshUpgradeProposal?: OttoProposalRow | null;
+  proposals?: OttoProposalRow[];
   queuedHandoffs?: OttoHandoffPacketRow[];
   sendingRadarHandoffId?: string | null;
   copiedHandoffId?: string | null;
   initialViewTab?: RadarViewTab;
   onQueueWshUpgrade?: () => void;
+  onCueRadarItem?: (item: OttoUpgradeRadarItemRow) => void;
+  onCueProposal?: (proposal: OttoProposalRow) => void;
   onSendRadarItemToMcp?: (item: OttoUpgradeRadarItemRow) => void;
   onCopyHandoffCommand?: (pkt: OttoHandoffPacketRow) => void;
   onRunScan: (includeWshApt: boolean) => void;
@@ -57,6 +61,103 @@ interface OttoUpgradeRadarPanelProps {
   onInspectTrace: (traceRunId: string) => void;
   onAskOtto: (seed: OttoContextSeed) => void;
   onOpenGuardrailSettings?: () => void;
+}
+
+export interface OttoRadarCueAction {
+  actionId: string;
+  label: string;
+  confirmTitle: string;
+  confirmDescription: string;
+  assetTier: 'TIER0_CRITICAL' | 'TIER1_CHILD_APP' | 'TIER2_EXTERNAL_EDGE';
+  existingProposal?: OttoProposalRow;
+}
+
+/**
+ * Resolves whether an Upgrade Radar item can be directly cued for Otto to execute
+ * (simulating autonomous mode under operator confirmation + Policy Kernel guardrails).
+ * L4-03 Major/Minor bumps and upstream transitive CVEs return null (Antigravity MCP only).
+ */
+export function getOttoRadarCueAction(
+  item: OttoUpgradeRadarItemRow,
+  proposals: OttoProposalRow[] = []
+): OttoRadarCueAction | null {
+  const findOpen = (actionId: string, slug: string) =>
+    proposals.find(
+      (p) =>
+        p.actionId === actionId &&
+        p.assetSlug.toLowerCase() === slug.toLowerCase() &&
+        (p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED')
+    );
+
+  if (item.status === 'OPEN') {
+    if (item.category === 'CLOUDFLARED') {
+      const existing = findOpen('upgrade_cloudflared_tunnel', 'wsh');
+      return {
+        actionId: 'upgrade_cloudflared_tunnel',
+        label: 'Let Otto Handle It',
+        assetTier: 'TIER0_CRITICAL',
+        existingProposal: existing,
+        confirmTitle: `Let Otto Handle It: Upgrade cloudflared (${item.currentVersion ?? '?'} -> ${item.targetVersion ?? 'latest'})`,
+        confirmDescription:
+          'Otto will run compiled `upgrade_cloudflared_tunnel` (`deploy-cloudflare-tunnel.ps1 -Update`) under the WshRemoteMutation lock, stream live output in Tier A Console Dock, refresh WSH telemetry, and verify the running `cloudflared` version.',
+      };
+    }
+
+    if (
+      item.category === 'WSH_APT_SECURITY' ||
+      item.category === 'WSH_APT_STANDARD' ||
+      item.category === 'WSH_DIETPI_OS'
+    ) {
+      const existing = findOpen('wsh_apt_dist_upgrade', 'wsh');
+      return {
+        actionId: 'wsh_apt_dist_upgrade',
+        label: 'Let Otto Handle It',
+        assetTier: 'TIER0_CRITICAL',
+        existingProposal: existing,
+        confirmTitle: `Let Otto Handle It: WSH DietPi APT Upgrade (${item.packageName})`,
+        confirmDescription:
+          'Otto will run compiled `wsh_apt_dist_upgrade` (`apt-get update && apt-get -y dist-upgrade`) on wsh.panoramadr.com under the WshRemoteMutation lock, stream live output in Tier A Console Dock, and verify `/var/run/reboot-required`.',
+      };
+    }
+
+    if (item.category === 'SSL_CERT') {
+      const existing = findOpen('renew_ssl_cert', 'pki');
+      return {
+        actionId: 'renew_ssl_cert',
+        label: 'Let Otto Handle It',
+        assetTier: 'TIER2_EXTERNAL_EDGE',
+        existingProposal: existing,
+        confirmTitle: `Let Otto Handle It: Renew & Deploy TLS Certificate (${item.packageName})`,
+        confirmDescription:
+          'Otto will run compiled `renew_ssl_cert` (`Get-SSLCerts.ps1 -Unattended`) under the WshRemoteMutation lock, stream live output in Tier A Console Dock, and verify live TLS certificate deployment.',
+      };
+    }
+  }
+
+  if (item.status === 'STAGED') {
+    const existing =
+      (item.stagedProposalId
+        ? proposals.find(
+            (p) =>
+              p.id === item.stagedProposalId &&
+              (p.status === 'PENDING_APPROVAL' || p.status === 'SHADOW_LOGGED')
+          )
+        : undefined) ?? findOpen('deploy_verified_patch', item.assetSlug);
+
+    if (existing) {
+      return {
+        actionId: 'deploy_verified_patch',
+        label: 'Let Otto Deploy Patch',
+        assetTier: 'TIER1_CHILD_APP',
+        existingProposal: existing,
+        confirmTitle: `Let Otto Handle It: Deploy Verified Patch (${item.assetName} · ${item.packageName})`,
+        confirmDescription:
+          'Otto will apply the worktree-verified patch cleanly, commit through repository pre-commit hooks, run `deploy-docker.ps1`, and verify post-deploy health.',
+      };
+    }
+  }
+
+  return null;
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -152,14 +253,18 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   loading = false,
   scanning = false,
   stagingItemId = null,
+  cueingRadarItemId = null,
   killSwitchActive = false,
   lastStagingResult = null,
   wshUpgradeProposal = null,
+  proposals = [],
   queuedHandoffs = [],
   sendingRadarHandoffId = null,
   copiedHandoffId = null,
   initialViewTab = 'actionable',
   onQueueWshUpgrade,
+  onCueRadarItem,
+  onCueProposal,
   onSendRadarItemToMcp,
   onCopyHandoffCommand,
   onRunScan,
@@ -574,21 +679,38 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {slug === 'wsh' && wshUpgradeProposal ? (
-                    <button
-                      type="button"
-                      data-testid="radar-wsh-proposal-cta"
-                      onClick={onOpenApprovalQueue}
-                      className={`${
-                        wshUpgradeProposal.status === 'PENDING_APPROVAL' ? 'btn-primary' : 'btn-tonal'
-                      } text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>
-                        {wshUpgradeProposal.status === 'PENDING_APPROVAL'
-                          ? 'Otto Approval Waiting →'
-                          : 'Otto Shadow Logged →'}
-                      </span>
-                    </button>
+                    <>
+                      {onCueProposal && (
+                        <button
+                          type="button"
+                          data-testid="radar-cue-wsh-proposal-btn"
+                          disabled={killSwitchActive}
+                          onClick={() => onCueProposal(wshUpgradeProposal)}
+                          className="btn-primary text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                          title="Cue Otto to execute this WSH DietPi / APT upgrade now (simulating autonomous mode under L3 confirmation)"
+                        >
+                          <OttoIcon className="w-3 h-3" state="IDLE" />
+                          <span>Let Otto Handle It</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="radar-wsh-proposal-cta"
+                        onClick={onOpenApprovalQueue}
+                        className={`${
+                          !onCueProposal && wshUpgradeProposal.status === 'PENDING_APPROVAL'
+                            ? 'btn-primary'
+                            : 'btn-tonal'
+                        } text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>
+                          {wshUpgradeProposal.status === 'PENDING_APPROVAL'
+                            ? 'Otto Approval Waiting →'
+                            : 'Otto Shadow Logged →'}
+                        </span>
+                      </button>
+                    </>
                   ) : slug === 'wsh' &&
                     onQueueWshUpgrade &&
                     group.rows.some((r) =>
@@ -621,6 +743,8 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {group.rows.map((item) => {
                   const isStagingThis = stagingItemId === item.id;
+                  const isCueingThis = cueingRadarItemId === item.id;
+                  const cueAction = getOttoRadarCueAction(item, proposals);
                   const stageDisabled =
                     killSwitchActive ||
                     Boolean(stagingItemId) ||
@@ -714,6 +838,28 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                       </div>
 
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                        {cueAction && onCueRadarItem && (
+                          <button
+                            type="button"
+                            onClick={() => onCueRadarItem(item)}
+                            disabled={killSwitchActive || Boolean(cueingRadarItemId)}
+                            className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                            data-testid={`radar-cue-otto-btn-${item.id}`}
+                            title={
+                              killSwitchActive
+                                ? 'Global Kill-Switch is active'
+                                : `Cue Otto to handle ${item.packageName} via compiled action '${cueAction.actionId}' (autonomous simulation with confirmation & Tier A verification)`
+                            }
+                          >
+                            {isCueingThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                            )}
+                            <span>{isCueingThis ? 'Running Otto...' : cueAction.label}</span>
+                          </button>
+                        )}
+
                         {item.stageable && item.status !== 'STAGED' && (
                           <button
                             type="button"
@@ -773,7 +919,9 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                                 data-testid={`radar-send-mcp-btn-${item.id}`}
                                 disabled={sendingRadarHandoffId === item.id}
                                 onClick={() => onSendRadarItemToMcp(item)}
-                                className="btn-primary text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                                className={`${
+                                  cueAction && onCueRadarItem ? 'btn-secondary' : 'btn-primary'
+                                } text-xs inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
                                 title="Publish scrubbed upgrade context to Antigravity MCP and copy /otto-handoff prompt to handle this Major/infra upgrade directly"
                               >
                                 <Send className="w-3.5 h-3.5" />
@@ -894,15 +1042,32 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                     )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {item.status === 'STAGED' && (
-                      <button
-                        type="button"
-                        onClick={onOpenApprovalQueue}
-                        className="btn-tonal text-[11px] px-2.5 py-1 whitespace-nowrap"
-                      >
-                        View L3 Approval
-                      </button>
-                    )}
+                    {item.status === 'STAGED' && (() => {
+                      const stagedCue = getOttoRadarCueAction(item, proposals);
+                      return (
+                        <>
+                          {stagedCue && onCueRadarItem && (
+                            <button
+                              type="button"
+                              disabled={killSwitchActive || Boolean(cueingRadarItemId)}
+                              onClick={() => onCueRadarItem(item)}
+                              className="btn-primary text-[11px] px-2.5 py-1 inline-flex items-center gap-1.5 whitespace-nowrap flex-shrink-0 disabled:opacity-50"
+                              data-testid={`addressed-cue-otto-btn-${item.id}`}
+                            >
+                              <OttoIcon className="w-3 h-3" state="IDLE" />
+                              <span>{stagedCue.label}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={onOpenApprovalQueue}
+                            className="btn-tonal text-[11px] px-2.5 py-1 whitespace-nowrap flex-shrink-0"
+                          >
+                            View L3 Approval
+                          </button>
+                        </>
+                      );
+                    })()}
                     {item.status === 'SNOOZED' && (
                       <button
                         type="button"

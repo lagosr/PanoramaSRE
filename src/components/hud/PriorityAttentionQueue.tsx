@@ -25,6 +25,7 @@ interface PriorityAttentionQueueProps {
   onRunPenetrationAudit?: () => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
   onOpenOttoApprovals?: () => void;
+  onCueOttoProposal?: (proposal: OttoProposalRow) => void;
 }
 
 const DOMAIN_ICONS: Record<HudIncidentDomain, React.ComponentType<{ className?: string }>> = {
@@ -46,6 +47,7 @@ export const PriorityAttentionQueue: React.FC<PriorityAttentionQueueProps> = ({
   onRunPenetrationAudit,
   onAskOtto,
   onOpenOttoApprovals,
+  onCueOttoProposal,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
 
@@ -175,11 +177,25 @@ export const PriorityAttentionQueue: React.FC<PriorityAttentionQueueProps> = ({
                 </div>
 
                 <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                  {onCueOttoProposal && (
+                    <button
+                      type="button"
+                      data-testid={`hud-cue-otto-${proposal.id}`}
+                      onClick={() => onCueOttoProposal(proposal)}
+                      className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                      title="Cue Otto to execute this proposal now (simulating autonomous mode under Policy Kernel & Tier A Console Dock)"
+                    >
+                      <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                      <span>Let Otto Handle It</span>
+                    </button>
+                  )}
                   {onOpenOttoApprovals && (
                     <button
                       type="button"
                       onClick={onOpenOttoApprovals}
-                      className="btn-primary text-xs py-1.5 px-3 whitespace-nowrap flex-shrink-0"
+                      className={`${
+                        onCueOttoProposal ? 'btn-secondary' : 'btn-primary'
+                      } text-xs py-1.5 px-3 whitespace-nowrap flex-shrink-0`}
                     >
                       <span>Review &amp; Approve →</span>
                     </button>

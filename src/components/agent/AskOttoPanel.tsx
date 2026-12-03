@@ -734,10 +734,20 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
                             <>
                               <button
                                 type="button"
+                                data-testid={`ask-cue-otto-${linkedProposal.id}`}
+                                onClick={() => setConfirmApproveProposal(linkedProposal)}
+                                className="btn-primary text-xs py-1 px-2.5 flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                                title="Record +1 Shadow agreement and execute what Otto proposed (simulating autonomous mode)"
+                              >
+                                <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                                <span>Let Otto Handle It</span>
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() =>
                                   void onDecideProposal(linkedProposal.id, 'SHADOW_AGREE')
                                 }
-                                className="btn-primary text-xs py-1 px-2.5 whitespace-nowrap flex-shrink-0"
+                                className="btn-tonal text-xs py-1 px-2.5 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                                 <span>Agree (Shadow)</span>
@@ -925,23 +935,31 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
         </div>
       </div>
 
-      {/* L3 Desktop Approval Confirmation Gate for Inline Chat Proposals */}
+      {/* L3 Desktop Approval & Shadow Simulation Confirmation Gate for Inline Chat Proposals */}
       <ConfirmDangerModal
         isOpen={Boolean(confirmApproveProposal)}
         title={
           confirmApproveProposal
-            ? `Approve & Execute: ${confirmApproveProposal.title}`
+            ? confirmApproveProposal.status === 'SHADOW_LOGGED'
+              ? `Let Otto Handle It (Shadow Simulation): ${confirmApproveProposal.title}`
+              : `Approve & Execute: ${confirmApproveProposal.title}`
             : 'Approve L3 Action'
         }
         description={
           confirmApproveProposal
-            ? `Otto will re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
+            ? confirmApproveProposal.status === 'SHADOW_LOGGED'
+              ? `Otto will record +1 Shadow agreement, re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
+              : `Otto will re-validate "${confirmApproveProposal.actionId}" targeting "${confirmApproveProposal.assetSlug}" (${confirmApproveProposal.assetTier}) through the compiled Rust Policy Kernel, stream live output in Tier A Console Dock, and run Post-Action Outcome Verification.\n\nSummary: ${confirmApproveProposal.rcaSummary || confirmApproveProposal.title}`
             : ''
         }
         confirmWord={
           confirmApproveProposal?.assetTier === 'TIER0_CRITICAL' ? 'CONFIRM' : undefined
         }
-        confirmLabel="Approve & Execute"
+        confirmLabel={
+          confirmApproveProposal?.status === 'SHADOW_LOGGED'
+            ? 'Let Otto Handle It'
+            : 'Approve & Execute'
+        }
         isProcessing={isApprovingProposal}
         onCancel={() => {
           if (!isApprovingProposal) setConfirmApproveProposal(null);
@@ -949,7 +967,11 @@ export const AskOttoPanel: React.FC<AskOttoPanelProps> = ({
         onConfirm={() => {
           if (!confirmApproveProposal) return;
           setIsApprovingProposal(true);
-          void onDecideProposal(confirmApproveProposal.id, 'APPROVE').finally(() => {
+          const decision =
+            confirmApproveProposal.status === 'SHADOW_LOGGED'
+              ? 'SHADOW_AGREE_AND_RUN'
+              : 'APPROVE';
+          void onDecideProposal(confirmApproveProposal.id, decision).finally(() => {
             setIsApprovingProposal(false);
             setConfirmApproveProposal(null);
           });

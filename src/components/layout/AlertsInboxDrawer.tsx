@@ -20,6 +20,7 @@ interface AlertsInboxDrawerProps {
   alerts: UnifiedAlertItem[];
   pendingOttoProposals?: OttoProposalRow[];
   onOpenOttoApprovals?: () => void;
+  onCueOttoProposal?: (proposal: OttoProposalRow) => void;
   onSnoozeOttoProposal?: (proposalId: string) => void;
   onAskOttoProposal?: (proposal: OttoProposalRow) => void;
 }
@@ -40,6 +41,7 @@ export const AlertsInboxDrawer: React.FC<AlertsInboxDrawerProps> = ({
   alerts,
   pendingOttoProposals = [],
   onOpenOttoApprovals,
+  onCueOttoProposal,
   onSnoozeOttoProposal,
   onAskOttoProposal,
 }) => {
@@ -153,6 +155,21 @@ export const AlertsInboxDrawer: React.FC<AlertsInboxDrawerProps> = ({
                     )}
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {onCueOttoProposal && (
+                        <button
+                          type="button"
+                          data-testid={`alerts-cue-otto-${prop.id}`}
+                          onClick={() => {
+                            onCueOttoProposal(prop);
+                            onClose();
+                          }}
+                          className="btn-primary flex-1 text-xs py-1.5 px-2.5 flex items-center justify-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                          title="Cue Otto to execute this proposal now (simulating autonomous mode)"
+                        >
+                          <OttoIcon className="w-3.5 h-3.5" state="IDLE" />
+                          <span>Let Otto Handle It</span>
+                        </button>
+                      )}
                       {onOpenOttoApprovals && (
                         <button
                           type="button"
@@ -160,7 +177,9 @@ export const AlertsInboxDrawer: React.FC<AlertsInboxDrawerProps> = ({
                             onOpenOttoApprovals();
                             onClose();
                           }}
-                          className="btn-primary flex-1 text-xs py-1.5 px-2.5 flex items-center justify-center gap-1 whitespace-nowrap"
+                          className={`${
+                            onCueOttoProposal ? 'btn-secondary' : 'btn-primary flex-1'
+                          } text-xs py-1.5 px-2.5 flex items-center justify-center gap-1 whitespace-nowrap flex-shrink-0`}
                         >
                           <span>Review &amp; Approve</span>
                           <ArrowRight className="w-3.5 h-3.5" />
