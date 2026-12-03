@@ -1,8 +1,8 @@
 use crate::commands::threat_intel_ops::{
-    classify_host_sensitivity, collect_cloudflare_snapshot, is_allowlisted, is_edge_blocked,
-    is_high_risk_intel_tag, is_public_wsh_non_breach_path, is_strict_private_access_gate_verified,
-    load_threat_preferences, resolve_cf_api_token, resolve_gemini_api_key, shared_cf_http_client,
-    DomainProfile, SessionAuthIndex,
+    classify_host_sensitivity, collect_cloudflare_snapshot, is_access_edge_intercepted,
+    is_allowlisted, is_edge_blocked, is_high_risk_intel_tag, is_public_wsh_non_breach_path,
+    is_strict_private_access_gate_verified, load_threat_preferences, resolve_cf_api_token,
+    resolve_gemini_api_key, shared_cf_http_client, DomainProfile, SessionAuthIndex,
 };
 use crate::commands::workspace::resolve_suite_workspace_root;
 use crate::db::SreDatabase;
@@ -4461,7 +4461,9 @@ pub async fn run_otto_fast_edge_sweep(
         if entry.paths.len() < 15 && !entry.paths.contains(&ev.path) {
             entry.paths.push(ev.path.clone());
         }
-        if is_edge_blocked(ev) {
+        if is_edge_blocked(ev)
+            || is_access_edge_intercepted(ev, classify_host_sensitivity(&ev.host), false)
+        {
             entry.edge_blocked_hits += 1;
         }
         if ev.origin_status > 0 {

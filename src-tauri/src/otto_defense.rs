@@ -227,6 +227,8 @@ pub fn is_absent_stack_probe(path_or_query: &str, surface: ExposureSurface) -> b
         "/solr/",
         "/struts",
         "/jmx-console",
+        "/_profiler/",
+        "/_profiler",
     ];
     if UNIVERSAL_ABSENT_PATTERNS.iter().any(|pat| p.contains(pat)) {
         return true;
@@ -256,6 +258,17 @@ pub fn is_absent_stack_probe(path_or_query: &str, surface: ExposureSurface) -> b
     false
 }
 
+/// Matches `/.git` repository exposure probes (`/.git`, `/.git/HEAD`, `/.git/config`, `/.git?...`)
+/// without falsely matching `/.github/...` paths such as `/.github/workflows/main.yml`.
+pub fn contains_dot_git_probe(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    s.contains("/.git/")
+        || s.ends_with("/.git")
+        || s.contains("/.git?")
+        || s.contains("/.git#")
+        || s.contains("/.git&")
+}
+
 /// Surface-aware stack-relevant probe matcher replacing the legacy host-blind matcher.
 /// Eliminates `/actuator` and `/.aws` false escalations everywhere, and prevents Linux OS /
 /// Next.js probes from false-escalating on `PublicWeb` static Cloudflare Pages (`parakith.com`).
@@ -273,7 +286,6 @@ pub fn is_stack_relevant_probe_for_surface(
         ExposureSurface::StrictPrivate => {
             const STRICT_PATTERNS: &[&str] = &[
                 "/.env",
-                "/.git",
                 "/.ssh",
                 "/api/admin",
                 "/etc/passwd",
@@ -288,7 +300,7 @@ pub fn is_stack_relevant_probe_for_surface(
                 "/_next/image",
                 "x-panorama-service-key",
             ];
-            if STRICT_PATTERNS.iter().any(|pat| p.contains(pat)) {
+            if contains_dot_git_probe(&p) || STRICT_PATTERNS.iter().any(|pat| p.contains(pat)) {
                 return true;
             }
             // Match discovered basePath admin/auth/internal API targeting
@@ -373,7 +385,18 @@ pub fn classify_http_event_intent(
     let p_low = path.trim().to_ascii_lowercase();
     let q_low = query.trim().to_ascii_lowercase();
 
-    // 1. Explicit exploit / secret probes always take precedence over generic routes
+    // 1. Absent-stack path taxonomy takes precedence over generic query strings
+    //    (e.g. /index_dev.php/_profiler/open?file=../../.env -> AbsentStackNoise),
+    //    unless the query carries an explicit Next.js middleware/action exploit payload.
+    let path_is_absent_stack = is_absent_stack_probe(&p_low, surface);
+    if path_is_absent_stack {
+        if q_low.contains("x-middleware-subrequest") || q_low.contains("next-action") {
+            return RequestIntent::ExploitOrSecretProbe;
+        }
+        return RequestIntent::AbsentStackNoise;
+    }
+
+    // 2. Explicit stack-relevant exploit / secret probes take precedence over generic routes
     if is_stack_relevant_probe_for_surface(&p_low, surface, active_base_paths)
         || (!q_low.is_empty()
             && is_stack_relevant_probe_for_surface(&q_low, surface, active_base_paths))
@@ -381,10 +404,8 @@ pub fn classify_http_event_intent(
         return RequestIntent::ExploitOrSecretProbe;
     }
 
-    // 2. Absent-stack internet noise (.php, wp-*, /actuator, /.aws, plus OS/Next paths on static Pages)
-    if is_absent_stack_probe(&p_low, surface)
-        || (!q_low.is_empty() && is_absent_stack_probe(&q_low, surface))
-    {
+    // 3. Absent-stack internet noise in query string
+    if !q_low.is_empty() && is_absent_stack_probe(&q_low, surface) {
         return RequestIntent::AbsentStackNoise;
     }
 

@@ -2348,6 +2348,7 @@ pub struct SessionAuthIndex {
     v6_prefixes: HashMap<String, AuthSessionProof>,
     ray_id_proofs: HashMap<String, AuthSessionProof>,
     unauth_origin_rays: HashSet<String>,
+    all_origin_rays: HashSet<String>,
     lighttpd_audit_active: bool,
 }
 
@@ -2649,6 +2650,7 @@ impl SessionAuthIndex {
                     if ray_key.is_empty() {
                         continue;
                     }
+                    idx.all_origin_rays.insert(ray_key.clone());
                     match entry.email.as_deref() {
                         Some(email) if !email.trim().is_empty() => {
                             let email_clean = email.trim();
@@ -2681,6 +2683,11 @@ impl SessionAuthIndex {
     pub fn is_ray_cryptographically_unauth(&self, ray_name: &str) -> bool {
         let ray_key = normalize_ray_id(ray_name);
         !ray_key.is_empty() && self.unauth_origin_rays.contains(&ray_key)
+    }
+
+    pub fn has_origin_ray(&self, ray_name: &str) -> bool {
+        let ray_key = normalize_ray_id(ray_name);
+        !ray_key.is_empty() && self.all_origin_rays.contains(&ray_key)
     }
 
     pub fn lookup_ray_only(&self, ray_name: &str) -> Option<&AuthSessionProof> {
@@ -2936,6 +2943,46 @@ pub fn is_edge_blocked(ev: &CfHttpEvent) -> bool {
         )
 }
 
+/// Public routes on `wsh.panoramadr.com` that bypass Cloudflare Zero Trust Access
+/// (health probes, JWKS, OAuth launch/callbacks, manifest, backchannel logout).
+pub fn is_wsh_access_bypass_path(raw_path: &str) -> bool {
+    let base = raw_path
+        .split('?')
+        .next()
+        .unwrap_or(raw_path)
+        .trim()
+        .to_ascii_lowercase();
+    let norm = base.trim_end_matches('/');
+    norm == "/api/health"
+        || norm.ends_with("/api/health")
+        || norm == "/auth/api/auth/jwks"
+        || norm == "/auth/api/auth/manifest"
+        || norm.ends_with("/api/auth/manifest")
+        || norm == "/auth/api/auth/backchannel-logout"
+        || norm.ends_with("/api/auth/backchannel-logout")
+        || norm == "/auth/api/auth/launch"
+        || norm.starts_with("/auth/api/auth/launch/")
+        || norm == "/auth/api/auth/callback"
+        || norm.starts_with("/auth/api/auth/callback")
+}
+
+/// Returns true when a request on a Cloudflare Access-protected (`StrictPrivate`) host
+/// was intercepted at the Cloudflare Zero Trust Access edge (302 login redirect / 401 / 403)
+/// without hitting the origin (`origin_status == 0` and no Lighttpd CF-Ray origin hit)
+/// and without targeting a public Access-bypass route.
+pub fn is_access_edge_intercepted(
+    ev: &CfHttpEvent,
+    profile: DomainProfile,
+    ray_hit_origin: bool,
+) -> bool {
+    profile == DomainProfile::StrictPrivate
+        && !is_edge_blocked(ev)
+        && ev.origin_status == 0
+        && !ray_hit_origin
+        && matches!(ev.edge_status, 302 | 401 | 403)
+        && !is_wsh_access_bypass_path(&ev.path)
+}
+
 pub fn is_high_risk_intel_tag(tag: &str) -> bool {
     let t = tag.trim().to_ascii_lowercase();
     [
@@ -3143,13 +3190,18 @@ struct IpRollup {
     origin_200s: u64,
     unauth_ray_origin_200s: u64,
     blocked_hits: u64,
+    access_intercepted_hits: u64,
     unblocked_hits: u64,
     cms_probe_blocked: u64,
     cms_probe_unblocked: u64,
     cms_unexpected_200_5xx: u64,
     stack_probe_blocked: u64,
+    stack_probe_access_intercepted: u64,
     stack_probe_unblocked: u64,
     strict_stack_probe_unblocked: u64,
+    authenticated_probe_hits: u64,
+    access_bypass_hits: u64,
+    access_bypass_exploit_hits: u64,
     exploit_origin_200: u64,
     exploit_5xx: u64,
     strict_non_us_blocked: u64,
@@ -3171,7 +3223,6 @@ fn is_never_benign_exploit_signature(raw_path: &str, raw_query: &str) -> bool {
     let q = raw_query.trim().to_ascii_lowercase();
     const HARD_EXPLOIT_SIGS: &[&str] = &[
         "/.env",
-        "/.git",
         "/.ssh",
         "/etc/passwd",
         "../",
@@ -3185,9 +3236,11 @@ fn is_never_benign_exploit_signature(raw_path: &str, raw_query: &str) -> bool {
         "%3cscript",
         "javascript:",
     ];
-    HARD_EXPLOIT_SIGS
-        .iter()
-        .any(|pat| p.contains(pat) || q.contains(pat))
+    crate::otto_defense::contains_dot_git_probe(&p)
+        || crate::otto_defense::contains_dot_git_probe(&q)
+        || HARD_EXPLOIT_SIGS
+            .iter()
+            .any(|pat| p.contains(pat) || q.contains(pat))
 }
 
 fn default_wsh_base_paths() -> Vec<String> {
@@ -3579,6 +3632,15 @@ pub fn evaluate_stage0_triage_full(
             let stack_probe = intent == RequestIntent::ExploitOrSecretProbe;
             let hard_exploit_sig = is_never_benign_exploit_signature(&ev.path, &ev.query);
             let blocked = is_edge_blocked(ev);
+            let ray_hit_origin = session_auth.has_origin_ray(&ev.ray_name);
+            let has_auth_session = profile == DomainProfile::StrictPrivate
+                && session_auth
+                    .lookup_ray_or_ip(&ev.ray_name, &ev.client_ip)
+                    .is_some();
+            let access_intercepted =
+                !has_auth_session && is_access_edge_intercepted(ev, profile, ray_hit_origin);
+            let is_bypass_route =
+                profile == DomainProfile::StrictPrivate && is_wsh_access_bypass_path(&ev.path);
             let host_lower = ev.host.trim().to_ascii_lowercase();
             let norm_ray = normalize_ray_id(&ev.ray_name);
             if !norm_ray.is_empty() {
@@ -3637,6 +3699,8 @@ pub fn evaluate_stage0_triage_full(
             }
             if blocked {
                 entry.blocked_hits += 1;
+            } else if access_intercepted {
+                entry.access_intercepted_hits += 1;
             } else {
                 entry.unblocked_hits += 1;
             }
@@ -3653,6 +3717,26 @@ pub fn evaluate_stage0_triage_full(
                 ray_id: ev.ray_name.clone(),
             };
 
+            if is_bypass_route && !blocked {
+                entry.access_bypass_hits += 1;
+                if stack_probe || ev.origin_status >= 500 || ev.edge_status >= 500 {
+                    entry.access_bypass_exploit_hits += 1;
+                    if !stack_probe {
+                        if entry.exploit_paths.len() < 12 {
+                            entry.exploit_paths.insert(ev.path.clone());
+                        }
+                        if entry.exploit_samples.len() < 8 {
+                            entry.exploit_samples.push(make_sample());
+                        }
+                        entry.stack_probe_unblocked += 1;
+                        entry.strict_stack_probe_unblocked += 1;
+                        if ev.origin_status >= 500 || ev.edge_status >= 500 {
+                            entry.exploit_5xx += 1;
+                        }
+                    }
+                }
+            }
+
             if stack_probe {
                 if entry.exploit_paths.len() < 12 {
                     entry.exploit_paths.insert(ev.path.clone());
@@ -3662,10 +3746,15 @@ pub fn evaluate_stage0_triage_full(
                 }
                 if blocked {
                     entry.stack_probe_blocked += 1;
+                } else if access_intercepted {
+                    entry.stack_probe_access_intercepted += 1;
                 } else {
                     entry.stack_probe_unblocked += 1;
                     if profile == DomainProfile::StrictPrivate {
                         entry.strict_stack_probe_unblocked += 1;
+                    }
+                    if has_auth_session || ray_hit_origin {
+                        entry.authenticated_probe_hits += 1;
                     }
                 }
                 if ev.origin_status == 200 {
@@ -3724,7 +3813,16 @@ pub fn evaluate_stage0_triage_full(
                 if entry.non_us_samples.len() < 8 {
                     entry.non_us_samples.push(make_sample());
                 }
-            } else if (stack_probe && (!blocked || ev.origin_status == 200 || ev.origin_status >= 500))
+            } else if (stack_probe
+                && ((!blocked && !access_intercepted)
+                    || ev.origin_status == 200
+                    || ev.origin_status >= 500
+                    || entry.stack_probe_access_intercepted >= 5))
+                || (is_bypass_route
+                    && !blocked
+                    && (ev.origin_status >= 500
+                        || ev.edge_status >= 500
+                        || entry.access_bypass_hits >= 100))
                 || (cms_probe && !blocked)
             {
                 suspect_ips.insert(ev.client_ip.clone());
@@ -4021,11 +4119,22 @@ pub fn evaluate_stage0_triage_full(
             }
 
             // Stack-relevant secret/exploit probes (STRICTLY scoped evidence, split 200/5xx)
-            let total_stack = r.stack_probe_blocked + r.stack_probe_unblocked;
-            if total_stack > 0 {
+            const VOLUMETRIC_STACK_PROBE_THRESHOLD: u64 = 500;
+            const ACCESS_BYPASS_BURST_THRESHOLD: u64 = 100;
+            let total_stack = r.stack_probe_blocked
+                + r.stack_probe_access_intercepted
+                + r.stack_probe_unblocked;
+            let has_access_bypass_burst =
+                is_strict && r.access_bypass_hits >= ACCESS_BYPASS_BURST_THRESHOLD;
+            let has_volumetric_burst =
+                total_stack >= VOLUMETRIC_STACK_PROBE_THRESHOLD || has_access_bypass_burst;
+            if total_stack > 0 || has_access_bypass_burst {
                 let sev = if r.exploit_origin_200 > 0
                     || r.exploit_5xx > 0
                     || r.strict_stack_probe_unblocked > 0
+                    || r.authenticated_probe_hits > 0
+                    || r.access_bypass_exploit_hits > 0
+                    || has_volumetric_burst
                 {
                     "HIGH"
                 } else if r.stack_probe_unblocked >= 3 {
@@ -4034,48 +4143,96 @@ pub fn evaluate_stage0_triage_full(
                     "LOW"
                 };
                 if sev != "LOW" || total_stack >= 5 {
+                    let is_access_intercepted_noise = sev == "LOW"
+                        && r.stack_probe_unblocked == 0
+                        && r.stack_probe_access_intercepted > 0;
                     let edge_note = if r.stack_probe_unblocked == 0 && r.stack_probe_blocked > 0 {
                         " (100% blocked at Cloudflare edge)"
                     } else {
                         ""
                     };
-                    make_finding(
-                        "CLOUDFLARE",
-                        "SECRET_EXPLOIT_PROBE",
-                        sev,
-                        "HTTP_ATTACK",
+                    let hit_count_display = total_stack.max(r.access_bypass_hits);
+                    let finding_title = if is_access_intercepted_noise {
+                        format!(
+                            "Commodity Secret-Spray Background Noise ({} hits) (intercepted at Cloudflare Access edge)",
+                            hit_count_display
+                        )
+                    } else {
                         format!(
                             "Stack-Relevant Secret/Exploit Probing ({} hits){}",
-                            total_stack, edge_note
-                        ),
+                            hit_count_display, edge_note
+                        )
+                    };
+                    let finding_summary = if is_access_intercepted_noise || r.stack_probe_access_intercepted > 0 {
+                        format!(
+                            "Actor {} (AS{} {}, {}) sent {} secret/config probes to {} (wafBlocked={}, accessIntercepted={}, unblocked={}, origin200={}, 5xx={}).",
+                            ip,
+                            r.asn,
+                            r.as_org,
+                            r.country,
+                            hit_count_display,
+                            host,
+                            r.stack_probe_blocked,
+                            r.stack_probe_access_intercepted,
+                            r.stack_probe_unblocked,
+                            r.exploit_origin_200,
+                            r.exploit_5xx
+                        )
+                    } else {
                         format!(
                             "Actor {} (AS{} {}, {}) sent {} stack-relevant exploit/secret probes to {} (blocked={}, unblocked={}, origin200={}, 5xx={}).",
                             ip,
                             r.asn,
                             r.as_org,
                             r.country,
-                            total_stack,
+                            hit_count_display,
                             host,
                             r.stack_probe_blocked,
                             r.stack_probe_unblocked,
                             r.exploit_origin_200,
                             r.exploit_5xx
-                        ),
+                        )
+                    };
+                    let evidence_paths = if r.exploit_paths.is_empty() {
+                        &r.paths
+                    } else {
+                        &r.exploit_paths
+                    };
+                    make_finding(
+                        "CLOUDFLARE",
+                        "SECRET_EXPLOIT_PROBE",
+                        sev,
+                        "HTTP_ATTACK",
+                        finding_title,
+                        finding_summary,
                         Some(host.clone()),
                         Some(ip.clone()),
                         Some(r.asn.clone()),
                         r.ray_ids.iter().cloned().collect(),
                         json!({
-                            "paths": r.exploit_paths,
+                            "paths": evidence_paths,
                             "matchedSamples": r.exploit_samples,
                             "blockedHits": r.stack_probe_blocked,
+                            "accessInterceptedHits": r.stack_probe_access_intercepted,
                             "unblockedHits": r.stack_probe_unblocked,
                             "strictUnblockedHits": r.strict_stack_probe_unblocked,
+                            "authenticatedProbeHits": r.authenticated_probe_hits,
+                            "accessBypassHits": r.access_bypass_hits,
+                            "accessBypassExploitHits": r.access_bypass_exploit_hits,
                             "exploitOrigin200": r.exploit_origin_200,
                             "exploit5xx": r.exploit_5xx,
                         }),
                     );
-                } else if r.stack_probe_unblocked == 0 && r.stack_probe_blocked > 0 {
+                } else if r.stack_probe_unblocked == 0
+                    && (r.stack_probe_blocked > 0 || r.stack_probe_access_intercepted > 0)
+                {
+                    let drop_reason = if r.stack_probe_access_intercepted > 0
+                        && r.stack_probe_blocked == 0
+                    {
+                        "cf_access_intercepted_zero_origin"
+                    } else {
+                        "edge_blocked_zero_origin"
+                    };
                     dropped_noise_rows.push(OttoDroppedNoiseRow {
                         id: format!("noise-{}", uuid::Uuid::new_v4()),
                         actor_ip: ip.clone(),
@@ -4083,9 +4240,10 @@ pub fn evaluate_stage0_triage_full(
                         country: r.country.clone(),
                         host: host.clone(),
                         surface: surface_label.to_string(),
-                        reason: "edge_blocked_zero_origin".to_string(),
+                        reason: drop_reason.to_string(),
                         score: 0,
-                        request_count: r.stack_probe_blocked as i64,
+                        request_count: (r.stack_probe_blocked + r.stack_probe_access_intercepted)
+                            as i64,
                         sample_paths_json: serde_json::to_string(
                             &r.exploit_paths.iter().take(5).cloned().collect::<Vec<_>>(),
                         )
@@ -5037,6 +5195,22 @@ pub fn evaluate_stage0_triage_full(
             .iter()
             .map(|r| r.strict_stack_probe_unblocked)
             .sum();
+        let sum_authenticated_probes: u64 = ip_rollups
+            .iter()
+            .map(|r| r.authenticated_probe_hits)
+            .sum();
+        let sum_access_bypass_exploits: u64 = ip_rollups
+            .iter()
+            .map(|r| r.access_bypass_exploit_hits)
+            .sum();
+        let sum_total_stack_probes: u64 = ip_rollups
+            .iter()
+            .map(|r| r.stack_probe_blocked + r.stack_probe_access_intercepted + r.stack_probe_unblocked)
+            .sum();
+        let has_access_bypass_burst = ip_rollups.iter().any(|r| {
+            classify_host_sensitivity(&r.host) == DomainProfile::StrictPrivate
+                && r.access_bypass_hits >= 100
+        });
         let sum_strict_non_us_unblocked: u64 = ip_rollups
             .iter()
             .map(|r| r.strict_non_us_unblocked)
@@ -5064,6 +5238,10 @@ pub fn evaluate_stage0_triage_full(
         let highest_sev = if has_origin_breach
             || sum_exploit_200_5xx > 0
             || sum_strict_stack_unblocked > 0
+            || sum_authenticated_probes > 0
+            || sum_access_bypass_exploits > 0
+            || sum_total_stack_probes >= 500
+            || has_access_bypass_burst
             || (hits_strict && intel_opt.map(|i| !i.tags.is_empty()).unwrap_or(false))
         {
             "HIGH"
@@ -5177,6 +5355,11 @@ pub fn evaluate_stage0_triage_full(
                 .filter(|((r_ip, _), _)| r_ip == ip_key)
                 .map(|(_, r)| r.blocked_hits)
                 .sum();
+            let access_intercepted_sum: u64 = rollups
+                .iter()
+                .filter(|((r_ip, _), _)| r_ip == ip_key)
+                .map(|(_, r)| r.access_intercepted_hits)
+                .sum();
             let unblocked_sum: u64 = rollups
                 .iter()
                 .filter(|((r_ip, _), _)| r_ip == ip_key)
@@ -5191,6 +5374,7 @@ pub fn evaluate_stage0_triage_full(
                 "runsSeenPreviously": a.runs_seen.saturating_sub(1),
                 "requestsThisWindow": a.total_requests,
                 "edgeBlockedHits": blocked_sum,
+                "accessInterceptedHits": access_intercepted_sum,
                 "unblockedHits": unblocked_sum,
                 "origin200Hits": a.total_origin_200s,
                 "hosts": serde_json::from_str::<Value>(&a.target_hosts_json).unwrap_or(json!([])),

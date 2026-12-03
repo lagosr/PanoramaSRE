@@ -29,8 +29,12 @@ mod tests {
         parse_gemini_threat_brief, parse_unifi_cef_ndjson, should_dispatch_threat_pushover,
         should_escalate_to_tier2, validate_ipv4_list, CfAccessLogEntry, CfAccessPolicyGrant,
         CfAttachedAccessPolicySummary, CfAuditLogEntry, CfHttpEvent, CfIpIntelInfo, CfWafRuleDto,
-        CfZoneSummary, CloudflareSecuritySnapshot, DomainProfile, PanoramaAuthTelemetry,
-        WshSecuritySnapshot,
+        CfZoneSummary, CloudflareSecuritySnapshot, DomainProfile, LighttpdCfAccessAuditEntry,
+        PanoramaAuthTelemetry, WshSecuritySnapshot,
+    };
+    use panorama_sre_lib::otto_defense::{
+        classify_http_event_intent, is_stack_relevant_probe_for_surface, ExposureSurface,
+        RequestIntent,
     };
     use panorama_sre_lib::commands::unifi_ops::{
         enrich_unifi_topology, merge_unifi_network_detail, parse_unifi_clients_json,
@@ -6413,5 +6417,457 @@ mod tests {
         );
         assert!(dedicated_md.contains("EnergyAnalyzer action executed"));
         assert!(!dedicated_md.contains("Omitted"));
+    }
+
+    fn make_wsh_probe_event(
+        ip: &str,
+        path: &str,
+        query: &str,
+        edge_status: u16,
+        origin_status: u16,
+        ray_name: &str,
+    ) -> CfHttpEvent {
+        CfHttpEvent {
+            datetime: "2026-12-02T22:10:00Z".into(),
+            client_ip: ip.into(),
+            client_asn: "6079".into(),
+            client_asn_desc: "RCN".into(),
+            client_country: "US".into(),
+            host: "wsh.panoramadr.com".into(),
+            method: "GET".into(),
+            path: path.into(),
+            query: query.into(),
+            user_agent: "Mozilla/5.0".into(),
+            edge_status,
+            origin_status,
+            security_action: String::new(),
+            security_source: String::new(),
+            ray_name: ray_name.into(),
+        }
+    }
+
+    #[test]
+    fn test_secret_exploit_probe_cf_access_intercepted_downgraded_to_low() {
+        let mut events = Vec::with_capacity(45);
+        for i in 0..40 {
+            let path = if i % 4 == 0 {
+                "/v1/.env"
+            } else if i % 4 == 1 {
+                "/frontend/.env.production"
+            } else if i % 4 == 2 {
+                "/server/config/.env"
+            } else {
+                "/s3/.env.bak"
+            };
+            events.push(make_wsh_probe_event(
+                "82.22.44.75",
+                path,
+                "",
+                302,
+                0,
+                &format!("ray-access-env-{}", i),
+            ));
+        }
+        for i in 0..5 {
+            events.push(make_wsh_probe_event(
+                "82.22.44.75",
+                "/.github/workflows/main.yml",
+                "",
+                302,
+                0,
+                &format!("ray-access-gh-{}", i),
+            ));
+        }
+
+        let cf_snap = CloudflareSecuritySnapshot {
+            http_events: events,
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-cf-access-302",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_snap),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+
+        let probe_finding = triage
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Expected LOW SECRET_EXPLOIT_PROBE summary finding for 40 hits");
+        assert_eq!(probe_finding.severity, "LOW");
+
+        let ev_json: serde_json::Value =
+            serde_json::from_str(&probe_finding.evidence_json).expect("valid evidence json");
+        assert_eq!(ev_json["accessInterceptedHits"].as_u64(), Some(40));
+        assert_eq!(ev_json["unblockedHits"].as_u64(), Some(0));
+        assert_eq!(ev_json["strictUnblockedHits"].as_u64(), Some(0));
+        assert_eq!(ev_json["exploitOrigin200"].as_u64(), Some(0));
+        assert_eq!(ev_json["exploit5xx"].as_u64(), Some(0));
+
+        assert_eq!(triage.overall_severity, "LOW");
+        assert!(!triage.hard_hit);
+        assert!(!triage.has_hard_invariant);
+        assert!(
+            !should_escalate_to_tier2(triage.hard_hit, false, &triage.overall_severity, 0, 6, false).0
+        );
+
+        let actor = triage
+            .actor_candidates
+            .iter()
+            .find(|a| a.id == "82.22.44.75")
+            .expect("actor candidate present");
+        assert_eq!(actor.highest_severity, "LOW");
+    }
+
+    #[test]
+    fn test_taxonomy_php_profiler_and_dot_github_boundary() {
+        let base_paths = vec!["/auth".to_string(), "/spendy".to_string()];
+
+        assert_eq!(
+            classify_http_event_intent(
+                "GET",
+                "/index_dev.php/_profiler/open",
+                "",
+                302,
+                0,
+                ExposureSurface::StrictPrivate,
+                &base_paths,
+            ),
+            RequestIntent::AbsentStackNoise
+        );
+        assert_eq!(
+            classify_http_event_intent(
+                "GET",
+                "/index_dev.php/_profiler/open",
+                "file=../../.env",
+                302,
+                0,
+                ExposureSurface::StrictPrivate,
+                &base_paths,
+            ),
+            RequestIntent::AbsentStackNoise
+        );
+
+        assert!(!is_stack_relevant_probe_for_surface(
+            "/.github/workflows/main.yml",
+            ExposureSurface::StrictPrivate,
+            &base_paths,
+        ));
+        assert!(is_stack_relevant_probe_for_surface(
+            "/.git/HEAD",
+            ExposureSurface::StrictPrivate,
+            &base_paths,
+        ));
+        assert!(is_stack_relevant_probe_for_surface(
+            "/.git/config",
+            ExposureSurface::StrictPrivate,
+            &base_paths,
+        ));
+        assert!(is_stack_relevant_probe_for_surface(
+            "/.git",
+            ExposureSurface::StrictPrivate,
+            &base_paths,
+        ));
+
+        let events = (0..6)
+            .map(|i| {
+                make_wsh_probe_event(
+                    "82.22.44.214",
+                    "/index_dev.php/_profiler/open",
+                    "file=../../.env",
+                    302,
+                    0,
+                    &format!("ray-prof-{}", i),
+                )
+            })
+            .collect();
+        let cf_snap = CloudflareSecuritySnapshot {
+            http_events: events,
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-taxonomy",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_snap),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+
+        assert!(triage
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "IRRELEVANT_CMS_PROBE" && f.severity == "LOW"));
+        assert!(
+            triage
+                .findings
+                .iter()
+                .all(|f| f.rule_id != "SECRET_EXPLOIT_PROBE"),
+            "PHP profiler probe must not emit SECRET_EXPLOIT_PROBE"
+        );
+    }
+
+    #[test]
+    fn test_secret_exploit_probe_guardrail_origin_200_escalates_high() {
+        let cf_snap = CloudflareSecuritySnapshot {
+            http_events: vec![make_wsh_probe_event(
+                "198.51.100.77",
+                "/.env",
+                "",
+                200,
+                200,
+                "ray-origin-200",
+            )],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-origin-200",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_snap),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+
+        let finding = triage
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("SECRET_EXPLOIT_PROBE finding");
+        assert_eq!(finding.severity, "HIGH");
+        assert_eq!(triage.overall_severity, "HIGH");
+        assert!(triage.hard_hit);
+        assert!(
+            should_escalate_to_tier2(triage.hard_hit, false, &triage.overall_severity, 0, 6, false).0
+        );
+    }
+
+    #[test]
+    fn test_secret_exploit_probe_guardrail_authenticated_session_or_lighttpd_ray_escalates_high() {
+        // Case 4a: Correlated with a valid Cloudflare Access session for that IP
+        let cf_auth_session = CloudflareSecuritySnapshot {
+            http_events: vec![make_wsh_probe_event(
+                "198.51.100.88",
+                "/admin/.env.local",
+                "",
+                302,
+                0,
+                "ray-auth-sess",
+            )],
+            access_logs: vec![CfAccessLogEntry {
+                created_at: "2026-12-02T22:09:00Z".into(),
+                email: "user@example.com".into(),
+                ip_address: "198.51.100.88".into(),
+                country: "US".into(),
+                app_domain: "wsh.panoramadr.com".into(),
+                action: "login".into(),
+                allowed: true,
+                ray_id: "ray-auth-login".into(),
+            }],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+
+        let triage_4a = evaluate_stage0_triage(
+            "run-auth-sess",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_auth_session),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        let f_4a = triage_4a
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Case 4a finding");
+        assert_eq!(f_4a.severity, "HIGH");
+        assert!(triage_4a.hard_hit);
+
+        // Case 4b: CF-Ray present in Lighttpd origin audit log even if CF edge reported origin_status=0
+        let cf_ray_origin = CloudflareSecuritySnapshot {
+            http_events: vec![make_wsh_probe_event(
+                "198.51.100.89",
+                "/admin/.env.local",
+                "",
+                302,
+                0,
+                "ray-lighttpd-origin",
+            )],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+        let wsh_ray_origin = WshSecuritySnapshot {
+            lighttpd_cf_access_audit_present: true,
+            lighttpd_cf_access_entries: vec![LighttpdCfAccessAuditEntry {
+                timestamp: "2026-12-02T22:10:00Z".into(),
+                peer_ip: "100.64.250.2".into(),
+                cf_connecting_ip: "198.51.100.89".into(),
+                ray_id: "ray-lighttpd-origin".into(),
+                email: None,
+                host: "wsh.panoramadr.com".into(),
+                method: "GET".into(),
+                path: "/admin/.env.local".into(),
+                status: 404,
+            }],
+            ..Default::default()
+        };
+
+        let triage_4b = evaluate_stage0_triage(
+            "run-lighttpd-ray",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_ray_origin),
+            None,
+            Some(&wsh_ray_origin),
+            &[],
+            &[],
+            &[],
+        );
+        let f_4b = triage_4b
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Case 4b finding");
+        assert_eq!(f_4b.severity, "HIGH");
+        assert!(triage_4b.hard_hit);
+    }
+
+    #[test]
+    fn test_secret_exploit_probe_guardrail_public_access_bypass_route_escalates_high() {
+        // Case 5a: 5xx probe on Access-bypass route /auth/api/auth/jwks
+        let cf_5a = CloudflareSecuritySnapshot {
+            http_events: vec![make_wsh_probe_event(
+                "198.51.100.90",
+                "/auth/api/auth/jwks",
+                "",
+                500,
+                500,
+                "ray-jwks-500",
+            )],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+        let triage_5a = evaluate_stage0_triage(
+            "run-5a",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_5a),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        let f_5a = triage_5a
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Case 5a finding");
+        assert_eq!(f_5a.severity, "HIGH");
+        assert!(triage_5a.hard_hit);
+
+        // Case 5b: High burst (105 hits) on Access-bypass route /api/health
+        let events_5b = (0..105)
+            .map(|i| {
+                make_wsh_probe_event(
+                    "198.51.100.91",
+                    "/api/health",
+                    "",
+                    404,
+                    404,
+                    &format!("ray-health-burst-{}", i),
+                )
+            })
+            .collect();
+        let cf_5b = CloudflareSecuritySnapshot {
+            http_events: events_5b,
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+        let triage_5b = evaluate_stage0_triage(
+            "run-5b",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_5b),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        let f_5b = triage_5b
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Case 5b finding");
+        assert_eq!(f_5b.severity, "HIGH");
+        assert!(triage_5b.hard_hit);
+
+        // Case 5c: Volumetric burst (500 hits) of Access-intercepted .env probes
+        let events_5c = (0..500)
+            .map(|i| {
+                make_wsh_probe_event(
+                    "198.51.100.92",
+                    "/v1/.env",
+                    "",
+                    302,
+                    0,
+                    &format!("ray-vol-env-{}", i),
+                )
+            })
+            .collect();
+        let cf_5c = CloudflareSecuritySnapshot {
+            http_events: events_5c,
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+        let triage_5c = evaluate_stage0_triage(
+            "run-5c",
+            "2026-12-02T22:11:02Z",
+            Some(&cf_5c),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+        let f_5c = triage_5c
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Case 5c finding");
+        assert_eq!(f_5c.severity, "HIGH");
+        assert!(triage_5c.hard_hit);
     }
 }
