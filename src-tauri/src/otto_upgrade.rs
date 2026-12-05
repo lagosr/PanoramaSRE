@@ -210,6 +210,36 @@ pub fn evaluate_workstation_guardrails(
     }
 }
 
+/// Evaluates whether `local_hour` (0..=23) falls inside the configured WSH autonomous
+/// maintenance window (`[start, end)` supporting overnight wrap-around and 24h equal bounds).
+pub fn is_within_wsh_maintenance_window(
+    guardrails: &OttoWorkstationGuardrails,
+    local_hour: u8,
+) -> bool {
+    if !guardrails.wsh_maintenance_window_enabled {
+        return true;
+    }
+    let start = guardrails.wsh_maintenance_start_hour.min(23);
+    let end = guardrails.wsh_maintenance_end_hour.min(23);
+    let hour = local_hour.min(23);
+    if start == end {
+        return true;
+    }
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
+}
+
+pub fn format_wsh_maintenance_window(guardrails: &OttoWorkstationGuardrails) -> String {
+    format!(
+        "{:02}:00–{:02}:00",
+        guardrails.wsh_maintenance_start_hour.min(23),
+        guardrails.wsh_maintenance_end_hour.min(23)
+    )
+}
+
 fn dir_size_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
@@ -1308,29 +1338,11 @@ pub fn parse_wsh_os_and_reboot_items(
 }
 
 pub fn extract_high_risk_apt_packages(items: &[OttoUpgradeRadarItemRow]) -> Vec<String> {
-    const HIGH_RISK_PREFIXES: &[&str] = &[
-        "linux-image",
-        "linux-headers",
-        "raspberrypi-kernel",
-        "raspi-firmware",
-        "docker",
-        "containerd",
-        "lighttpd",
-        "openssh",
-        "libc6",
-        "systemd",
-        "iptables",
-        "nftables",
-        "openssl",
-    ];
     items
         .iter()
         .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
         .map(|i| i.package_name.clone())
-        .filter(|pkg| {
-            let lower = pkg.to_ascii_lowercase();
-            HIGH_RISK_PREFIXES.iter().any(|p| lower.starts_with(p))
-        })
+        .filter(|pkg| crate::otto_policy::is_high_risk_apt_package(pkg))
         .collect()
 }
 
@@ -1417,6 +1429,11 @@ pub fn build_wsh_upgrade_proposal_row(
             "Shadow Burn-In: Otto detected pending DietPi/WSH updates and would queue a Desktop L3 Human-Approved APT upgrade (never auto-executed on Tier-0 WSH)."
                 .to_string(),
         );
+    } else if configured_mode == AutonomyMode::L2Auto {
+        summary_notes.push(
+            "Auto-escalated from L2 Auto to Desktop L3 Approval: pending WSH update includes high-risk OS/kernel/service packages, a pending reboot, or a DietPi OS core release. Approve to run non-interactive `apt-get update && apt-get -y dist-upgrade` under WshRemoteMutation lock (Tier A Console Dock)."
+                .to_string(),
+        );
     } else {
         summary_notes.push(
             "Otto detected pending updates on wsh.panoramadr.com. Approve to run non-interactive `apt-get update && apt-get -y dist-upgrade` under WshRemoteMutation lock (Tier A Console Dock)."
@@ -1469,7 +1486,18 @@ pub fn build_wsh_upgrade_proposal_row(
         diff_lines.push(format!("... and {} more package(s)", apt_items.len() - 40));
     }
 
-    let mut blast_flags = vec!["TIER0_CRITICAL", "WSH_HOST_OS", "L3_HUMAN_APPROVAL_ONLY"];
+    let is_escalated_l2 = configured_mode == AutonomyMode::L2Auto
+        && (apt_items.is_empty() || !high_risk_pkgs.is_empty() || reboot_req || dietpi_os.is_some());
+    let policy_flag = if configured_mode == AutonomyMode::L2Auto {
+        if is_escalated_l2 {
+            "ESCALATED_TO_L3_HIGH_RISK"
+        } else {
+            "SCOPED_L2_AUTO_ELIGIBLE"
+        }
+    } else {
+        "L3_HUMAN_APPROVAL_ONLY"
+    };
+    let mut blast_flags = vec!["TIER0_CRITICAL", "WSH_HOST_OS", policy_flag];
     if sec_count > 0 {
         blast_flags.push("SECURITY_PATCHES");
     }
@@ -1841,13 +1869,34 @@ pub async fn run_full_upgrade_radar_scan(
                         .and_then(|p| AutonomyMode::parse(&p.mode))
                 })
                 .unwrap_or(AutonomyMode::L3Approval);
-            if let Some(prop) = build_wsh_upgrade_proposal_row(
-                &collected_items,
-                wsh_mode,
-                Some(trace_run_id.clone()),
-                &scanned_at,
-            ) {
-                let _ = guard.insert_otto_proposal(&prop);
+            let should_stage_proposal = if wsh_mode == AutonomyMode::L2Auto {
+                let apt_items: Vec<&OttoUpgradeRadarItemRow> = collected_items
+                    .iter()
+                    .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+                    .collect();
+                let high_risk_pkgs = extract_high_risk_apt_packages(&collected_items);
+                let reboot_req = collected_items
+                    .iter()
+                    .any(|i| i.category == "WSH_REBOOT_REQUIRED");
+                let params_val = json!({
+                    "aptCount": apt_items.len(),
+                    "highRiskPackages": high_risk_pkgs,
+                    "rebootRequired": reboot_req,
+                    "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
+                });
+                crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_err()
+            } else {
+                true
+            };
+            if should_stage_proposal {
+                if let Some(prop) = build_wsh_upgrade_proposal_row(
+                    &collected_items,
+                    wsh_mode,
+                    Some(trace_run_id.clone()),
+                    &scanned_at,
+                ) {
+                    let _ = guard.insert_otto_proposal(&prop);
+                }
             }
         }
 
@@ -3177,10 +3226,11 @@ pub fn build_wsh_apt_upgrade_ssh_args(ssh_key: &str) -> Vec<String> {
     ]
 }
 
-/// L3 Human-Approved only: Executes non-interactive Debian APT security/dist upgrade on WSH
+/// Executes non-interactive Debian APT security/dist upgrade on WSH
 /// using operator's passwordless root deployment SSH key under `ResourceLock::WshRemoteMutation`.
 pub async fn execute_l3_wsh_apt_upgrade(
     app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
     job_manager: &Arc<JobManager>,
     job_id: &str,
 ) -> Result<(bool, String, Value), String> {
@@ -3212,6 +3262,16 @@ pub async fn execute_l3_wsh_apt_upgrade(
 
     let ok = code == 0;
     let reboot_required = out.contains("[WSH_REBOOT_REQUIRED=1]");
+    if ok {
+        let now_iso = Utc::now().to_rfc3339();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.mark_otto_wsh_apt_radar_items_resolved(&now_iso);
+        }
+        let _ = app.emit(
+            "sre://agent-upgrade-radar-updated",
+            json!({ "assetSlug": "wsh", "category": "WSH_APT", "status": "RESOLVED" }),
+        );
+    }
     let detail = if ok {
         if reboot_required {
             "WSH DietPi APT dist-upgrade completed cleanly (reboot required — /var/run/reboot-required active).".to_string()
@@ -3332,7 +3392,11 @@ pub fn build_cloudflared_upgrade_proposal_row(
         blast_radius_flags_json: json!([
             "TIER0_CRITICAL",
             "CLOUDFLARE_TUNNEL",
-            "L3_HUMAN_APPROVAL_ONLY"
+            if configured_mode == AutonomyMode::L2Auto {
+                "SCOPED_L2_AUTO_ELIGIBLE"
+            } else {
+                "L3_HUMAN_APPROVAL_ONLY"
+            }
         ])
         .to_string(),
         status: status.to_string(),
@@ -3690,5 +3754,70 @@ mod tests {
         assert_eq!(l3.status, "PENDING_APPROVAL");
         assert_eq!(l3.action_id, "upgrade_cloudflared_tunnel");
         assert!(l3.title.contains("2026.11.2 -> 2026.12.0"));
+    }
+
+    #[test]
+    fn test_wsh_upgrade_proposal_flags_escalation_under_l2_auto() {
+        let mut items = parse_apt_upgradable_lines(
+            "Listing...\nopenssl/bookworm-security 3.0.15 arm64 [upgradable from: 3.0.14]\n",
+            "2026-12-05T08:00:00Z",
+        );
+        items.extend(parse_wsh_os_and_reboot_items(
+            "9.10.0",
+            "9.12.0",
+            true,
+            "2026-12-05T08:00:00Z",
+        ));
+
+        let escalated = build_wsh_upgrade_proposal_row(
+            &items,
+            AutonomyMode::L2Auto,
+            Some("trace-wsh-esc".to_string()),
+            "2026-12-05T08:00:00Z",
+        )
+        .expect("escalated proposal row");
+        assert_eq!(escalated.status, "PENDING_APPROVAL");
+        assert!(escalated
+            .blast_radius_flags_json
+            .contains("ESCALATED_TO_L3_HIGH_RISK"));
+        assert!(!escalated
+            .blast_radius_flags_json
+            .contains("L3_HUMAN_APPROVAL_ONLY"));
+        assert!(escalated.rca_summary.contains("escalated"));
+    }
+
+    #[test]
+    fn test_wsh_maintenance_window_hour_boundaries() {
+        let mut g = OttoWorkstationGuardrails::default();
+        assert!(g.wsh_maintenance_window_enabled);
+        assert_eq!(g.wsh_maintenance_start_hour, 2);
+        assert_eq!(g.wsh_maintenance_end_hour, 4);
+
+        // Standard window 02:00 - 04:00 (hours 2 and 3 inclusive)
+        assert!(!is_within_wsh_maintenance_window(&g, 1));
+        assert!(is_within_wsh_maintenance_window(&g, 2));
+        assert!(is_within_wsh_maintenance_window(&g, 3));
+        assert!(!is_within_wsh_maintenance_window(&g, 4));
+        assert!(!is_within_wsh_maintenance_window(&g, 14));
+
+        // Overnight wrap 23:00 - 05:00
+        g.wsh_maintenance_start_hour = 23;
+        g.wsh_maintenance_end_hour = 5;
+        assert!(!is_within_wsh_maintenance_window(&g, 22));
+        assert!(is_within_wsh_maintenance_window(&g, 23));
+        assert!(is_within_wsh_maintenance_window(&g, 0));
+        assert!(is_within_wsh_maintenance_window(&g, 4));
+        assert!(!is_within_wsh_maintenance_window(&g, 5));
+
+        // Equal start & end => 24h allowed
+        g.wsh_maintenance_start_hour = 2;
+        g.wsh_maintenance_end_hour = 2;
+        assert!(is_within_wsh_maintenance_window(&g, 14));
+
+        // Disabled => always allowed
+        g.wsh_maintenance_window_enabled = false;
+        g.wsh_maintenance_start_hour = 2;
+        g.wsh_maintenance_end_hour = 4;
+        assert!(is_within_wsh_maintenance_window(&g, 14));
     }
 }

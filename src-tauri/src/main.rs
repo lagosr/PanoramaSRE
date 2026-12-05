@@ -3670,6 +3670,44 @@ mod tests {
             .expect("promote restart_container");
         assert_eq!(promoted.mode, "L2_AUTO");
 
+        // Verify WSH maintenance window execution guard
+        let g = panorama_sre_lib::otto_db::OttoWorkstationGuardrails::default();
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            true,
+            "wsh_apt_dist_upgrade",
+            &g,
+            14
+        )
+        .is_ok());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "restart_container",
+            &g,
+            14
+        )
+        .is_ok());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "wsh_apt_dist_upgrade",
+            &g,
+            2
+        )
+        .is_ok());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "wsh_apt_dist_upgrade",
+            &g,
+            14
+        )
+        .is_err());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "upgrade_cloudflared_tunnel",
+            &g,
+            14
+        )
+        .is_err());
+
         // Secret scrubbing on traces & chat messages
         let run_id = db
             .create_otto_trace_run(

@@ -6,7 +6,7 @@ use crate::commands::threat_intel_ops::{
 use crate::commands::workspace::resolve_suite_workspace_root;
 use crate::db::SreDatabase;
 use crate::job_manager::{JobManager, JobStatus, ResourceLock};
-use crate::otto_db::{OttoHandoffPacketRow, OttoWafLeaseRow};
+use crate::otto_db::{OttoHandoffPacketRow, OttoWafLeaseRow, OttoWorkstationGuardrails};
 use crate::otto_defense::{
     apply_cloudflare_waf_lease_via_api, build_compiled_waf_expression,
     extract_unifi_gateway_wan1_ip, resolve_live_home_egress_ips, CLOUDFLARE_API_BASE_URL,
@@ -18,9 +18,10 @@ use crate::otto_policy::{
 use crate::otto_runtime::{
     resolve_allowlisted_wsh_container, run_gatekeeper_verb, OttoRuntimeController, OttoRuntimePhase,
 };
+use crate::otto_upgrade::{format_wsh_maintenance_window, is_within_wsh_maintenance_window};
 use crate::pushover::{maybe_notify_otto_event, FormattedBulletItem, OttoPushoverCategory};
 use crate::scrubber::scrub_secrets;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -689,6 +690,29 @@ pub fn validate_execution_time_guards(
     Ok(())
 }
 
+/// Enforces the configurable off-peak WSH maintenance window for autonomous L2 WSH upgrades.
+/// Human-approved L3 executions and non-WSH-upgrade actions are never blocked.
+pub fn validate_wsh_maintenance_window_guard(
+    is_human_approved_l3: bool,
+    action_id: &str,
+    guardrails: &OttoWorkstationGuardrails,
+    local_hour: u8,
+) -> Result<(), String> {
+    if is_human_approved_l3
+        || !matches!(action_id, "wsh_apt_dist_upgrade" | "upgrade_cloudflared_tunnel")
+    {
+        return Ok(());
+    }
+    if !is_within_wsh_maintenance_window(guardrails, local_hour) {
+        return Err(format!(
+            "Autonomous L2 WSH upgrade '{}' deferred outside maintenance window ({})",
+            action_id,
+            format_wsh_maintenance_window(guardrails)
+        ));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Master Parameterized Action Executor (L2 Auto & L3 Human-Approved)
 // ============================================================================
@@ -738,11 +762,13 @@ pub async fn execute_compiled_otto_action(
         cf_token_for_egress,
         cf_acct_for_egress,
         unifi_wan1_for_egress,
+        workstation_guardrails,
     ) = {
         let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let state = guard
             .get_otto_state()
             .map_err(|e| format!("Failed reading Otto state: {}", e))?;
+        let workstation_guardrails = guard.get_otto_workstation_guardrails();
         let policies = guard.list_otto_policies().unwrap_or_default();
         let matched_policy = policies.iter().find(|p| p.action_id == action_id);
         let configured_mode = matched_policy
@@ -812,6 +838,7 @@ pub async fn execute_compiled_otto_action(
             cf_token_for_egress,
             cf_acct_for_egress,
             unifi_wan1_for_egress,
+            workstation_guardrails,
         )
     };
 
@@ -889,7 +916,15 @@ pub async fn execute_compiled_otto_action(
         &policy_decision,
         cooldown_active,
         hourly_l2_executions,
-    );
+    )
+    .and_then(|_| {
+        validate_wsh_maintenance_window_guard(
+            is_human_approved_l3,
+            action_id,
+            &workstation_guardrails,
+            Local::now().hour() as u8,
+        )
+    });
 
     {
         if let Ok(guard) = db.lock() {
@@ -1805,11 +1840,8 @@ pub async fn execute_compiled_otto_action(
         }
 
         "wsh_apt_dist_upgrade" => {
-            if !is_human_approved_l3 {
-                return Err("wsh_apt_dist_upgrade strictly requires Desktop L3 Human Approval".to_string());
-            }
             emit_agent_stream_start(app, &job_id, &stream_title, "wsh", true);
-            match crate::otto_upgrade::execute_l3_wsh_apt_upgrade(app, job_manager, &job_id).await {
+            match crate::otto_upgrade::execute_l3_wsh_apt_upgrade(app, db, job_manager, &job_id).await {
                 Ok((ok, detail, proof)) => {
                     emit_agent_stream_line(app, &job_id, &format!("[OTTO VERIFY] {}", detail));
                     emit_agent_stream_end(app, &job_id, if ok { 0 } else { 1 });
@@ -1830,12 +1862,6 @@ pub async fn execute_compiled_otto_action(
         }
 
         "upgrade_cloudflared_tunnel" => {
-            if !is_human_approved_l3 {
-                return Err(
-                    "upgrade_cloudflared_tunnel strictly requires Desktop L3 Human Approval"
-                        .to_string(),
-                );
-            }
             emit_agent_stream_start(app, &job_id, &stream_title, "wsh", true);
             match crate::otto_upgrade::execute_l3_cloudflared_tunnel_upgrade(
                 app,

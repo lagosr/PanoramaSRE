@@ -40,7 +40,7 @@ use crate::otto_soak::{
 };
 use crate::pushover::{maybe_notify_otto_event, FormattedBulletItem, OttoPushoverCategory};
 use crate::scrubber::scrub_secrets;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2841,6 +2841,71 @@ pub async fn evaluate_otto_soak_tick(
     Ok(updated_list)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WshAutoDispatchDecision {
+    SkipObserve,
+    QueueShadow,
+    QueueL3Approval,
+    AutoExecuteL2,
+    DeferCooldownOrCap,
+    DeferMaintenanceWindow,
+}
+
+pub fn decide_cloudflared_steady_state_action(
+    mode: AutonomyMode,
+    kill_switch_active: bool,
+    circuit_breaker_tripped: bool,
+    cooldown_active: bool,
+    queued_plus_hourly_l2: i64,
+    in_maintenance_window: bool,
+) -> WshAutoDispatchDecision {
+    match mode {
+        AutonomyMode::Observe | AutonomyMode::L4HardBlocked => WshAutoDispatchDecision::SkipObserve,
+        AutonomyMode::Shadow => WshAutoDispatchDecision::QueueShadow,
+        AutonomyMode::L3Approval => WshAutoDispatchDecision::QueueL3Approval,
+        AutonomyMode::L2Auto => {
+            if kill_switch_active || circuit_breaker_tripped {
+                WshAutoDispatchDecision::QueueL3Approval
+            } else if cooldown_active || queued_plus_hourly_l2 >= 3 {
+                WshAutoDispatchDecision::DeferCooldownOrCap
+            } else if !in_maintenance_window {
+                WshAutoDispatchDecision::DeferMaintenanceWindow
+            } else {
+                WshAutoDispatchDecision::AutoExecuteL2
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide_wsh_apt_steady_state_action(
+    mode: AutonomyMode,
+    apt_count: usize,
+    l2_eligible: bool,
+    kill_switch_active: bool,
+    circuit_breaker_tripped: bool,
+    cooldown_active: bool,
+    queued_plus_hourly_l2: i64,
+    in_maintenance_window: bool,
+) -> WshAutoDispatchDecision {
+    match mode {
+        AutonomyMode::Observe | AutonomyMode::L4HardBlocked => WshAutoDispatchDecision::SkipObserve,
+        AutonomyMode::Shadow => WshAutoDispatchDecision::QueueShadow,
+        AutonomyMode::L3Approval => WshAutoDispatchDecision::QueueL3Approval,
+        AutonomyMode::L2Auto => {
+            if apt_count == 0 || !l2_eligible || kill_switch_active || circuit_breaker_tripped {
+                WshAutoDispatchDecision::QueueL3Approval
+            } else if cooldown_active || queued_plus_hourly_l2 >= 3 {
+                WshAutoDispatchDecision::DeferCooldownOrCap
+            } else if !in_maintenance_window {
+                WshAutoDispatchDecision::DeferMaintenanceWindow
+            } else {
+                WshAutoDispatchDecision::AutoExecuteL2
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn evaluate_otto_steady_state(
     app: AppHandle,
@@ -2883,6 +2948,11 @@ pub async fn evaluate_otto_steady_state(
             .map_err(|e| format!("Failed creating steady-state trace run: {}", e))?;
         let policies = guard.list_otto_policies().unwrap_or_default();
         let hourly_l2 = guard.count_recent_l2_executions(3600).unwrap_or(0);
+        let workstation_guardrails = guard.get_otto_workstation_guardrails();
+        let in_wsh_maint_window = crate::otto_upgrade::is_within_wsh_maintenance_window(
+            &workstation_guardrails,
+            Local::now().hour() as u8,
+        );
         let existing_open = guard.list_otto_proposals(120).unwrap_or_default();
 
         let has_open_proposal = |action_id: &str, slug: &str| -> bool {
@@ -3205,28 +3275,105 @@ pub async fn evaluate_otto_steady_state(
             step_idx += 1;
 
             if (apt_cnt > 0 || has_os_upd) && !has_open_proposal("wsh_apt_dist_upgrade", "wsh") {
-                let wsh_mode = policies
-                    .iter()
-                    .find(|p| p.action_id == "wsh_apt_dist_upgrade")
+                let wsh_pol = policies.iter().find(|p| p.action_id == "wsh_apt_dist_upgrade");
+                let wsh_mode = wsh_pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
                     .unwrap_or(AutonomyMode::L3Approval);
-                if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
-                    &wsh_items,
+                let apt_items: Vec<_> = wsh_items
+                    .iter()
+                    .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+                    .collect();
+                let sec_count = apt_items
+                    .iter()
+                    .filter(|i| i.category == "WSH_APT_SECURITY")
+                    .count();
+                let high_risk_pkgs = crate::otto_upgrade::extract_high_risk_apt_packages(&wsh_items);
+                let params_val = json!({
+                    "aptCount": apt_items.len(),
+                    "securityCount": sec_count,
+                    "highRiskPackages": high_risk_pkgs,
+                    "dietpiCurrent": input.wsh_dietpi_version,
+                    "dietpiTarget": input.wsh_dietpi_update_available,
+                    "rebootRequired": reboot_req,
+                    "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
+                });
+                let l2_eligible = crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_ok();
+                let wsh_cool = is_cooldown_active(
+                    guard
+                        .last_executed_action_at("wsh_apt_dist_upgrade", "wsh")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    wsh_pol.map(|p| p.cooldown_secs).unwrap_or(3600),
+                    now,
+                );
+                let decision = decide_wsh_apt_steady_state_action(
                     wsh_mode,
-                    Some(tid.clone()),
-                    &now_iso,
-                ) {
-                    let is_l3_pending = prop.status == "PENDING_APPROVAL";
-                    let title_copy = prop.title.clone();
-                    let rca_copy = prop.rca_summary.clone();
-                    let pid = prop.id.clone();
-                    if guard.insert_otto_proposal(&prop).is_ok() {
-                        proposals_created.push(pid);
-                        if is_l3_pending {
-                            wsh_l3_pushover_items.push(FormattedBulletItem {
-                                label: title_copy,
-                                detail: rca_copy,
-                            });
+                    apt_cnt,
+                    l2_eligible,
+                    state.kill_switch_active,
+                    state.circuit_breaker_state == "TRIPPED",
+                    wsh_cool,
+                    hourly_l2 + l2_queue.len() as i64,
+                    in_wsh_maint_window,
+                );
+                match decision {
+                    WshAutoDispatchDecision::SkipObserve => {}
+                    WshAutoDispatchDecision::AutoExecuteL2 => {
+                        l2_queue.push((
+                            "wsh_apt_dist_upgrade".into(),
+                            "wsh".into(),
+                            params_val.to_string(),
+                            tid.clone(),
+                        ));
+                    }
+                    WshAutoDispatchDecision::DeferMaintenanceWindow
+                    | WshAutoDispatchDecision::DeferCooldownOrCap => {
+                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
+                            "WSH routine/security APT L2 Auto upgrade deferred until WSH maintenance window"
+                        } else {
+                            "WSH routine/security APT L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
+                        };
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            defer_reason,
+                            "DEFERRED",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "wsh_apt_dist_upgrade", "cooldown": wsh_cool }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                    WshAutoDispatchDecision::QueueShadow
+                    | WshAutoDispatchDecision::QueueL3Approval => {
+                        let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
+                            AutonomyMode::Shadow
+                        } else if wsh_mode == AutonomyMode::L2Auto {
+                            AutonomyMode::L2Auto
+                        } else {
+                            AutonomyMode::L3Approval
+                        };
+                        if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
+                            &wsh_items,
+                            effective_prop_mode,
+                            Some(tid.clone()),
+                            &now_iso,
+                        ) {
+                            let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                            let title_copy = prop.title.clone();
+                            let rca_copy = prop.rca_summary.clone();
+                            let pid = prop.id.clone();
+                            if guard.insert_otto_proposal(&prop).is_ok() {
+                                proposals_created.push(pid);
+                                if is_l3_pending {
+                                    wsh_l3_pushover_items.push(FormattedBulletItem {
+                                        label: title_copy,
+                                        detail: rca_copy,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -3297,29 +3444,90 @@ pub async fn evaluate_otto_steady_state(
             step_idx += 1;
 
             if cf_update_avail && !has_open_proposal("upgrade_cloudflared_tunnel", "wsh") {
-                let cf_mode = policies
-                    .iter()
-                    .find(|p| p.action_id == "upgrade_cloudflared_tunnel")
+                let cf_pol = policies.iter().find(|p| p.action_id == "upgrade_cloudflared_tunnel");
+                let cf_mode = cf_pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
                     .unwrap_or(AutonomyMode::L3Approval);
-                if let Some(prop) = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
-                    input.cloudflared_running_version.as_deref(),
-                    input.cloudflared_latest_version.as_deref(),
+                let cf_cool = is_cooldown_active(
+                    guard
+                        .last_executed_action_at("upgrade_cloudflared_tunnel", "wsh")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    cf_pol.map(|p| p.cooldown_secs).unwrap_or(3600),
+                    now,
+                );
+                let decision = decide_cloudflared_steady_state_action(
                     cf_mode,
-                    Some(tid.clone()),
-                    &now_iso,
-                ) {
-                    let is_l3_pending = prop.status == "PENDING_APPROVAL";
-                    let title_copy = prop.title.clone();
-                    let rca_copy = prop.rca_summary.clone();
-                    let pid = prop.id.clone();
-                    if guard.insert_otto_proposal(&prop).is_ok() {
-                        proposals_created.push(pid);
-                        if is_l3_pending {
-                            wsh_l3_pushover_items.push(FormattedBulletItem {
-                                label: title_copy,
-                                detail: rca_copy,
-                            });
+                    state.kill_switch_active,
+                    state.circuit_breaker_state == "TRIPPED",
+                    cf_cool,
+                    hourly_l2 + l2_queue.len() as i64,
+                    in_wsh_maint_window,
+                );
+                match decision {
+                    WshAutoDispatchDecision::SkipObserve => {}
+                    WshAutoDispatchDecision::AutoExecuteL2 => {
+                        let params_str = json!({
+                            "packageName": "cloudflared",
+                            "currentVersion": input.cloudflared_running_version,
+                            "targetVersion": input.cloudflared_latest_version,
+                            "radarItemId": "infra:cloudflared:version"
+                        })
+                        .to_string();
+                        l2_queue.push((
+                            "upgrade_cloudflared_tunnel".into(),
+                            "wsh".into(),
+                            params_str,
+                            tid.clone(),
+                        ));
+                    }
+                    WshAutoDispatchDecision::DeferMaintenanceWindow
+                    | WshAutoDispatchDecision::DeferCooldownOrCap => {
+                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
+                            "Cloudflare Tunnel L2 Auto upgrade deferred until WSH maintenance window"
+                        } else {
+                            "Cloudflare Tunnel L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
+                        };
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            defer_reason,
+                            "DEFERRED",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "upgrade_cloudflared_tunnel", "cooldown": cf_cool }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                    WshAutoDispatchDecision::QueueShadow
+                    | WshAutoDispatchDecision::QueueL3Approval => {
+                        let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
+                            AutonomyMode::Shadow
+                        } else {
+                            AutonomyMode::L3Approval
+                        };
+                        if let Some(prop) = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
+                            input.cloudflared_running_version.as_deref(),
+                            input.cloudflared_latest_version.as_deref(),
+                            effective_prop_mode,
+                            Some(tid.clone()),
+                            &now_iso,
+                        ) {
+                            let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                            let title_copy = prop.title.clone();
+                            let rca_copy = prop.rca_summary.clone();
+                            let pid = prop.id.clone();
+                            if guard.insert_otto_proposal(&prop).is_ok() {
+                                proposals_created.push(pid);
+                                if is_l3_pending {
+                                    wsh_l3_pushover_items.push(FormattedBulletItem {
+                                        label: title_copy,
+                                        detail: rca_copy,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -6279,5 +6487,86 @@ mod tests {
             .expect("query resolved radar item")
             .expect("resolved row present");
         assert_eq!(resolved.status, "RESOLVED");
+    }
+
+    #[test]
+    fn cloudflared_steady_state_dispatch_respects_mode_guards_and_maintenance_window() {
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::Observe, false, false, false, 0, true),
+            WshAutoDispatchDecision::SkipObserve
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::Shadow, false, false, false, 0, true),
+            WshAutoDispatchDecision::QueueShadow
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L3Approval, false, false, false, 0, false),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, false, false, false, 0, true),
+            WshAutoDispatchDecision::AutoExecuteL2
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, true, false, false, 0, true),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, false, true, false, 0, true),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, false, false, true, 0, true),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, false, false, false, 3, true),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
+        assert_eq!(
+            decide_cloudflared_steady_state_action(AutonomyMode::L2Auto, false, false, false, 0, false),
+            WshAutoDispatchDecision::DeferMaintenanceWindow
+        );
+    }
+
+    #[test]
+    fn wsh_apt_steady_state_dispatch_escalates_high_risk_and_defers_window() {
+        // Routine APT under L2Auto inside maintenance window -> AutoExecuteL2
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 2, true, false, false, false, 0, true),
+            WshAutoDispatchDecision::AutoExecuteL2
+        );
+        // Routine APT under L2Auto outside maintenance window -> DeferMaintenanceWindow
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 2, true, false, false, false, 0, false),
+            WshAutoDispatchDecision::DeferMaintenanceWindow
+        );
+        // High-risk package or reboot_req or apt_cnt == 0 under L2Auto -> QueueL3Approval (escalated)
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 2, false, false, false, false, 0, true),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 0, false, false, false, false, 0, true),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        // Cooldown or hourly cap active -> DeferCooldownOrCap
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 2, true, false, false, true, 0, true),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::L2Auto, 2, true, false, false, false, 3, true),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
+        // Shadow & Observe
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::Shadow, 2, true, false, false, false, 0, true),
+            WshAutoDispatchDecision::QueueShadow
+        );
+        assert_eq!(
+            decide_wsh_apt_steady_state_action(AutonomyMode::Observe, 2, true, false, false, false, 0, true),
+            WshAutoDispatchDecision::SkipObserve
+        );
     }
 }

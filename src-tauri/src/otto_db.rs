@@ -252,6 +252,18 @@ pub struct OttoUpgradeRadarItemRow {
     pub created_at: String,
 }
 
+fn default_wsh_maint_enabled() -> bool {
+    true
+}
+
+fn default_wsh_maint_start_hour() -> u8 {
+    2
+}
+
+fn default_wsh_maint_end_hour() -> u8 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OttoWorkstationGuardrails {
@@ -264,6 +276,12 @@ pub struct OttoWorkstationGuardrails {
     pub max_worktree_age_days: u64,
     pub trace_retention_days: u64,
     pub max_trace_runs: u64,
+    #[serde(default = "default_wsh_maint_enabled")]
+    pub wsh_maintenance_window_enabled: bool,
+    #[serde(default = "default_wsh_maint_start_hour")]
+    pub wsh_maintenance_start_hour: u8,
+    #[serde(default = "default_wsh_maint_end_hour")]
+    pub wsh_maintenance_end_hour: u8,
 }
 
 impl Default for OttoWorkstationGuardrails {
@@ -278,6 +296,9 @@ impl Default for OttoWorkstationGuardrails {
             max_worktree_age_days: 7,
             trace_retention_days: 30,
             max_trace_runs: 5000,
+            wsh_maintenance_window_enabled: true,
+            wsh_maintenance_start_hour: 2,
+            wsh_maintenance_end_hour: 4,
         }
     }
 }
@@ -555,7 +576,9 @@ impl SreDatabase {
         )?;
 
         // Seed compiled action policies idempotently (always safe SHADOW/L3 defaults)
+        // and sync compile-time max_allowed_mode ceilings onto existing persisted rows.
         for spec in compiled_action_catalog() {
+            let ceiling = spec.max_allowed_mode.as_str();
             conn.execute(
                 "INSERT OR IGNORE INTO agent_policies (action_id, asset_tier, mode, max_allowed_mode, cooldown_secs, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -563,10 +586,14 @@ impl SreDatabase {
                     spec.action_id,
                     spec.asset_tier.as_str(),
                     spec.default_mode.as_str(),
-                    spec.max_allowed_mode.as_str(),
+                    ceiling,
                     spec.cooldown_secs,
                     now
                 ],
+            )?;
+            conn.execute(
+                "UPDATE agent_policies SET max_allowed_mode = ?1 WHERE action_id = ?2 AND max_allowed_mode != ?1",
+                params![ceiling, spec.action_id],
             )?;
         }
 
@@ -1983,6 +2010,8 @@ impl SreDatabase {
                 g.max_worktree_age_days = g.max_worktree_age_days.clamp(1, 60);
                 g.trace_retention_days = g.trace_retention_days.clamp(1, 365);
                 g.max_trace_runs = g.max_trace_runs.clamp(100, 50_000);
+                g.wsh_maintenance_start_hour = g.wsh_maintenance_start_hour.min(23);
+                g.wsh_maintenance_end_hour = g.wsh_maintenance_end_hour.min(23);
                 g
             })
             .unwrap_or_default()
@@ -2000,6 +2029,8 @@ impl SreDatabase {
         guardrails.max_worktree_age_days = guardrails.max_worktree_age_days.clamp(1, 60);
         guardrails.trace_retention_days = guardrails.trace_retention_days.clamp(1, 365);
         guardrails.max_trace_runs = guardrails.max_trace_runs.clamp(100, 50_000);
+        guardrails.wsh_maintenance_start_hour = guardrails.wsh_maintenance_start_hour.min(23);
+        guardrails.wsh_maintenance_end_hour = guardrails.wsh_maintenance_end_hour.min(23);
 
         let serialized = serde_json::to_string(&guardrails).unwrap_or_else(|_| "{}".to_string());
         self.set_setting(OTTO_WORKSTATION_GUARDRAILS_KEY, &serialized)?;
@@ -2437,6 +2468,21 @@ impl SreDatabase {
         Ok(())
     }
 
+    /// Marks WSH Debian APT radar items (`WSH_APT_SECURITY` / `WSH_APT_STANDARD`) as `RESOLVED`
+    /// after a verified `wsh_apt_dist_upgrade`, while keeping `WSH_DIETPI_OS` and
+    /// `WSH_REBOOT_REQUIRED` items `OPEN` until verified separately.
+    pub fn mark_otto_wsh_apt_radar_items_resolved(&self, scanned_at: &str) -> Result<usize> {
+        let updated = self.conn().execute(
+            "UPDATE agent_upgrade_radar_items
+             SET status = 'RESOLVED', snoozed_until = NULL, last_scanned_at = ?1
+             WHERE asset_slug = 'wsh'
+               AND category IN ('WSH_APT_SECURITY', 'WSH_APT_STANDARD')
+               AND status != 'RESOLVED'",
+            params![scanned_at],
+        )?;
+        Ok(updated)
+    }
+
     /// Reconciles the single `infra:cloudflared:version` Upgrade Radar item during
     /// steady-state sweeps or post-upgrade checks without touching APT/npm/SSL rows.
     pub fn reconcile_otto_cloudflared_radar_item(
@@ -2834,5 +2880,165 @@ mod tests {
         let s3 = db.reset_otto_circuit_breaker().unwrap();
         assert_eq!(s3.circuit_breaker_state, "CLOSED");
         assert_eq!(s3.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn test_scoped_wsh_policy_ceiling_sync_and_promotion() {
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+
+        // Promote upgrade_cloudflared_tunnel to L2_AUTO
+        let promoted = db
+            .update_otto_policy_mode("upgrade_cloudflared_tunnel", "L2_AUTO")
+            .expect("allow promoting upgrade_cloudflared_tunnel to L2_AUTO");
+        assert_eq!(promoted.mode, "L2_AUTO");
+        assert_eq!(promoted.max_allowed_mode, "L2_AUTO");
+
+        // Simulate legacy SQLite row still holding L3_APPROVAL ceiling and re-run init_otto_tables
+        db.conn()
+            .execute(
+                "UPDATE agent_policies SET max_allowed_mode = 'L3_APPROVAL' WHERE action_id = 'upgrade_cloudflared_tunnel'",
+                [],
+            )
+            .expect("downgrade stored ceiling");
+        db.init_otto_tables().expect("re-sync policy ceilings");
+        let stored_ceiling: String = db
+            .conn()
+            .query_row(
+                "SELECT max_allowed_mode FROM agent_policies WHERE action_id = 'upgrade_cloudflared_tunnel'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query synced ceiling");
+        assert_eq!(stored_ceiling, "L2_AUTO");
+
+        // deploy_verified_patch must remain strictly capped at L3_APPROVAL
+        assert!(db
+            .update_otto_policy_mode("deploy_verified_patch", "L2_AUTO")
+            .is_err());
+
+        // Promote wsh_apt_dist_upgrade to L2_AUTO
+        let apt_promoted = db
+            .update_otto_policy_mode("wsh_apt_dist_upgrade", "L2_AUTO")
+            .expect("allow promoting wsh_apt_dist_upgrade to L2_AUTO");
+        assert_eq!(apt_promoted.mode, "L2_AUTO");
+        assert_eq!(apt_promoted.max_allowed_mode, "L2_AUTO");
+
+        // mark_otto_wsh_apt_radar_items_resolved resolves APT rows while keeping DietPi OS & Reboot OPEN
+        let now = "2026-12-05T08:00:00Z";
+        let wsh_items = vec![
+            crate::otto_db::OttoUpgradeRadarItemRow {
+                id: "wsh:apt:curl".to_string(),
+                asset_slug: "wsh".to_string(),
+                asset_name: "DietPi RPi 5 WSH".to_string(),
+                hosting_target: "wsh-host".to_string(),
+                category: "WSH_APT_STANDARD".to_string(),
+                package_name: "curl".to_string(),
+                current_version: Some("7.88.1".to_string()),
+                target_version: Some("7.88.2".to_string()),
+                semver_change: "PATCH".to_string(),
+                severity: "LOW".to_string(),
+                stageable: false,
+                advisory_summary: "curl update".to_string(),
+                evidence_json: "{}".to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: now.to_string(),
+                created_at: now.to_string(),
+            },
+            crate::otto_db::OttoUpgradeRadarItemRow {
+                id: "infra:wsh_dietpi_os".to_string(),
+                asset_slug: "wsh".to_string(),
+                asset_name: "DietPi RPi 5 WSH".to_string(),
+                hosting_target: "wsh-host".to_string(),
+                category: "WSH_DIETPI_OS".to_string(),
+                package_name: "dietpi-os".to_string(),
+                current_version: Some("9.10.0".to_string()),
+                target_version: Some("9.12.0".to_string()),
+                semver_change: "INFRA".to_string(),
+                severity: "MEDIUM".to_string(),
+                stageable: false,
+                advisory_summary: "DietPi OS update".to_string(),
+                evidence_json: "{}".to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: now.to_string(),
+                created_at: now.to_string(),
+            },
+            crate::otto_db::OttoUpgradeRadarItemRow {
+                id: "infra:wsh_reboot".to_string(),
+                asset_slug: "wsh".to_string(),
+                asset_name: "DietPi RPi 5 WSH".to_string(),
+                hosting_target: "wsh-host".to_string(),
+                category: "WSH_REBOOT_REQUIRED".to_string(),
+                package_name: "wsh-kernel-reboot".to_string(),
+                current_version: Some("Reboot Pending".to_string()),
+                target_version: Some("Graceful Reboot".to_string()),
+                semver_change: "INFRA".to_string(),
+                severity: "HIGH".to_string(),
+                stageable: false,
+                advisory_summary: "Reboot pending".to_string(),
+                evidence_json: "{}".to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: now.to_string(),
+                created_at: now.to_string(),
+            },
+        ];
+        db.reconcile_otto_wsh_radar_items(&wsh_items, now)
+            .expect("insert WSH radar items");
+        let resolved_cnt = db
+            .mark_otto_wsh_apt_radar_items_resolved("2026-12-05T08:05:00Z")
+            .expect("resolve WSH APT radar items");
+        assert_eq!(resolved_cnt, 1);
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("wsh:apt:curl")
+                .unwrap()
+                .unwrap()
+                .status,
+            "RESOLVED"
+        );
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("infra:wsh_dietpi_os")
+                .unwrap()
+                .unwrap()
+                .status,
+            "OPEN"
+        );
+        assert_eq!(
+            db.get_otto_upgrade_radar_item_by_id("infra:wsh_reboot")
+                .unwrap()
+                .unwrap()
+                .status,
+            "OPEN"
+        );
+    }
+
+    #[test]
+    fn test_wsh_maintenance_window_guardrails_defaults_and_clamping() {
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+
+        // Legacy JSON missing wshMaintenance* fields must deserialize with 02:00-04:00 enabled defaults
+        let legacy_json = r#"{"pauseOnBattery":true,"minBatteryPct":25,"maxCpuPercent":80,"minFreeDiskGb":15,"maxConcurrentWorktreeBuilds":1,"maxWorktreeDiskGb":2,"maxWorktreeAgeDays":7,"traceRetentionDays":30,"maxTraceRuns":5000}"#;
+        db.set_setting(OTTO_WORKSTATION_GUARDRAILS_KEY, legacy_json)
+            .expect("seed legacy guardrails json");
+        let loaded_legacy = db.get_otto_workstation_guardrails();
+        assert!(loaded_legacy.wsh_maintenance_window_enabled);
+        assert_eq!(loaded_legacy.wsh_maintenance_start_hour, 2);
+        assert_eq!(loaded_legacy.wsh_maintenance_end_hour, 4);
+
+        // Out-of-range hours clamp cleanly to 0..=23
+        let mut custom = loaded_legacy.clone();
+        custom.wsh_maintenance_window_enabled = false;
+        custom.wsh_maintenance_start_hour = 25;
+        custom.wsh_maintenance_end_hour = 99;
+        let saved = db
+            .save_otto_workstation_guardrails(custom)
+            .expect("save clamped guardrails");
+        assert!(!saved.wsh_maintenance_window_enabled);
+        assert_eq!(saved.wsh_maintenance_start_hour, 23);
+        assert_eq!(saved.wsh_maintenance_end_hour, 23);
     }
 }

@@ -1941,7 +1941,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                   Compiled Action Broker Policy Matrix ({policies.length} Actions)
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-400">
-                  Every action is hard-clamped by its Rust compile-time ceiling. Production deployments and APT upgrades can never exceed L3 Desktop Approval. Use <strong>100% Shadow Burn-In</strong> to observe what Otto would do autonomously across every rule with zero live mutations.
+                  Every action is hard-clamped by its Rust compile-time ceiling. Production app rollouts (<code className="font-mono">deploy-docker.ps1</code>) and permanent WAF blocks can never exceed L3 Desktop Approval, while scoped WSH upgrades (<code className="font-mono">cloudflared</code> and routine/security APT) support L2 Auto with automatic high-risk escalation and maintenance-window guardrails. Use <strong>100% Shadow Burn-In</strong> to observe what Otto would do autonomously across every rule with zero live mutations.
                 </p>
               </div>
               {onApplyBurnInPreset && (

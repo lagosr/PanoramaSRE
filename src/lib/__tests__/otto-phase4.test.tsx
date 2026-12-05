@@ -5,6 +5,8 @@ import {
   getOttoRadarCueAction,
 } from '../../components/agent/OttoUpgradeRadarPanel';
 import { OttoAgentView } from '../../components/agent/OttoAgentView';
+import { SettingsView } from '../../components/settings/SettingsView';
+import { ThemeProvider } from '../../context/ThemeContext';
 import { OttoDefensePanel } from '../../components/agent/OttoDefensePanel';
 import { AskOttoPanel } from '../../components/agent/AskOttoPanel';
 import { PriorityAttentionQueue } from '../../components/hud/PriorityAttentionQueue';
@@ -151,6 +153,9 @@ function makeRadarSnapshot(overrides?: Partial<OttoUpgradeRadarSnapshot>): OttoU
       maxWorktreeAgeDays: 7,
       traceRetentionDays: 30,
       maxTraceRuns: 5000,
+      wshMaintenanceWindowEnabled: true,
+      wshMaintenanceStartHour: 2,
+      wshMaintenanceEndHour: 4,
     },
     resources: {
       onBattery: false,
@@ -1197,5 +1202,123 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     );
     expect(dietpiCueHtml).toContain('dietpi-cue-otto-wsh-btn');
     expect(dietpiCueHtml).toContain('Let Otto Handle It');
+  });
+
+  it('renders scoped L2_AUTO policy options for cloudflared while keeping deploy-docker L3-locked', () => {
+    const policies: OttoPolicyRow[] = [
+      {
+        actionId: 'upgrade_cloudflared_tunnel',
+        label: 'Cloudflare Tunnel (cloudflared) Upgrade',
+        domain: 'UPGRADE',
+        assetTier: 'TIER0_CRITICAL',
+        mode: 'L3_APPROVAL',
+        maxAllowedMode: 'L2_AUTO',
+        cooldownSecs: 3600,
+        description: 'Pull and roll out the latest cloudflared container on wsh.panoramadr.com.',
+        shadowRunsCount: 0,
+        shadowAgreedCount: 0,
+        updatedAt: '2026-12-05T08:00:00Z',
+      },
+      {
+        actionId: 'deploy_verified_patch',
+        label: 'Production App Rollout (deploy-docker.ps1)',
+        domain: 'UPGRADE',
+        assetTier: 'TIER1_CHILD_APP',
+        mode: 'L3_APPROVAL',
+        maxAllowedMode: 'L3_APPROVAL',
+        cooldownSecs: 600,
+        description: 'Deploy a verified patch release to WSH.',
+        shadowRunsCount: 0,
+        shadowAgreedCount: 0,
+        updatedAt: '2026-12-05T08:00:00Z',
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('water', 'WaterAnalyzer')]}
+        status={null}
+        policies={policies}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[]}
+        initialSubView="policies"
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(html).toContain('Ceiling: L2_AUTO');
+    expect(html).toContain('Ceiling: L3_APPROVAL');
+    expect(html).toContain('deploy-docker.ps1');
+    expect(html).toContain('scoped WSH upgrades');
+    expect(html).not.toContain('<select');
+  });
+
+  it('renders WSH Autonomous Maintenance Window guardrails in SettingsView and both WSH L2 policies in OttoAgentView', () => {
+    const settingsHtml = renderToStaticMarkup(
+      <ThemeProvider initialTheme="dark">
+        <SettingsView initialTab="sync" />
+      </ThemeProvider>
+    );
+    expect(settingsHtml).toContain('WSH Autonomous Maintenance Window');
+    expect(settingsHtml).toContain('wsh-maint-window-toggle');
+    expect(settingsHtml).toContain('02:00');
+    expect(settingsHtml).toContain('04:00');
+    expect(settingsHtml).not.toContain('<select');
+
+    const policies: OttoPolicyRow[] = [
+      {
+        actionId: 'wsh_apt_dist_upgrade',
+        label: 'WSH DietPi APT Upgrade / Reboot',
+        domain: 'UPGRADE',
+        assetTier: 'TIER0_CRITICAL',
+        mode: 'L2_AUTO',
+        maxAllowedMode: 'L2_AUTO',
+        cooldownSecs: 3600,
+        description: 'Apply routine/security Debian APT packages on WSH.',
+        shadowRunsCount: 0,
+        shadowAgreedCount: 0,
+        updatedAt: '2026-12-05T08:00:00Z',
+      },
+      {
+        actionId: 'upgrade_cloudflared_tunnel',
+        label: 'Cloudflare Tunnel (cloudflared) Upgrade',
+        domain: 'UPGRADE',
+        assetTier: 'TIER0_CRITICAL',
+        mode: 'L2_AUTO',
+        maxAllowedMode: 'L2_AUTO',
+        cooldownSecs: 3600,
+        description: 'Pull and roll out the latest cloudflared container.',
+        shadowRunsCount: 0,
+        shadowAgreedCount: 0,
+        updatedAt: '2026-12-05T08:00:00Z',
+      },
+    ];
+    const policyHtml = renderToStaticMarkup(
+      <OttoAgentView
+        apps={[makeDiscoveredApp('water', 'WaterAnalyzer')]}
+        status={null}
+        policies={policies}
+        l4Invariants={[]}
+        traces={[]}
+        proposals={[]}
+        initialSubView="policies"
+        onRefreshOtto={vi.fn().mockResolvedValue(undefined)}
+        onToggleKillSwitch={vi.fn().mockResolvedValue(undefined)}
+        onAbortStep={vi.fn().mockResolvedValue(undefined)}
+        onResetCircuitBreaker={vi.fn().mockResolvedValue(undefined)}
+        onUpdatePolicyMode={vi.fn().mockResolvedValue(undefined)}
+        onDecideProposal={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+    expect(policyHtml).toContain('WSH DietPi APT Upgrade / Reboot');
+    expect(policyHtml).toContain('Cloudflare Tunnel (cloudflared) Upgrade');
+    expect(policyHtml).toContain('Ceiling: L2_AUTO');
+    expect(policyHtml).not.toContain('<select');
   });
 });

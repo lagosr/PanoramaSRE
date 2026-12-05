@@ -102,6 +102,101 @@ pub struct L4HardBlockInvariant {
     pub detail: &'static str,
 }
 
+pub const HIGH_RISK_APT_PREFIXES: &[&str] = &[
+    "linux-image",
+    "linux-headers",
+    "raspberrypi-kernel",
+    "raspi-firmware",
+    "docker",
+    "containerd",
+    "lighttpd",
+    "openssh",
+    "libc6",
+    "systemd",
+    "iptables",
+    "nftables",
+    "openssl",
+];
+
+pub fn is_high_risk_apt_package(pkg: &str) -> bool {
+    let lower = pkg.trim().to_ascii_lowercase();
+    !lower.is_empty() && HIGH_RISK_APT_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Fail-closed L2 Auto eligibility evaluator for `wsh_apt_dist_upgrade`.
+/// Only routine/security Debian APT upgrades with >= 1 package, zero high-risk OS/kernel/proxy
+/// packages, and `rebootRequired == false` are eligible for L2 Auto. Everything else escalates to L3.
+pub fn evaluate_wsh_apt_l2_eligibility(
+    params_val: &serde_json::Value,
+) -> Result<(), (&'static str, String)> {
+    if params_val
+        .get("rebootRequired")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err((
+            "WSH-REBOOT-GUARD",
+            "Host has /var/run/reboot-required active — autonomous WSH APT upgrade escalated to Desktop L3 Approval"
+                .to_string(),
+        ));
+    }
+
+    let apt_count = params_val
+        .get("aptCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if apt_count == 0 {
+        return Err((
+            "WSH-APT-EMPTY-GUARD",
+            "WSH upgrade carries zero APT packages (DietPi OS core or empty payload) — escalated to Desktop L3 Approval"
+                .to_string(),
+        ));
+    }
+
+    let Some(hr_arr) = params_val.get("highRiskPackages").and_then(|v| v.as_array()) else {
+        return Err((
+            "WSH-APT-EMPTY-GUARD",
+            "Missing highRiskPackages manifest in WSH APT payload — fail-closed escalation to Desktop L3 Approval"
+                .to_string(),
+        ));
+    };
+    let listed_high_risk: Vec<String> = hr_arr
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !listed_high_risk.is_empty() {
+        return Err((
+            "WSH-HIGH-RISK-PKG-GUARD",
+            format!(
+                "High-risk OS/kernel/service package(s) detected ({}) — escalated to Desktop L3 Approval",
+                listed_high_risk.join(", ")
+            ),
+        ));
+    }
+
+    // Anti-spoofing belt-and-suspenders scan over the raw `packages` list
+    if let Some(pkg_arr) = params_val.get("packages").and_then(|v| v.as_array()) {
+        let detected_high_risk: Vec<String> = pkg_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| is_high_risk_apt_package(s))
+            .map(|s| s.to_string())
+            .collect();
+        if !detected_high_risk.is_empty() {
+            return Err((
+                "WSH-HIGH-RISK-PKG-GUARD",
+                format!(
+                    "High-risk OS/kernel/service package(s) detected in package list ({}) — escalated to Desktop L3 Approval",
+                    detected_high_risk.join(", ")
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
     vec![
         ActionCatalogSpec {
@@ -198,20 +293,20 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             action_id: "wsh_apt_dist_upgrade",
             domain: "UPGRADE",
             label: "WSH DietPi APT Upgrade / Reboot",
-            description: "Apply OS security packages or graceful host reboot on wsh.panoramadr.com (strictly Desktop L3 Human-Approved).",
+            description: "Apply routine/security Debian APT packages on wsh.panoramadr.com under WshRemoteMutation lock; automatically escalates high-risk OS/kernel/Docker/Lighttpd packages, DietPi OS releases, and reboots to Desktop L3 Approval.",
             asset_tier: AssetTier::Tier0Critical,
             default_mode: AutonomyMode::L3Approval,
-            max_allowed_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L2Auto,
             cooldown_secs: 3600,
         },
         ActionCatalogSpec {
             action_id: "upgrade_cloudflared_tunnel",
             domain: "UPGRADE",
             label: "Cloudflare Tunnel (cloudflared) Upgrade",
-            description: "Pull and roll out the latest cloudflared container on wsh.panoramadr.com via deploy-cloudflare-tunnel.ps1 -Update under WshRemoteMutation lock with post-rollout version & health verification.",
+            description: "Pull and roll out the latest cloudflared container on wsh.panoramadr.com via deploy-cloudflare-tunnel.ps1 -Update under WshRemoteMutation lock with maintenance-window, circuit-breaker, and post-rollout health verification.",
             asset_tier: AssetTier::Tier0Critical,
             default_mode: AutonomyMode::L3Approval,
-            max_allowed_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L2Auto,
             cooldown_secs: 3600,
         },
         ActionCatalogSpec {
@@ -756,6 +851,40 @@ pub fn evaluate_policy_decision(req: &PolicyEvalRequest) -> PolicyDecision {
         checks_passed.push("Tier-1 & DB_MIGRATION == false rollback safety verified".to_string());
     }
 
+    // 7b. Scoped WSH APT L2 Auto safety gate (routine/security APT only; high-risk/reboot/OS-only escalate to L3)
+    if req.action_id == "wsh_apt_dist_upgrade" && req.configured_mode == AutonomyMode::L2Auto {
+        let parsed_params = req
+            .raw_payload_text
+            .find('{')
+            .and_then(|start| {
+                req.raw_payload_text
+                    .rfind('}')
+                    .filter(|&end| end >= start)
+                    .and_then(|end| {
+                        serde_json::from_str::<serde_json::Value>(&req.raw_payload_text[start..=end]).ok()
+                    })
+            });
+        let Some(params_val) = parsed_params else {
+            return PolicyDecision {
+                verdict: PolicyVerdict::RequireL3Approval,
+                invariant_id: Some("WSH-APT-EMPTY-GUARD".to_string()),
+                effective_mode: AutonomyMode::L3Approval,
+                reason: "Missing or unparseable WSH APT package manifest — fail-closed escalation to Desktop L3 Approval".to_string(),
+                checks_passed,
+            };
+        };
+        if let Err((inv_id, reason)) = evaluate_wsh_apt_l2_eligibility(&params_val) {
+            return PolicyDecision {
+                verdict: PolicyVerdict::RequireL3Approval,
+                invariant_id: Some(inv_id.to_string()),
+                effective_mode: AutonomyMode::L3Approval,
+                reason,
+                checks_passed,
+            };
+        }
+        checks_passed.push("Scoped WSH APT L2 safety verified (zero high-risk packages, rebootRequired=false)".to_string());
+    }
+
     // 8. Clamp configured mode against compile-time max_allowed_mode ceiling
     let effective = if req.configured_mode.rank_permissive() > spec.max_allowed_mode.rank_permissive() {
         spec.max_allowed_mode
@@ -924,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn cloudflared_tunnel_upgrade_is_cataloged_and_clamped_to_l3_approval() {
+    fn cloudflared_tunnel_upgrade_allows_scoped_l2_auto_with_l3_default() {
         let catalog = compiled_action_catalog();
         let spec = catalog
             .iter()
@@ -933,7 +1062,7 @@ mod tests {
         assert_eq!(spec.domain, "UPGRADE");
         assert_eq!(spec.asset_tier, AssetTier::Tier0Critical);
         assert_eq!(spec.default_mode, AutonomyMode::L3Approval);
-        assert_eq!(spec.max_allowed_mode, AutonomyMode::L3Approval);
+        assert_eq!(spec.max_allowed_mode, AutonomyMode::L2Auto);
 
         let mut req = base_req("upgrade_cloudflared_tunnel");
         req.asset_slug = "wsh".to_string();
@@ -941,7 +1070,7 @@ mod tests {
         req.configured_mode = AutonomyMode::L2Auto;
         assert_eq!(
             evaluate_policy_decision(&req).verdict,
-            PolicyVerdict::RequireL3Approval
+            PolicyVerdict::AllowL2Auto
         );
 
         req.configured_mode = AutonomyMode::Shadow;
@@ -950,10 +1079,98 @@ mod tests {
             PolicyVerdict::ShadowOnly
         );
 
+        req.configured_mode = AutonomyMode::L2Auto;
+        req.circuit_breaker_tripped = true;
+        assert_eq!(
+            evaluate_policy_decision(&req).verdict,
+            PolicyVerdict::DenyCircuitBreaker
+        );
+
+        req.circuit_breaker_tripped = false;
         req.kill_switch_active = true;
         assert_eq!(
             evaluate_policy_decision(&req).verdict,
             PolicyVerdict::DenyKillSwitch
+        );
+
+        // App deployments & permanent WAF remain strictly clamped at L3Approval
+        assert_eq!(
+            evaluate_policy_decision(&base_req("deploy_verified_patch")).verdict,
+            PolicyVerdict::RequireL3Approval
+        );
+        assert_eq!(
+            evaluate_policy_decision(&base_req("apply_cf_permanent_waf")).verdict,
+            PolicyVerdict::RequireL3Approval
+        );
+    }
+
+    #[test]
+    fn wsh_apt_upgrade_allows_routine_l2_and_escalates_high_risk_reboot_or_empty() {
+        let catalog = compiled_action_catalog();
+        let spec = catalog
+            .iter()
+            .find(|s| s.action_id == "wsh_apt_dist_upgrade")
+            .expect("wsh_apt_dist_upgrade registered in compiled catalog");
+        assert_eq!(spec.default_mode, AutonomyMode::L3Approval);
+        assert_eq!(spec.max_allowed_mode, AutonomyMode::L2Auto);
+
+        // 1. Safe routine/security APT payload -> AllowL2Auto
+        let mut safe_req = base_req("wsh_apt_dist_upgrade");
+        safe_req.asset_slug = "wsh".to_string();
+        safe_req.asset_tier = AssetTier::Tier0Critical;
+        safe_req.configured_mode = AutonomyMode::L2Auto;
+        safe_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":2,"securityCount":1,"highRiskPackages":[],"rebootRequired":false,"packages":["curl","tzdata"]}"#.to_string();
+        assert_eq!(
+            evaluate_policy_decision(&safe_req).verdict,
+            PolicyVerdict::AllowL2Auto
+        );
+
+        // 2. High-risk package listed in highRiskPackages -> RequireL3Approval
+        let mut hr_req = safe_req.clone();
+        hr_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":1,"securityCount":1,"highRiskPackages":["openssl"],"rebootRequired":false,"packages":["openssl"]}"#.to_string();
+        let hr_dec = evaluate_policy_decision(&hr_req);
+        assert_eq!(hr_dec.verdict, PolicyVerdict::RequireL3Approval);
+        assert_eq!(hr_dec.invariant_id.as_deref(), Some("WSH-HIGH-RISK-PKG-GUARD"));
+
+        // 3. Anti-spoofing: highRiskPackages empty, but packages contains high-risk package -> RequireL3Approval
+        for forged_pkg in ["linux-image-arm64", "docker-ce", "lighttpd", "systemd", "iptables"] {
+            let mut forged_req = safe_req.clone();
+            forged_req.raw_payload_text = format!(
+                r#"wsh_apt_dist_upgrade wsh {{"aptCount":2,"securityCount":0,"highRiskPackages":[],"rebootRequired":false,"packages":["{}","curl"]}}"#,
+                forged_pkg
+            );
+            let dec = evaluate_policy_decision(&forged_req);
+            assert_eq!(dec.verdict, PolicyVerdict::RequireL3Approval, "forged {} must escalate", forged_pkg);
+            assert_eq!(dec.invariant_id.as_deref(), Some("WSH-HIGH-RISK-PKG-GUARD"));
+        }
+
+        // 4. Active rebootRequired flag -> RequireL3Approval
+        let mut reboot_req = safe_req.clone();
+        reboot_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":1,"securityCount":0,"highRiskPackages":[],"rebootRequired":true,"packages":["curl"]}"#.to_string();
+        let reboot_dec = evaluate_policy_decision(&reboot_req);
+        assert_eq!(reboot_dec.verdict, PolicyVerdict::RequireL3Approval);
+        assert_eq!(reboot_dec.invariant_id.as_deref(), Some("WSH-REBOOT-GUARD"));
+
+        // 5. DietPi OS core-only (aptCount: 0) -> RequireL3Approval
+        let mut os_only_req = safe_req.clone();
+        os_only_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":0,"securityCount":0,"highRiskPackages":[],"rebootRequired":false,"dietpiTarget":"9.12.0","packages":[]}"#.to_string();
+        let os_dec = evaluate_policy_decision(&os_only_req);
+        assert_eq!(os_dec.verdict, PolicyVerdict::RequireL3Approval);
+        assert_eq!(os_dec.invariant_id.as_deref(), Some("WSH-APT-EMPTY-GUARD"));
+
+        // 6. Fail-closed empty payload under L2Auto -> RequireL3Approval
+        let mut empty_req = safe_req.clone();
+        empty_req.raw_payload_text = "{}".to_string();
+        let empty_dec = evaluate_policy_decision(&empty_req);
+        assert_eq!(empty_dec.verdict, PolicyVerdict::RequireL3Approval);
+        assert_eq!(empty_dec.invariant_id.as_deref(), Some("WSH-APT-EMPTY-GUARD"));
+
+        // 7. Normal L3 human-approved click remains RequireL3Approval
+        let mut l3_req = hr_req.clone();
+        l3_req.configured_mode = AutonomyMode::L3Approval;
+        assert_eq!(
+            evaluate_policy_decision(&l3_req).verdict,
+            PolicyVerdict::RequireL3Approval
         );
     }
 }

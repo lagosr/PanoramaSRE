@@ -330,6 +330,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     maxWorktreeAgeDays: 7,
     traceRetentionDays: 30,
     maxTraceRuns: 5000,
+    wshMaintenanceWindowEnabled: true,
+    wshMaintenanceStartHour: 2,
+    wshMaintenanceEndHour: 4,
   });
   const [isSavingGuardrails, setIsSavingGuardrails] = useState(false);
   const [isPruningWorktrees, setIsPruningWorktrees] = useState(false);
@@ -2346,6 +2349,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }
                   aria-label="Pause Isolated Worktree Staging on Battery Power"
                 />
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      WSH Autonomous Maintenance Window
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Restricts autonomous L2 <code className="font-mono">cloudflared</code> and routine WSH APT upgrades to an off-peak local time window (human L3 approvals always run immediately).
+                    </div>
+                  </div>
+                  <div data-testid="wsh-maint-window-toggle">
+                    <ToggleSwitch
+                      className="items-center! py-0! shrink-0"
+                      checked={guardrailsForm.wshMaintenanceWindowEnabled}
+                      onChange={(checked) =>
+                        setGuardrailsForm((prev) => ({
+                          ...prev,
+                          wshMaintenanceWindowEnabled: checked,
+                        }))
+                      }
+                      aria-label="WSH Autonomous Maintenance Window"
+                    />
+                  </div>
+                </div>
+                {guardrailsForm.wshMaintenanceWindowEnabled ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs tabular-nums">
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Window Start (Local Hour)
+                      </span>
+                      <CustomSelect
+                        value={String(guardrailsForm.wshMaintenanceStartHour)}
+                        onChange={(val) =>
+                          setGuardrailsForm((prev) => ({
+                            ...prev,
+                            wshMaintenanceStartHour: Number(val),
+                          }))
+                        }
+                        options={Array.from({ length: 24 }, (_, hr) => ({
+                          value: String(hr),
+                          label: `${String(hr).padStart(2, '0')}:00`,
+                        }))}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Window End (Local Hour)
+                      </span>
+                      <CustomSelect
+                        value={String(guardrailsForm.wshMaintenanceEndHour)}
+                        onChange={(val) =>
+                          setGuardrailsForm((prev) => ({
+                            ...prev,
+                            wshMaintenanceEndHour: Number(val),
+                          }))
+                        }
+                        options={Array.from({ length: 24 }, (_, hr) => ({
+                          value: String(hr),
+                          label: `${String(hr).padStart(2, '0')}:00`,
+                        }))}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    All-hours L2 WSH upgrade execution enabled (window restriction off).
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">

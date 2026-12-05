@@ -2077,6 +2077,9 @@ export interface OttoWorkstationGuardrails {
   maxWorktreeAgeDays: number;
   traceRetentionDays: number;
   maxTraceRuns: number;
+  wshMaintenanceWindowEnabled: boolean;
+  wshMaintenanceStartHour: number;
+  wshMaintenanceEndHour: number;
 }
 
 export interface WorkstationResourceSnapshot {
