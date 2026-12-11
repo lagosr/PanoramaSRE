@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { SegmentedControl, StatusBadge } from '@lagosr/panorama-ui-kit';
+import { SegmentedControl, StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
 import {
   Activity,
   AlertOctagon,
@@ -52,6 +52,8 @@ import type {
   OttoTraceRunRow,
   OttoUpgradeRadarItemRow,
   OttoUpgradeRadarSnapshot,
+  OttoWorkstationGuardrails,
+  OttoWorkstationGuardrailsStatusDto,
   WorktreePruneSummary,
   WorktreeStagingResult,
 } from '../../lib/types';
@@ -175,7 +177,7 @@ const MODE_LABELS: Record<string, string> = {
   OBSERVE: 'L0 Observe Only',
   SHADOW: 'L1 Shadow (Dry-Run)',
   L3_APPROVAL: 'L3 Desktop Approval',
-  L2_AUTO: 'L2 Auto (Reversible)',
+  L2_AUTO: 'L2 Auto (Full Autonomous)',
 };
 
 function allowedOptionsForPolicy(maxAllowedMode: string): Array<{ value: string; label: string }> {
@@ -273,6 +275,58 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   const [openHandoffs, setOpenHandoffs] = useState<OttoHandoffPacketRow[]>(initialHandoffs);
   const [copiedHandoffId, setCopiedHandoffId] = useState<string | null>(null);
   const [isClearingHandoffs, setIsClearingHandoffs] = useState(false);
+  const [wshGuardrails, setWshGuardrails] = useState<OttoWorkstationGuardrails>({
+    pauseOnBattery: true,
+    minBatteryPct: 25,
+    maxCpuPercent: 80,
+    minFreeDiskGb: 15,
+    maxConcurrentWorktreeBuilds: 1,
+    maxWorktreeDiskGb: 2,
+    maxWorktreeAgeDays: 7,
+    traceRetentionDays: 30,
+    maxTraceRuns: 5000,
+    wshMaintenanceWindowEnabled: true,
+    wshMaintenanceStartHour: 2,
+    wshMaintenanceEndHour: 4,
+    wshEscalateHighRiskApt: false,
+  });
+  const [isSavingWshGuardrail, setIsSavingWshGuardrail] = useState(false);
+
+  const loadWshGuardrails = async () => {
+    try {
+      const dto = await invoke<OttoWorkstationGuardrailsStatusDto>('get_otto_workstation_guardrails');
+      if (dto?.guardrails) {
+        setWshGuardrails(dto.guardrails);
+      }
+    } catch {
+      // Non-fatal in headless/test environments
+    }
+  };
+
+  const handleSaveWshGuardrailPatch = async (patch: Partial<OttoWorkstationGuardrails>) => {
+    const next = { ...wshGuardrails, ...patch };
+    setWshGuardrails(next);
+    setIsSavingWshGuardrail(true);
+    setPolicyError(null);
+    try {
+      const saved = await invoke<OttoWorkstationGuardrailsStatusDto>('save_otto_workstation_guardrails', {
+        guardrails: next,
+      });
+      if (saved?.guardrails) {
+        setWshGuardrails(saved.guardrails);
+      }
+      setProbeFeedback({
+        ok: true,
+        text: next.wshMaintenanceWindowEnabled
+          ? `Saved WSH Autonomous Guardrails (window ${String(next.wshMaintenanceStartHour).padStart(2, '0')}:00–${String(next.wshMaintenanceEndHour).padStart(2, '0')}:00, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}).`
+          : `Saved WSH Autonomous Guardrails (24/7 All-Hours enabled, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}).`,
+      });
+    } catch (err) {
+      setPolicyError(String(err));
+    } finally {
+      setIsSavingWshGuardrail(false);
+    }
+  };
 
   const loadOpenHandoffs = async () => {
     try {
@@ -303,6 +357,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   useEffect(() => {
     void loadUpgradeRadar();
     void loadOpenHandoffs();
+    void loadWshGuardrails();
   }, [lastAutoBurnInSweepAt]);
 
   const handleRunUpgradeRadarScan = async (includeWshApt: boolean) => {
@@ -804,6 +859,12 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     setPolicyError(null);
     try {
       await onUpdatePolicyMode(actionId, nextMode);
+      if (nextMode === 'L2_AUTO') {
+        setProbeFeedback({
+          ok: true,
+          text: `Set '${actionId}' to L2 Auto (Full Autonomous). Eligible items will execute automatically on the next sweep (or click "Sweep Health & Hygiene" to run now).`,
+        });
+      }
     } catch (err) {
       setPolicyError(String(err));
     }
@@ -1933,6 +1994,100 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
             </div>
           </div>
 
+          {/* WSH Autonomous Execution Guardrails Quick-Controls */}
+          {(() => {
+            const localHr = new Date().getHours();
+            const sHr = wshGuardrails.wshMaintenanceStartHour;
+            const eHr = wshGuardrails.wshMaintenanceEndHour;
+            const inWindow =
+              !wshGuardrails.wshMaintenanceWindowEnabled ||
+              sHr === eHr ||
+              (sHr < eHr ? localHr >= sHr && localHr < eHr : localHr >= sHr || localHr < eHr);
+            const windowLabel = `${String(sHr).padStart(2, '0')}:00–${String(eHr).padStart(2, '0')}:00`;
+            return (
+              <div
+                data-testid="policy-wsh-guardrails-card"
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Clock className="w-4 h-4 text-[var(--color-brand-text)]" />
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      WSH Autonomous Execution Guardrails
+                    </h3>
+                    <StatusBadge
+                      label={
+                        !wshGuardrails.wshMaintenanceWindowEnabled
+                          ? 'ALL-HOURS 24/7 READY'
+                          : inWindow
+                          ? `IN WINDOW (${windowLabel})`
+                          : `OUTSIDE WINDOW (${windowLabel} DEFERRED)`
+                      }
+                      variant={
+                        !wshGuardrails.wshMaintenanceWindowEnabled || inWindow ? 'success' : 'warning'
+                      }
+                    />
+                  </div>
+                  {(onNavigateToGuardrailsSettings || onNavigateToSettings) && (
+                    <button
+                      type="button"
+                      onClick={onNavigateToGuardrailsSettings ?? onNavigateToSettings}
+                      className="btn-ghost text-xs py-1 px-2.5 whitespace-nowrap flex-shrink-0"
+                    >
+                      Customize Window Hours →
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Restrict L2 WSH Upgrades &amp; Reboots to Maintenance Window ({windowLabel})
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Turn OFF for immediate 24/7 autonomous WSH APT, DietPi OS, <code className="font-mono">cloudflared</code>, and reboot execution whenever sweeps run.
+                      </div>
+                    </div>
+                    <div data-testid="policy-wsh-maint-window-toggle">
+                      <ToggleSwitch
+                        className="items-center! py-0! shrink-0"
+                        disabled={isSavingWshGuardrail}
+                        checked={wshGuardrails.wshMaintenanceWindowEnabled}
+                        onChange={(checked) =>
+                          void handleSaveWshGuardrailPatch({ wshMaintenanceWindowEnabled: checked })
+                        }
+                        aria-label="Restrict L2 WSH Upgrades to Maintenance Window"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Escalate High-Risk WSH APT Packages to L3
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        When OFF (default), <code className="font-mono">L2 Auto</code> updates all APT &amp; DietPi OS packages autonomously (including Docker, kernel, OpenSSL, libc).
+                      </div>
+                    </div>
+                    <div data-testid="policy-wsh-high-risk-escalate-toggle">
+                      <ToggleSwitch
+                        className="items-center! py-0! shrink-0"
+                        disabled={isSavingWshGuardrail}
+                        checked={Boolean(wshGuardrails.wshEscalateHighRiskApt)}
+                        onChange={(checked) =>
+                          void handleSaveWshGuardrailPatch({ wshEscalateHighRiskApt: checked })
+                        }
+                        aria-label="Escalate High-Risk WSH APT Packages to L3"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Per-Action Policy Matrix (Clamped to Compile-Time Ceiling) */}
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1941,7 +2096,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                   Compiled Action Broker Policy Matrix ({policies.length} Actions)
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-400">
-                  Every action is hard-clamped by its Rust compile-time ceiling. Production app rollouts (<code className="font-mono">deploy-docker.ps1</code>) and permanent WAF blocks can never exceed L3 Desktop Approval, while scoped WSH upgrades (<code className="font-mono">cloudflared</code> and routine/security APT) support L2 Auto with automatic high-risk escalation and maintenance-window guardrails. Use <strong>100% Shadow Burn-In</strong> to observe what Otto would do autonomously across every rule with zero live mutations.
+                  Every compiled Otto task supports <strong>L2 Auto (Full Autonomous)</strong> when explicitly configured below (safe defaults remain Shadow or Desktop L3 Approval until promoted). Immutable <code className="font-mono">L4-01..06</code> safety invariants, Kill-Switch, Circuit Breaker, cooldowns, and optional WSH guardrails remain strictly enforced.
                 </p>
               </div>
               {onApplyBurnInPreset && (

@@ -1442,7 +1442,7 @@ pub fn build_wsh_upgrade_proposal_row(
     }
     if let Some(os) = dietpi_os {
         summary_notes.push(format!(
-            "DietPi OS update ({} -> {}) is also available; after APT packages complete, run `dietpi-update` interactively over SSH if desired.",
+            "DietPi OS update ({} -> {}) is also available and will be applied via non-interactive `G_INTERACTIVE=0 /boot/dietpi/dietpi-update 1`.",
             os.current_version.as_deref().unwrap_or("current"),
             os.target_version.as_deref().unwrap_or("latest")
         ));
@@ -1463,7 +1463,7 @@ pub fn build_wsh_upgrade_proposal_row(
     let mut diff_lines: Vec<String> = Vec::new();
     if let Some(os) = dietpi_os {
         diff_lines.push(format!(
-            "# DietPi Core OS: {} -> {} (manual dietpi-update recommended after APT)",
+            "+ [DIETPI_OS] {} -> {} (G_INTERACTIVE=0 /boot/dietpi/dietpi-update 1)",
             os.current_version.as_deref().unwrap_or("current"),
             os.target_version.as_deref().unwrap_or("latest")
         ));
@@ -1869,22 +1869,27 @@ pub async fn run_full_upgrade_radar_scan(
                         .and_then(|p| AutonomyMode::parse(&p.mode))
                 })
                 .unwrap_or(AutonomyMode::L3Approval);
+            let gr = guard.get_otto_workstation_guardrails();
             let should_stage_proposal = if wsh_mode == AutonomyMode::L2Auto {
-                let apt_items: Vec<&OttoUpgradeRadarItemRow> = collected_items
-                    .iter()
-                    .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
-                    .collect();
-                let high_risk_pkgs = extract_high_risk_apt_packages(&collected_items);
-                let reboot_req = collected_items
-                    .iter()
-                    .any(|i| i.category == "WSH_REBOOT_REQUIRED");
-                let params_val = json!({
-                    "aptCount": apt_items.len(),
-                    "highRiskPackages": high_risk_pkgs,
-                    "rebootRequired": reboot_req,
-                    "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
-                });
-                crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_err()
+                if gr.wsh_escalate_high_risk_apt {
+                    let apt_items: Vec<&OttoUpgradeRadarItemRow> = collected_items
+                        .iter()
+                        .filter(|i| matches!(i.category.as_str(), "WSH_APT_SECURITY" | "WSH_APT_STANDARD"))
+                        .collect();
+                    let high_risk_pkgs = extract_high_risk_apt_packages(&collected_items);
+                    let reboot_req = collected_items
+                        .iter()
+                        .any(|i| i.category == "WSH_REBOOT_REQUIRED");
+                    let params_val = json!({
+                        "aptCount": apt_items.len(),
+                        "highRiskPackages": high_risk_pkgs,
+                        "rebootRequired": reboot_req,
+                        "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
+                    });
+                    crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_err()
+                } else {
+                    false
+                }
             } else {
                 true
             };
@@ -2415,6 +2420,7 @@ pub async fn stage_worktree_patch_in_sandbox(
         protected_ips: vec![],
         protected_asns: vec![],
         proposed_semver_bump: proposed_bump,
+        wsh_escalate_high_risk_apt: false,
     });
 
     if matches!(
@@ -3226,9 +3232,212 @@ pub fn build_wsh_apt_upgrade_ssh_args(ssh_key: &str) -> Vec<String> {
     ]
 }
 
-/// Executes non-interactive Debian APT security/dist upgrade on WSH
-/// using operator's passwordless root deployment SSH key under `ResourceLock::WshRemoteMutation`.
+/// Builds the exact OpenSSH argument vector for non-interactive DietPi OS + APT updates.
+pub fn build_wsh_dietpi_os_update_ssh_args(ssh_key: &str) -> Vec<String> {
+    vec![
+        "-4".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+        "-i".to_string(),
+        ssh_key.to_string(),
+        "root@wsh.panoramadr.com".to_string(),
+        "G_INTERACTIVE=0 /boot/dietpi/dietpi-update 1 && if [ -f /var/run/reboot-required ]; then echo \"[WSH_REBOOT_REQUIRED=1]\"; else echo \"[WSH_REBOOT_REQUIRED=0]\"; fi".to_string(),
+    ]
+}
+
+/// Builds the exact OpenSSH argument vector for graceful WSH DietPi host reboot.
+pub fn build_wsh_reboot_ssh_args(ssh_key: &str) -> Vec<String> {
+    vec![
+        "-4".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-i".to_string(),
+        ssh_key.to_string(),
+        "root@wsh.panoramadr.com".to_string(),
+        "nohup reboot >/dev/null 2>&1 & exit 0".to_string(),
+    ]
+}
+
+/// Builds a policy-aware `wsh_reboot_host` proposal row for Shadow Burn-In or Desktop L3 Approval.
+pub fn build_wsh_reboot_proposal_row(
+    configured_mode: AutonomyMode,
+    trace_run_id: Option<String>,
+    now_iso: &str,
+) -> Option<OttoProposalRow> {
+    if configured_mode == AutonomyMode::Observe {
+        return None;
+    }
+    let status = if configured_mode == AutonomyMode::Shadow {
+        "SHADOW_LOGGED"
+    } else {
+        "PENDING_APPROVAL"
+    };
+    let title = format!(
+        "{}WSH DietPi Graceful Reboot Required (/var/run/reboot-required)",
+        if configured_mode == AutonomyMode::Shadow {
+            "[Shadow Burn-In] "
+        } else {
+            ""
+        }
+    );
+    let rca_summary = if configured_mode == AutonomyMode::Shadow {
+        "Shadow Burn-In: Otto detected /var/run/reboot-required on wsh.panoramadr.com and would run a graceful reboot with automated recovery polling under WshRemoteMutation lock."
+            .to_string()
+    } else {
+        "wsh.panoramadr.com has /var/run/reboot-required active after kernel or core library updates. Approve to run graceful `nohup reboot` under WshRemoteMutation lock and verify all services recover."
+            .to_string()
+    };
+
+    Some(OttoProposalRow {
+        id: format!("prop-wsh-reboot-{}", &Uuid::new_v4().to_string()[..12]),
+        trace_run_id,
+        domain: "UPGRADE".to_string(),
+        classification: "UPGRADE".to_string(),
+        asset_slug: "wsh".to_string(),
+        asset_tier: AssetTier::Tier0Critical.as_str().to_string(),
+        action_id: "wsh_reboot_host".to_string(),
+        params_json: json!({
+            "radarItemId": "infra:wsh_reboot",
+            "rebootRequired": true
+        })
+        .to_string(),
+        title,
+        severity: "HIGH".to_string(),
+        confidence: 0.97,
+        rca_summary,
+        evidence_json: json!({ "rebootRequired": true }).to_string(),
+        diff_preview: Some("+ nohup reboot >/dev/null 2>&1 & exit 0 (polls fetch_wsh_snapshot until online & reboot_required cleared)".to_string()),
+        rollback_plan_json: Some(
+            json!({
+                "strategy": "Docker containers use restart=unless-stopped and Lighttpd/cloudflared auto-start via systemd; post-reboot polling verifies WSH recovery."
+            })
+            .to_string(),
+        ),
+        blast_radius_flags_json: json!([
+            "TIER0_CRITICAL",
+            "WSH_HOST_REBOOT",
+            if configured_mode == AutonomyMode::L2Auto {
+                "SCOPED_L2_AUTO_ELIGIBLE"
+            } else {
+                "L3_HUMAN_APPROVAL_ONLY"
+            }
+        ])
+        .to_string(),
+        status: status.to_string(),
+        snoozed_until: None,
+        created_at: now_iso.to_string(),
+        decided_at: None,
+        executed_at: None,
+        verification_result_json: None,
+    })
+}
+
+/// Executes non-interactive Debian APT security/dist upgrade (and DietPi OS update when
+/// `dietpiTarget` is present in `params`) on WSH under `ResourceLock::WshRemoteMutation`.
 pub async fn execute_l3_wsh_apt_upgrade(
+    app: &AppHandle,
+    db: &Arc<Mutex<SreDatabase>>,
+    job_manager: &Arc<JobManager>,
+    job_id: &str,
+    params: &Value,
+) -> Result<(bool, String, Value), String> {
+    let maybe_wsh_lock = job_manager.get_lock(ResourceLock::WshRemoteMutation).await;
+    let _wsh_guard = match &maybe_wsh_lock {
+        Some(arc) => Some(arc.lock().await),
+        None => None,
+    };
+
+    let dietpi_target = params
+        .get("dietpiTarget")
+        .and_then(|v| v.as_str())
+        .and_then(has_dietpi_os_update);
+    let run_dietpi_os = dietpi_target.is_some();
+
+    let ssh_key = default_ssh_key_path();
+    let ssh_exe = if cfg!(windows) {
+        r"C:\Windows\System32\OpenSSH\ssh.exe"
+    } else {
+        "ssh"
+    };
+    let ssh_args = if run_dietpi_os {
+        build_wsh_dietpi_os_update_ssh_args(&ssh_key)
+    } else {
+        build_wsh_apt_upgrade_ssh_args(&ssh_key)
+    };
+
+    let wd = std::env::temp_dir();
+    let (code, out) = run_streamed_step(
+        app,
+        job_manager,
+        job_id,
+        ssh_exe,
+        &ssh_args,
+        &wd,
+        if run_dietpi_os { 600 } else { 420 },
+    )
+    .await?;
+
+    let ok = code == 0;
+    let reboot_required = out.contains("[WSH_REBOOT_REQUIRED=1]");
+    if ok {
+        let now_iso = Utc::now().to_rfc3339();
+        if let Ok(guard) = db.lock() {
+            let _ = guard.mark_otto_wsh_apt_radar_items_resolved(&now_iso);
+            if run_dietpi_os {
+                let _ = guard.mark_otto_wsh_dietpi_os_radar_item_resolved(&now_iso);
+            }
+        }
+        let _ = app.emit(
+            "sre://agent-upgrade-radar-updated",
+            json!({ "assetSlug": "wsh", "category": "WSH_APT", "status": "RESOLVED" }),
+        );
+    }
+    let op_label = if run_dietpi_os {
+        "WSH DietPi OS & APT upgrade"
+    } else {
+        "WSH DietPi APT dist-upgrade"
+    };
+    let detail = if ok {
+        if reboot_required {
+            format!(
+                "{} completed cleanly (reboot required — /var/run/reboot-required active).",
+                op_label
+            )
+        } else {
+            format!("{} completed cleanly (no reboot required).", op_label)
+        }
+    } else {
+        format!("{} exited {}.", op_label, code)
+    };
+
+    Ok((
+        ok,
+        detail,
+        json!({
+            "verified": ok,
+            "exitCode": code,
+            "dietpiOsUpdated": run_dietpi_os && ok,
+            "rebootRequired": reboot_required,
+            "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
+        }),
+    ))
+}
+
+/// Gracefully reboots `wsh.panoramadr.com` under `ResourceLock::WshRemoteMutation` and polls
+/// `fetch_wsh_snapshot` until the host returns online cleanly.
+pub async fn execute_wsh_host_reboot(
     app: &AppHandle,
     db: &Arc<Mutex<SreDatabase>>,
     job_manager: &Arc<JobManager>,
@@ -3246,40 +3455,79 @@ pub async fn execute_l3_wsh_apt_upgrade(
     } else {
         "ssh"
     };
-    let ssh_args = build_wsh_apt_upgrade_ssh_args(&ssh_key);
+    let ssh_args = build_wsh_reboot_ssh_args(&ssh_key);
+
+    emit_upgrade_stream_line(
+        app,
+        job_id,
+        "[OTTO REBOOT] Sending graceful reboot command to root@wsh.panoramadr.com...",
+    );
 
     let wd = std::env::temp_dir();
-    let (code, out) = run_streamed_step(
-        app,
-        job_manager,
-        job_id,
-        ssh_exe,
-        &ssh_args,
-        &wd,
-        420,
-    )
-    .await?;
+    let (code, out) =
+        run_streamed_step(app, job_manager, job_id, ssh_exe, &ssh_args, &wd, 30).await?;
 
-    let ok = code == 0;
-    let reboot_required = out.contains("[WSH_REBOOT_REQUIRED=1]");
-    if ok {
+    if code != 0 {
+        return Ok((
+            false,
+            format!("WSH reboot command failed (exit {}).", code),
+            json!({
+                "verified": false,
+                "exitCode": code,
+                "outputTail": out.lines().rev().take(15).collect::<Vec<_>>()
+            }),
+        ));
+    }
+
+    emit_upgrade_stream_line(
+        app,
+        job_id,
+        "[OTTO REBOOT] Reboot accepted by DietPi kernel. Waiting 15s before polling recovery...",
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+
+    let mut recovered = false;
+    let mut reboot_still_pending = true;
+    let mut final_uptime: Option<f64> = None;
+
+    for attempt in 1..=16 {
+        emit_upgrade_stream_line(
+            app,
+            job_id,
+            &format!("[OTTO VERIFY] Polling WSH recovery (attempt {}/16)...", attempt),
+        );
+        if let Ok(snap) = fetch_wsh_snapshot(None, Some("--fast".to_string()), Some(true)).await {
+            final_uptime = Some(snap.uptime_secs);
+            reboot_still_pending = snap.reboot_required;
+            if !snap.reboot_required || snap.uptime_secs < 300.0 {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+
+    if recovered && !reboot_still_pending {
         let now_iso = Utc::now().to_rfc3339();
         if let Ok(guard) = db.lock() {
-            let _ = guard.mark_otto_wsh_apt_radar_items_resolved(&now_iso);
+            let _ = guard.mark_otto_wsh_reboot_radar_item_resolved(&now_iso);
         }
         let _ = app.emit(
             "sre://agent-upgrade-radar-updated",
-            json!({ "assetSlug": "wsh", "category": "WSH_APT", "status": "RESOLVED" }),
+            json!({ "radarItemId": "infra:wsh_reboot", "status": "RESOLVED" }),
         );
     }
+
+    let ok = recovered && !reboot_still_pending;
     let detail = if ok {
-        if reboot_required {
-            "WSH DietPi APT dist-upgrade completed cleanly (reboot required — /var/run/reboot-required active).".to_string()
-        } else {
-            "WSH DietPi APT dist-upgrade completed cleanly (no reboot required).".to_string()
-        }
+        format!(
+            "WSH DietPi rebooted and recovered cleanly (uptime {:.0}s, /var/run/reboot-required cleared).",
+            final_uptime.unwrap_or(0.0)
+        )
+    } else if recovered {
+        "WSH recovered online, but /var/run/reboot-required is still flagged.".to_string()
     } else {
-        format!("WSH DietPi APT upgrade exited {}.", code)
+        "Timed out waiting for WSH to recover after reboot (175s).".to_string()
     };
 
     Ok((
@@ -3287,9 +3535,9 @@ pub async fn execute_l3_wsh_apt_upgrade(
         detail,
         json!({
             "verified": ok,
-            "exitCode": code,
-            "rebootRequired": reboot_required,
-            "outputTail": out.lines().rev().take(20).collect::<Vec<_>>()
+            "recovered": recovered,
+            "rebootRequired": reboot_still_pending,
+            "uptimeSecs": final_uptime
         }),
     ))
 }
@@ -3819,5 +4067,34 @@ mod tests {
         g.wsh_maintenance_start_hour = 2;
         g.wsh_maintenance_end_hour = 4;
         assert!(is_within_wsh_maintenance_window(&g, 14));
+    }
+
+    #[test]
+    fn test_wsh_dietpi_os_and_reboot_ssh_arg_builders() {
+        let os_args = build_wsh_dietpi_os_update_ssh_args("C:\\keys\\id_rsa");
+        assert!(os_args.contains(&"-4".to_string()));
+        assert!(os_args.contains(&"root@wsh.panoramadr.com".to_string()));
+        assert!(os_args
+            .last()
+            .unwrap()
+            .contains("G_INTERACTIVE=0 /boot/dietpi/dietpi-update 1"));
+
+        let rb_args = build_wsh_reboot_ssh_args("C:\\keys\\id_rsa");
+        assert!(rb_args.contains(&"-4".to_string()));
+        assert!(rb_args.contains(&"root@wsh.panoramadr.com".to_string()));
+        assert!(rb_args
+            .last()
+            .unwrap()
+            .contains("nohup reboot >/dev/null 2>&1 & exit 0"));
+
+        let rb_prop = build_wsh_reboot_proposal_row(
+            AutonomyMode::L3Approval,
+            Some("trace-rb".to_string()),
+            "2026-12-11T00:00:00Z",
+        )
+        .expect("reboot proposal");
+        assert_eq!(rb_prop.action_id, "wsh_reboot_host");
+        assert_eq!(rb_prop.status, "PENDING_APPROVAL");
+        assert!(build_wsh_reboot_proposal_row(AutonomyMode::Observe, None, "2026-12-11T00:00:00Z").is_none());
     }
 }

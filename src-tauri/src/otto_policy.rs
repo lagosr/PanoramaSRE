@@ -263,10 +263,10 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             action_id: "apply_cf_permanent_waf",
             domain: "DEFENSE",
             label: "Permanent Cloudflare WAF Block / Rate-Limit",
-            description: "Apply permanent Cloudflare WAF rule after Protected Allowlist & SessionAuthIndex validation (always Desktop L3 Approval).",
+            description: "Apply permanent Cloudflare WAF rule after Protected Allowlist & SessionAuthIndex validation (defaults to Desktop L3 Approval; opt-in L2 Auto enforces L4-06 protections).",
             asset_tier: AssetTier::Tier2ExternalEdge,
             default_mode: AutonomyMode::L3Approval,
-            max_allowed_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L2Auto,
             cooldown_secs: 300,
         },
         ActionCatalogSpec {
@@ -283,17 +283,27 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             action_id: "deploy_verified_patch",
             domain: "UPGRADE",
             label: "Production App Rollout (deploy-docker.ps1)",
-            description: "Deploy a verified patch or suite sync release to WSH (strictly Desktop L3 Human-Approved).",
+            description: "Apply a worktree-verified patch to a clean repo, commit via pre-commit hooks, and deploy to WSH (defaults to Desktop L3 Approval; opt-in L2 Auto executes after full verification).",
             asset_tier: AssetTier::Tier1ChildApp,
             default_mode: AutonomyMode::L3Approval,
-            max_allowed_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L2Auto,
             cooldown_secs: 600,
         },
         ActionCatalogSpec {
             action_id: "wsh_apt_dist_upgrade",
             domain: "UPGRADE",
-            label: "WSH DietPi APT Upgrade / Reboot",
-            description: "Apply routine/security Debian APT packages on wsh.panoramadr.com under WshRemoteMutation lock; automatically escalates high-risk OS/kernel/Docker/Lighttpd packages, DietPi OS releases, and reboots to Desktop L3 Approval.",
+            label: "WSH DietPi APT & OS Upgrade",
+            description: "Apply non-interactive Debian APT dist-upgrade and DietPi OS updates (dietpi-update 1) on wsh.panoramadr.com under WshRemoteMutation lock; honors L2 Auto directly (with optional high-risk L3 escalation and maintenance window in Guardrails).",
+            asset_tier: AssetTier::Tier0Critical,
+            default_mode: AutonomyMode::L3Approval,
+            max_allowed_mode: AutonomyMode::L2Auto,
+            cooldown_secs: 3600,
+        },
+        ActionCatalogSpec {
+            action_id: "wsh_reboot_host",
+            domain: "UPGRADE",
+            label: "WSH DietPi Graceful Reboot",
+            description: "Gracefully reboot wsh.panoramadr.com when /var/run/reboot-required is active and poll recovery under WshRemoteMutation lock (defaults to L3 Desktop Approval; opt-in L2 Auto honors WSH Maintenance Window).",
             asset_tier: AssetTier::Tier0Critical,
             default_mode: AutonomyMode::L3Approval,
             max_allowed_mode: AutonomyMode::L2Auto,
@@ -383,6 +393,8 @@ pub struct PolicyEvalRequest {
     #[serde(default)]
     pub protected_asns: Vec<String>,
     pub proposed_semver_bump: Option<(String, String)>, // (old_ver, new_ver)
+    #[serde(default)]
+    pub wsh_escalate_high_risk_apt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,8 +863,11 @@ pub fn evaluate_policy_decision(req: &PolicyEvalRequest) -> PolicyDecision {
         checks_passed.push("Tier-1 & DB_MIGRATION == false rollback safety verified".to_string());
     }
 
-    // 7b. Scoped WSH APT L2 Auto safety gate (routine/security APT only; high-risk/reboot/OS-only escalate to L3)
-    if req.action_id == "wsh_apt_dist_upgrade" && req.configured_mode == AutonomyMode::L2Auto {
+    // 7b. Optional WSH APT L2 Auto high-risk escalation gate (enabled only when operator opts into `wsh_escalate_high_risk_apt`)
+    if req.action_id == "wsh_apt_dist_upgrade"
+        && req.configured_mode == AutonomyMode::L2Auto
+        && req.wsh_escalate_high_risk_apt
+    {
         let parsed_params = req
             .raw_payload_text
             .find('{')
@@ -957,6 +972,7 @@ mod tests {
             protected_ips: vec!["198.51.100.10".to_string()],
             protected_asns: vec![],
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         }
     }
 
@@ -1047,9 +1063,24 @@ mod tests {
         cb.circuit_breaker_tripped = true;
         assert_eq!(evaluate_policy_decision(&cb).verdict, PolicyVerdict::DenyCircuitBreaker);
 
-        // Production deploy ceiling is strictly L3Approval even if L2Auto requested
+        // Every catalog action supports L2Auto ceiling when explicitly configured by the operator
+        for spec in compiled_action_catalog() {
+            assert_eq!(
+                spec.max_allowed_mode,
+                AutonomyMode::L2Auto,
+                "action {} should support L2_AUTO ceiling",
+                spec.action_id
+            );
+        }
+        assert!(compiled_action_catalog()
+            .iter()
+            .any(|s| s.action_id == "wsh_reboot_host" && s.default_mode == AutonomyMode::L3Approval));
+
         let deploy = base_req("deploy_verified_patch");
-        assert_eq!(evaluate_policy_decision(&deploy).verdict, PolicyVerdict::RequireL3Approval);
+        assert_eq!(evaluate_policy_decision(&deploy).verdict, PolicyVerdict::AllowL2Auto);
+        let mut deploy_l3 = base_req("deploy_verified_patch");
+        deploy_l3.configured_mode = AutonomyMode::L3Approval;
+        assert_eq!(evaluate_policy_decision(&deploy_l3).verdict, PolicyVerdict::RequireL3Approval);
     }
 
     #[test]
@@ -1093,19 +1124,25 @@ mod tests {
             PolicyVerdict::DenyKillSwitch
         );
 
-        // App deployments & permanent WAF remain strictly clamped at L3Approval
+        // App deployments & permanent WAF support L2Auto when explicitly configured, and L3Approval by default
         assert_eq!(
             evaluate_policy_decision(&base_req("deploy_verified_patch")).verdict,
-            PolicyVerdict::RequireL3Approval
+            PolicyVerdict::AllowL2Auto
         );
         assert_eq!(
             evaluate_policy_decision(&base_req("apply_cf_permanent_waf")).verdict,
+            PolicyVerdict::AllowL2Auto
+        );
+        let mut perm_l3 = base_req("apply_cf_permanent_waf");
+        perm_l3.configured_mode = AutonomyMode::L3Approval;
+        assert_eq!(
+            evaluate_policy_decision(&perm_l3).verdict,
             PolicyVerdict::RequireL3Approval
         );
     }
 
     #[test]
-    fn wsh_apt_upgrade_allows_routine_l2_and_escalates_high_risk_reboot_or_empty() {
+    fn wsh_apt_upgrade_allows_full_l2_by_default_and_escalates_when_guard_opted_in() {
         let catalog = compiled_action_catalog();
         let spec = catalog
             .iter()
@@ -1114,18 +1151,28 @@ mod tests {
         assert_eq!(spec.default_mode, AutonomyMode::L3Approval);
         assert_eq!(spec.max_allowed_mode, AutonomyMode::L2Auto);
 
-        // 1. Safe routine/security APT payload -> AllowL2Auto
-        let mut safe_req = base_req("wsh_apt_dist_upgrade");
-        safe_req.asset_slug = "wsh".to_string();
-        safe_req.asset_tier = AssetTier::Tier0Critical;
-        safe_req.configured_mode = AutonomyMode::L2Auto;
+        // 0. With wsh_escalate_high_risk_apt == false (default), docker-ce / kernel / DietPi OS / reboot all run AllowL2Auto
+        let mut full_auto_req = base_req("wsh_apt_dist_upgrade");
+        full_auto_req.asset_slug = "wsh".to_string();
+        full_auto_req.asset_tier = AssetTier::Tier0Critical;
+        full_auto_req.configured_mode = AutonomyMode::L2Auto;
+        full_auto_req.wsh_escalate_high_risk_apt = false;
+        full_auto_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":3,"securityCount":0,"highRiskPackages":["containerd.io","docker-ce","docker-ce-cli"],"rebootRequired":true,"packages":["containerd.io","docker-ce","docker-ce-cli"]}"#.to_string();
+        assert_eq!(
+            evaluate_policy_decision(&full_auto_req).verdict,
+            PolicyVerdict::AllowL2Auto
+        );
+
+        // 1. With wsh_escalate_high_risk_apt == true: Safe routine/security APT payload -> AllowL2Auto
+        let mut safe_req = full_auto_req.clone();
+        safe_req.wsh_escalate_high_risk_apt = true;
         safe_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":2,"securityCount":1,"highRiskPackages":[],"rebootRequired":false,"packages":["curl","tzdata"]}"#.to_string();
         assert_eq!(
             evaluate_policy_decision(&safe_req).verdict,
             PolicyVerdict::AllowL2Auto
         );
 
-        // 2. High-risk package listed in highRiskPackages -> RequireL3Approval
+        // 2. High-risk package listed in highRiskPackages -> RequireL3Approval (when escalation opted in)
         let mut hr_req = safe_req.clone();
         hr_req.raw_payload_text = r#"wsh_apt_dist_upgrade wsh {"aptCount":1,"securityCount":1,"highRiskPackages":["openssl"],"rebootRequired":false,"packages":["openssl"]}"#.to_string();
         let hr_dec = evaluate_policy_decision(&hr_req);

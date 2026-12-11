@@ -333,6 +333,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     wshMaintenanceWindowEnabled: true,
     wshMaintenanceStartHour: 2,
     wshMaintenanceEndHour: 4,
+    wshEscalateHighRiskApt: false,
   });
   const [isSavingGuardrails, setIsSavingGuardrails] = useState(false);
   const [isPruningWorktrees, setIsPruningWorktrees] = useState(false);
@@ -2419,6 +2420,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     All-hours L2 WSH upgrade execution enabled (window restriction off).
                   </div>
                 )}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Escalate High-Risk WSH APT Packages to L3
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    When OFF (default), setting WSH DietPi APT Upgrade to <code className="font-mono">L2 Auto</code> runs all APT &amp; DietPi OS updates autonomously (including Docker, kernel, OpenSSL, and libc). Turn ON to force Desktop L3 Approval for high-risk OS packages or pending reboots.
+                  </div>
+                </div>
+                <div data-testid="wsh-escalate-high-risk-toggle">
+                  <ToggleSwitch
+                    className="items-center! py-0! shrink-0"
+                    checked={Boolean(guardrailsForm.wshEscalateHighRiskApt)}
+                    onChange={(checked) =>
+                      setGuardrailsForm((prev) => ({
+                        ...prev,
+                        wshEscalateHighRiskApt: checked,
+                      }))
+                    }
+                    aria-label="Escalate High-Risk WSH APT Packages to L3"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">

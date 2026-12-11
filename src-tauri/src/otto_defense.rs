@@ -1694,6 +1694,7 @@ pub fn verify_defense_plan_against_stage0(
         protected_ips: protected_ips.to_vec(),
         protected_asns: protected_asns.to_vec(),
         proposed_semver_bump: None,
+        wsh_escalate_high_risk_apt: false,
     });
 
     if matches!(

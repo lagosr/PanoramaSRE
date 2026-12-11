@@ -2080,6 +2080,7 @@ export interface OttoWorkstationGuardrails {
   wshMaintenanceWindowEnabled: boolean;
   wshMaintenanceStartHour: number;
   wshMaintenanceEndHour: number;
+  wshEscalateHighRiskApt: boolean;
 }
 
 export interface WorkstationResourceSnapshot {

@@ -3562,6 +3562,7 @@ mod tests {
             protected_ips: vec!["198.51.100.10".to_string()],
             protected_asns: vec![],
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         };
 
         // L4-01..05 hard blocks
@@ -3646,7 +3647,12 @@ mod tests {
             PolicyVerdict::DenyCircuitBreaker
         );
 
-        let deploy = base("deploy_verified_patch");
+        let mut deploy = base("deploy_verified_patch");
+        assert_eq!(
+            evaluate_policy_decision(&deploy).verdict,
+            PolicyVerdict::AllowL2Auto
+        );
+        deploy.configured_mode = AutonomyMode::L3Approval;
         assert_eq!(
             evaluate_policy_decision(&deploy).verdict,
             PolicyVerdict::RequireL3Approval
@@ -3657,12 +3663,18 @@ mod tests {
     fn test_otto_sqlite_schema_scrubbing_ceilings_and_circuit_breaker() {
         let db = SreDatabase::new(":memory:").expect("init in-memory sqlite");
         let policies = db.list_otto_policies().expect("list policies");
-        assert!(policies.len() >= 10);
+        assert!(policies.len() >= 13);
 
-        // Reject elevating deploy_verified_patch above compile-time L3 ceiling
+        // Allow promoting every policy (including deploy_verified_patch, apply_cf_permanent_waf, wsh_reboot_host) to L2_AUTO
         assert!(db
             .update_otto_policy_mode("deploy_verified_patch", "L2_AUTO")
-            .is_err());
+            .is_ok());
+        assert!(db
+            .update_otto_policy_mode("apply_cf_permanent_waf", "L2_AUTO")
+            .is_ok());
+        assert!(db
+            .update_otto_policy_mode("wsh_reboot_host", "L2_AUTO")
+            .is_ok());
 
         // Allow promoting restart_container within ceiling
         let promoted = db
@@ -3707,6 +3719,20 @@ mod tests {
             14
         )
         .is_err());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "wsh_reboot_host",
+            &g,
+            14
+        )
+        .is_err());
+        assert!(panorama_sre_lib::otto_soak::validate_wsh_maintenance_window_guard(
+            false,
+            "wsh_reboot_host",
+            &g,
+            2
+        )
+        .is_ok());
 
         // Secret scrubbing on traces & chat messages
         let run_id = db
@@ -4098,6 +4124,7 @@ mod tests {
             protected_ips: vec![],
             protected_asns: vec![],
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         });
         assert_eq!(d_safe.verdict, PolicyVerdict::RequireL3Approval);
 
@@ -4122,6 +4149,7 @@ mod tests {
             protected_ips: vec![],
             protected_asns: vec![],
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         });
         assert_eq!(d_params.verdict, PolicyVerdict::DenyL4HardBlocked);
 
@@ -4146,6 +4174,7 @@ mod tests {
             protected_ips: vec![],
             protected_asns: vec![],
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         });
         assert_eq!(d_danger.verdict, PolicyVerdict::DenyL4HardBlocked);
 
@@ -5033,6 +5062,7 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         });
         assert_eq!(l4_block_failover.verdict, PolicyVerdict::DenyL4HardBlocked);
         let l4_block_tmobile_asn = evaluate_policy_decision(&PolicyEvalRequest {
@@ -5054,6 +5084,7 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             proposed_semver_bump: None,
+            wsh_escalate_high_risk_apt: false,
         });
         assert_eq!(l4_block_tmobile_asn.verdict, PolicyVerdict::DenyL4HardBlocked);
 

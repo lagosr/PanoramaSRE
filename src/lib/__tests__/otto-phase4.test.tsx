@@ -20,6 +20,7 @@ import type {
   McpBridgeStatus,
   OttoPolicyRow,
   OttoProposalRow,
+  OttoUpgradeRadarItemRow,
   OttoUpgradeRadarSnapshot,
   WshSnapshot,
 } from '../types';
@@ -156,6 +157,7 @@ function makeRadarSnapshot(overrides?: Partial<OttoUpgradeRadarSnapshot>): OttoU
       wshMaintenanceWindowEnabled: true,
       wshMaintenanceStartHour: 2,
       wshMaintenanceEndHour: 4,
+      wshEscalateHighRiskApt: false,
     },
     resources: {
       onBattery: false,
@@ -989,8 +991,30 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
       createdAt: '2026-12-03T12:00:00Z',
     };
 
+    const rebootRadarItem: OttoUpgradeRadarItemRow = {
+      id: 'infra:wsh_reboot',
+      assetSlug: 'wsh',
+      assetName: 'DietPi RPi 5 WSH',
+      hostingTarget: 'wsh-host',
+      category: 'WSH_REBOOT_REQUIRED',
+      packageName: 'wsh-kernel-reboot',
+      currentVersion: 'Reboot Pending',
+      targetVersion: 'Graceful Reboot',
+      semverChange: 'INFRA',
+      severity: 'HIGH',
+      stageable: false,
+      advisorySummary: 'Host flagged /var/run/reboot-required.',
+      evidenceJson: '{}',
+      status: 'OPEN',
+      snoozedUntil: null,
+      stagedProposalId: null,
+      lastScannedAt: '2026-12-03T12:00:00Z',
+      createdAt: '2026-12-03T12:00:00Z',
+    };
+
     expect(getOttoRadarCueAction(cfRadarItem, [])?.actionId).toBe('upgrade_cloudflared_tunnel');
     expect(getOttoRadarCueAction(sslRadarItem, [])?.actionId).toBe('renew_ssl_cert');
+    expect(getOttoRadarCueAction(rebootRadarItem, [])?.actionId).toBe('wsh_reboot_host');
     expect(getOttoRadarCueAction(majorCveItem, [])).toBeNull();
     expect(getOttoRadarCueAction(stagedPatchItem, [stagedPatchProposal])?.actionId).toBe(
       'deploy_verified_patch'
@@ -1204,7 +1228,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(dietpiCueHtml).toContain('Let Otto Handle It');
   });
 
-  it('renders scoped L2_AUTO policy options for cloudflared while keeping deploy-docker L3-locked', () => {
+  it('renders L2_AUTO options for every Otto action including deploy_verified_patch and WSH Guardrails quick controls', () => {
     const policies: OttoPolicyRow[] = [
       {
         actionId: 'upgrade_cloudflared_tunnel',
@@ -1225,7 +1249,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
         domain: 'UPGRADE',
         assetTier: 'TIER1_CHILD_APP',
         mode: 'L3_APPROVAL',
-        maxAllowedMode: 'L3_APPROVAL',
+        maxAllowedMode: 'L2_AUTO',
         cooldownSecs: 600,
         description: 'Deploy a verified patch release to WSH.',
         shadowRunsCount: 0,
@@ -1253,13 +1277,14 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     );
 
     expect(html).toContain('Ceiling: L2_AUTO');
-    expect(html).toContain('Ceiling: L3_APPROVAL');
-    expect(html).toContain('deploy-docker.ps1');
-    expect(html).toContain('scoped WSH upgrades');
+    expect(html).toContain('L2 Auto (Full Autonomous)');
+    expect(html).toContain('policy-wsh-guardrails-card');
+    expect(html).toContain('policy-wsh-maint-window-toggle');
+    expect(html).toContain('policy-wsh-high-risk-escalate-toggle');
     expect(html).not.toContain('<select');
   });
 
-  it('renders WSH Autonomous Maintenance Window guardrails in SettingsView and both WSH L2 policies in OttoAgentView', () => {
+  it('renders WSH Autonomous Maintenance Window & high-risk escalation guardrails in SettingsView and WSH L2 policies in OttoAgentView', () => {
     const settingsHtml = renderToStaticMarkup(
       <ThemeProvider initialTheme="dark">
         <SettingsView initialTab="sync" />
@@ -1267,6 +1292,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     );
     expect(settingsHtml).toContain('WSH Autonomous Maintenance Window');
     expect(settingsHtml).toContain('wsh-maint-window-toggle');
+    expect(settingsHtml).toContain('wsh-escalate-high-risk-toggle');
     expect(settingsHtml).toContain('02:00');
     expect(settingsHtml).toContain('04:00');
     expect(settingsHtml).not.toContain('<select');

@@ -282,6 +282,8 @@ pub struct OttoWorkstationGuardrails {
     pub wsh_maintenance_start_hour: u8,
     #[serde(default = "default_wsh_maint_end_hour")]
     pub wsh_maintenance_end_hour: u8,
+    #[serde(default)]
+    pub wsh_escalate_high_risk_apt: bool,
 }
 
 impl Default for OttoWorkstationGuardrails {
@@ -299,6 +301,7 @@ impl Default for OttoWorkstationGuardrails {
             wsh_maintenance_window_enabled: true,
             wsh_maintenance_start_hour: 2,
             wsh_maintenance_end_hour: 4,
+            wsh_escalate_high_risk_apt: false,
         }
     }
 }
@@ -2483,6 +2486,26 @@ impl SreDatabase {
         Ok(updated)
     }
 
+    pub fn mark_otto_wsh_dietpi_os_radar_item_resolved(&self, scanned_at: &str) -> Result<usize> {
+        let updated = self.conn().execute(
+            "UPDATE agent_upgrade_radar_items
+             SET status = 'RESOLVED', snoozed_until = NULL, last_scanned_at = ?1
+             WHERE id = 'infra:wsh_dietpi_os' AND status != 'RESOLVED'",
+            params![scanned_at],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn mark_otto_wsh_reboot_radar_item_resolved(&self, scanned_at: &str) -> Result<usize> {
+        let updated = self.conn().execute(
+            "UPDATE agent_upgrade_radar_items
+             SET status = 'RESOLVED', snoozed_until = NULL, last_scanned_at = ?1
+             WHERE id = 'infra:wsh_reboot' AND status != 'RESOLVED'",
+            params![scanned_at],
+        )?;
+        Ok(updated)
+    }
+
     /// Reconciles the single `infra:cloudflared:version` Upgrade Radar item during
     /// steady-state sweeps or post-upgrade checks without touching APT/npm/SSL rows.
     pub fn reconcile_otto_cloudflared_radar_item(
@@ -2836,16 +2859,26 @@ mod tests {
         let db = SreDatabase::new(":memory:").expect("init in-memory db");
 
         let policies = db.list_otto_policies().expect("list policies");
-        assert!(policies.len() >= 10);
+        assert!(policies.len() >= 13);
         let deploy = policies.iter().find(|p| p.action_id == "deploy_verified_patch").unwrap();
         assert_eq!(deploy.mode, "L3_APPROVAL");
-        assert_eq!(deploy.max_allowed_mode, "L3_APPROVAL");
+        assert_eq!(deploy.max_allowed_mode, "L2_AUTO");
 
-        // Reject elevating deploy_verified_patch above compile-time L3 ceiling
-        let err = db.update_otto_policy_mode("deploy_verified_patch", "L2_AUTO");
-        assert!(err.is_err());
+        // Every compiled policy can be promoted to L2_AUTO when explicitly configured by the operator
+        for pol in &policies {
+            let promoted = db
+                .update_otto_policy_mode(&pol.action_id, "L2_AUTO")
+                .expect("allow promoting every policy to L2_AUTO");
+            assert_eq!(promoted.mode, "L2_AUTO");
+            assert_eq!(promoted.max_allowed_mode, "L2_AUTO");
+        }
 
-        // Allow promoting restart_container to L2_AUTO
+        // L4_HARD_BLOCKED remains non-assignable via policy matrix
+        assert!(db
+            .update_otto_policy_mode("deploy_verified_patch", "L4_HARD_BLOCKED")
+            .is_err());
+
+        // Allow setting restart_container back to SHADOW / L2_AUTO
         let updated = db
             .update_otto_policy_mode("restart_container", "L2_AUTO")
             .expect("allow within ceiling");
@@ -2911,10 +2944,19 @@ mod tests {
             .expect("query synced ceiling");
         assert_eq!(stored_ceiling, "L2_AUTO");
 
-        // deploy_verified_patch must remain strictly capped at L3_APPROVAL
-        assert!(db
+        // deploy_verified_patch & apply_cf_permanent_waf default to L3_APPROVAL and support L2_AUTO when configured
+        let dep_promoted = db
             .update_otto_policy_mode("deploy_verified_patch", "L2_AUTO")
-            .is_err());
+            .expect("allow promoting deploy_verified_patch to L2_AUTO");
+        assert_eq!(dep_promoted.mode, "L2_AUTO");
+        let waf_promoted = db
+            .update_otto_policy_mode("apply_cf_permanent_waf", "L2_AUTO")
+            .expect("allow promoting apply_cf_permanent_waf to L2_AUTO");
+        assert_eq!(waf_promoted.mode, "L2_AUTO");
+        let reboot_promoted = db
+            .update_otto_policy_mode("wsh_reboot_host", "L2_AUTO")
+            .expect("allow promoting wsh_reboot_host to L2_AUTO");
+        assert_eq!(reboot_promoted.mode, "L2_AUTO");
 
         // Promote wsh_apt_dist_upgrade to L2_AUTO
         let apt_promoted = db
@@ -3028,17 +3070,20 @@ mod tests {
         assert!(loaded_legacy.wsh_maintenance_window_enabled);
         assert_eq!(loaded_legacy.wsh_maintenance_start_hour, 2);
         assert_eq!(loaded_legacy.wsh_maintenance_end_hour, 4);
+        assert!(!loaded_legacy.wsh_escalate_high_risk_apt);
 
-        // Out-of-range hours clamp cleanly to 0..=23
+        // Out-of-range hours clamp cleanly to 0..=23 and wsh_escalate_high_risk_apt round-trips
         let mut custom = loaded_legacy.clone();
         custom.wsh_maintenance_window_enabled = false;
         custom.wsh_maintenance_start_hour = 25;
         custom.wsh_maintenance_end_hour = 99;
+        custom.wsh_escalate_high_risk_apt = true;
         let saved = db
             .save_otto_workstation_guardrails(custom)
             .expect("save clamped guardrails");
         assert!(!saved.wsh_maintenance_window_enabled);
         assert_eq!(saved.wsh_maintenance_start_hour, 23);
         assert_eq!(saved.wsh_maintenance_end_hour, 23);
+        assert!(saved.wsh_escalate_high_risk_apt);
     }
 }

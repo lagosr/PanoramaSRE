@@ -132,6 +132,19 @@ export function getOttoRadarCueAction(
           'Otto will run compiled `renew_ssl_cert` (`Get-SSLCerts.ps1 -Unattended`) under the WshRemoteMutation lock, stream live output in Tier A Console Dock, and verify live TLS certificate deployment.',
       };
     }
+
+    if (item.category === 'WSH_REBOOT_REQUIRED') {
+      const existing = findOpen('wsh_reboot_host', 'wsh');
+      return {
+        actionId: 'wsh_reboot_host',
+        label: 'Let Otto Reboot Host',
+        assetTier: 'TIER0_CRITICAL',
+        existingProposal: existing,
+        confirmTitle: 'Let Otto Handle It: Graceful WSH DietPi Reboot',
+        confirmDescription:
+          'Otto will run compiled `wsh_reboot_host` (`nohup reboot`) on wsh.panoramadr.com under the WshRemoteMutation lock, poll WSH recovery via `fetch_wsh_snapshot`, and verify `/var/run/reboot-required` clears.',
+      };
+    }
   }
 
   if (item.status === 'STAGED') {

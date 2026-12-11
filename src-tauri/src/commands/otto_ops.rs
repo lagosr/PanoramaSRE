@@ -762,7 +762,7 @@ Whenever analyzing Threat SOC findings, internal perimeter alerts, or external a
    - You NEVER emit raw shell commands for autonomous execution.
    - You NEVER propose mutating production SQLite DBs, flushing iptables, touching `.ssh/`, `.env.local.keys`, bumping Major/Minor SemVer versions, or blocking Protected Allowlist/LAN/Cloudflare/health/JWKS targets.
 3. **Optional Structured Proposal Block:**
-   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
+   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `wsh_reboot_host`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
 ```otto-proposal
 {
   "actionId": "create_bug_handoff",
@@ -1717,6 +1717,7 @@ pub async fn send_otto_chat_message(
                 protected_ips: protected_ips.clone(),
                 protected_asns: protected_asns.clone(),
                 proposed_semver_bump: proposed_semver,
+                wsh_escalate_high_risk_apt: false,
             };
 
             let decision = evaluate_policy_decision(&eval_req);
@@ -2906,6 +2907,31 @@ pub fn decide_wsh_apt_steady_state_action(
     }
 }
 
+/// Pure steady-state dispatcher for non-maintenance-window L2-capable tasks
+/// (container restarts, worktree patch staging, verified patch rollout, etc.).
+pub fn decide_non_window_steady_state_action(
+    mode: AutonomyMode,
+    kill_switch_active: bool,
+    circuit_breaker_tripped: bool,
+    cooldown_active: bool,
+    queued_plus_hourly_l2: i64,
+) -> WshAutoDispatchDecision {
+    match mode {
+        AutonomyMode::Observe | AutonomyMode::L4HardBlocked => WshAutoDispatchDecision::SkipObserve,
+        AutonomyMode::Shadow => WshAutoDispatchDecision::QueueShadow,
+        AutonomyMode::L3Approval => WshAutoDispatchDecision::QueueL3Approval,
+        AutonomyMode::L2Auto => {
+            if kill_switch_active || circuit_breaker_tripped {
+                WshAutoDispatchDecision::QueueL3Approval
+            } else if cooldown_active || queued_plus_hourly_l2 >= 3 {
+                WshAutoDispatchDecision::DeferCooldownOrCap
+            } else {
+                WshAutoDispatchDecision::AutoExecuteL2
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn evaluate_otto_steady_state(
     app: AppHandle,
@@ -2919,7 +2945,7 @@ pub async fn evaluate_otto_steady_state(
     let mut evaluated_checks = 0usize;
     let mut proposals_created = Vec::new();
     let mut actions_executed = Vec::new();
-    let mut l2_queue: Vec<(String, String, String, String)> = Vec::new();
+    let mut l2_queue: Vec<(String, String, String, String, Option<String>)> = Vec::new();
 
     let mut wsh_l3_pushover_items: Vec<FormattedBulletItem> = Vec::new();
     let mut wsh_radar_updated = false;
@@ -2954,6 +2980,29 @@ pub async fn evaluate_otto_steady_state(
             Local::now().hour() as u8,
         );
         let existing_open = guard.list_otto_proposals(120).unwrap_or_default();
+
+        let is_snoozed = |action_id: &str, slug: &str| -> bool {
+            existing_open.iter().any(|p| {
+                p.action_id == action_id
+                    && p.asset_slug.eq_ignore_ascii_case(slug)
+                    && p.status == "SNOOZED"
+                    && p.snoozed_until
+                        .as_deref()
+                        .map(|u| u > now_iso.as_str())
+                        .unwrap_or(false)
+            })
+        };
+
+        let find_open_unexecuted_proposal_id = |action_id: &str, slug: &str| -> Option<String> {
+            existing_open
+                .iter()
+                .find(|p| {
+                    p.action_id == action_id
+                        && p.asset_slug.eq_ignore_ascii_case(slug)
+                        && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                })
+                .map(|p| p.id.clone())
+        };
 
         let has_open_proposal = |action_id: &str, slug: &str| -> bool {
             existing_open.iter().any(|p| {
@@ -2991,7 +3040,7 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if high && !has_open_proposal("prune_buildkit_cache", "buildkit") {
+            if high && !is_snoozed("prune_buildkit_cache", "buildkit") {
                 let pol = policies.iter().find(|p| p.action_id == "prune_buildkit_cache");
                 let mode = pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3012,10 +3061,11 @@ pub async fn evaluate_otto_steady_state(
                     && !state.kill_switch_active
                     && state.circuit_breaker_state != "TRIPPED"
                     && !cool
-                    && hourly_l2 < 3
+                    && (hourly_l2 + l2_queue.len() as i64) < 3
                 {
-                    l2_queue.push(("prune_buildkit_cache".into(), "buildkit".into(), params_str, tid.clone()));
-                } else if mode != AutonomyMode::Observe {
+                    let existing_pid = find_open_unexecuted_proposal_id("prune_buildkit_cache", "buildkit");
+                    l2_queue.push(("prune_buildkit_cache".into(), "buildkit".into(), params_str, tid.clone(), existing_pid));
+                } else if mode != AutonomyMode::Observe && !has_open_proposal("prune_buildkit_cache", "buildkit") {
                     let status = if mode == AutonomyMode::Shadow { "SHADOW_LOGGED" } else { "PENDING_APPROVAL" };
                     let pid = format!("prop-{}", Uuid::new_v4());
                     let _ = guard.insert_otto_proposal(&OttoProposalRow {
@@ -3070,7 +3120,7 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if needs_renew && !has_open_proposal("renew_ssl_cert", "pki") {
+            if needs_renew && !is_snoozed("renew_ssl_cert", "pki") {
                 let pol = policies.iter().find(|p| p.action_id == "renew_ssl_cert");
                 let mode = pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3091,8 +3141,9 @@ pub async fn evaluate_otto_steady_state(
                     && !cool
                     && (hourly_l2 + l2_queue.len() as i64) < 3
                 {
-                    l2_queue.push(("renew_ssl_cert".into(), "pki".into(), params_str, tid.clone()));
-                } else if mode != AutonomyMode::Observe {
+                    let existing_pid = find_open_unexecuted_proposal_id("renew_ssl_cert", "pki");
+                    l2_queue.push(("renew_ssl_cert".into(), "pki".into(), params_str, tid.clone(), existing_pid));
+                } else if mode != AutonomyMode::Observe && !has_open_proposal("renew_ssl_cert", "pki") {
                     let status = if mode == AutonomyMode::Shadow { "SHADOW_LOGGED" } else { "PENDING_APPROVAL" };
                     let pid = format!("prop-{}", Uuid::new_v4());
                     let _ = guard.insert_otto_proposal(&OttoProposalRow {
@@ -3141,6 +3192,7 @@ pub async fn evaluate_otto_steady_state(
                 None,
                 Some(&json!({ "unhealthyApps": names }).to_string()),
             );
+            step_idx += 1;
             if !has_open_proposal("restart_tier0_hard_down", "wsh") {
                 let pid = format!("prop-{}", Uuid::new_v4());
                 let _ = guard.insert_otto_proposal(&OttoProposalRow {
@@ -3181,42 +3233,98 @@ pub async fn evaluate_otto_steady_state(
                 "restart_container"
             };
             if let Some(container) = resolve_allowlisted_wsh_container(&unhealthy.app_slug) {
-                if !has_open_proposal(action_id, &unhealthy.app_slug) {
+                if !is_snoozed(action_id, &unhealthy.app_slug) {
                     let pol = policies.iter().find(|p| p.action_id == action_id);
                     let mode = pol
                         .and_then(|p| AutonomyMode::parse(&p.mode))
                         .unwrap_or(AutonomyMode::Shadow);
-                    let status = if mode == AutonomyMode::Shadow { "SHADOW_LOGGED" } else { "PENDING_APPROVAL" };
-                    let pid = format!("prop-{}", Uuid::new_v4());
-                    let _ = guard.insert_otto_proposal(&OttoProposalRow {
-                        id: pid.clone(),
-                        trace_run_id: Some(tid.clone()),
-                        domain: "HEAL".to_string(),
-                        classification: "RELIABILITY".to_string(),
-                        asset_slug: unhealthy.app_slug.clone(),
-                        asset_tier: tier.as_str().to_string(),
-                        action_id: action_id.to_string(),
-                        params_json: json!({ "containerName": container }).to_string(),
-                        title: format!("Steady-State Recovery: Restart '{}'", container),
-                        severity: if tier == AssetTier::Tier0Critical { "CRITICAL" } else { "HIGH" }.to_string(),
-                        confidence: 0.87,
-                        rca_summary: format!(
-                            "App '{}' reported unhealthy ({}). Parameterized restart via sre-agent-wsh forced-command key.",
-                            unhealthy.app_slug,
-                            unhealthy.detail.as_deref().unwrap_or("probe failed")
-                        ),
-                        evidence_json: json!([unhealthy.detail.as_deref().unwrap_or("unhealthy")]).to_string(),
-                        diff_preview: None,
-                        rollback_plan_json: None,
-                        blast_radius_flags_json: json!(if tier == AssetTier::Tier0Critical { vec!["TIER0_CRITICAL"] } else { vec!["REVERSIBLE_RESTART"] }).to_string(),
-                        status: status.to_string(),
-                        snoozed_until: None,
-                        created_at: now.to_rfc3339(),
-                        decided_at: None,
-                        executed_at: None,
-                        verification_result_json: None,
-                    });
-                    proposals_created.push(pid);
+                    let cool = is_cooldown_active(
+                        guard
+                            .last_executed_action_at(action_id, &unhealthy.app_slug)
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                        pol.map(|p| p.cooldown_secs).unwrap_or(900),
+                        now,
+                    );
+                    let decision = decide_non_window_steady_state_action(
+                        mode,
+                        state.kill_switch_active,
+                        state.circuit_breaker_state == "TRIPPED",
+                        cool,
+                        hourly_l2 + l2_queue.len() as i64,
+                    );
+                    let params_str = json!({ "containerName": container }).to_string();
+                    match decision {
+                        WshAutoDispatchDecision::SkipObserve
+                        | WshAutoDispatchDecision::DeferMaintenanceWindow => {}
+                        WshAutoDispatchDecision::AutoExecuteL2 => {
+                            let existing_pid = find_open_unexecuted_proposal_id(action_id, &unhealthy.app_slug);
+                            l2_queue.push((
+                                action_id.to_string(),
+                                unhealthy.app_slug.clone(),
+                                params_str,
+                                tid.clone(),
+                                existing_pid,
+                            ));
+                        }
+                        WshAutoDispatchDecision::DeferCooldownOrCap => {
+                            let _ = guard.append_otto_trace_step(
+                                &tid,
+                                step_idx,
+                                "STAGE0_GATE",
+                                &format!(
+                                    "Unhealthy container '{}' L2 restart deferred (cooldown or 3/hr L2 cap active)",
+                                    container
+                                ),
+                                "DEFERRED",
+                                0,
+                                None,
+                                Some(&json!({ "actionId": action_id, "cooldown": cool }).to_string()),
+                            );
+                            step_idx += 1;
+                        }
+                        WshAutoDispatchDecision::QueueShadow
+                        | WshAutoDispatchDecision::QueueL3Approval => {
+                            if !has_open_proposal(action_id, &unhealthy.app_slug) {
+                                let status = if decision == WshAutoDispatchDecision::QueueShadow {
+                                    "SHADOW_LOGGED"
+                                } else {
+                                    "PENDING_APPROVAL"
+                                };
+                                let pid = format!("prop-{}", Uuid::new_v4());
+                                let _ = guard.insert_otto_proposal(&OttoProposalRow {
+                                    id: pid.clone(),
+                                    trace_run_id: Some(tid.clone()),
+                                    domain: "HEAL".to_string(),
+                                    classification: "RELIABILITY".to_string(),
+                                    asset_slug: unhealthy.app_slug.clone(),
+                                    asset_tier: tier.as_str().to_string(),
+                                    action_id: action_id.to_string(),
+                                    params_json: params_str,
+                                    title: format!("Steady-State Recovery: Restart '{}'", container),
+                                    severity: if tier == AssetTier::Tier0Critical { "CRITICAL" } else { "HIGH" }.to_string(),
+                                    confidence: 0.87,
+                                    rca_summary: format!(
+                                        "App '{}' reported unhealthy ({}). Parameterized restart via sre-agent-wsh forced-command key.",
+                                        unhealthy.app_slug,
+                                        unhealthy.detail.as_deref().unwrap_or("probe failed")
+                                    ),
+                                    evidence_json: json!([unhealthy.detail.as_deref().unwrap_or("unhealthy")]).to_string(),
+                                    diff_preview: None,
+                                    rollback_plan_json: None,
+                                    blast_radius_flags_json: json!(if tier == AssetTier::Tier0Critical { vec!["TIER0_CRITICAL"] } else { vec!["REVERSIBLE_RESTART"] }).to_string(),
+                                    status: status.to_string(),
+                                    snoozed_until: None,
+                                    created_at: now.to_rfc3339(),
+                                    decided_at: None,
+                                    executed_at: None,
+                                    verification_result_json: None,
+                                });
+                                proposals_created.push(pid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3274,7 +3382,7 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if (apt_cnt > 0 || has_os_upd) && !has_open_proposal("wsh_apt_dist_upgrade", "wsh") {
+            if (apt_cnt > 0 || has_os_upd) && !is_snoozed("wsh_apt_dist_upgrade", "wsh") {
                 let wsh_pol = policies.iter().find(|p| p.action_id == "wsh_apt_dist_upgrade");
                 let wsh_mode = wsh_pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3297,7 +3405,16 @@ pub async fn evaluate_otto_steady_state(
                     "rebootRequired": reboot_req,
                     "packages": apt_items.iter().take(40).map(|i| i.package_name.clone()).collect::<Vec<_>>()
                 });
-                let l2_eligible = crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_ok();
+                let l2_eligible = if workstation_guardrails.wsh_escalate_high_risk_apt {
+                    crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_ok()
+                } else {
+                    true
+                };
+                let effective_update_cnt = if has_os_upd && !workstation_guardrails.wsh_escalate_high_risk_apt {
+                    apt_cnt.max(1)
+                } else {
+                    apt_cnt
+                };
                 let wsh_cool = is_cooldown_active(
                     guard
                         .last_executed_action_at("wsh_apt_dist_upgrade", "wsh")
@@ -3309,7 +3426,7 @@ pub async fn evaluate_otto_steady_state(
                 );
                 let decision = decide_wsh_apt_steady_state_action(
                     wsh_mode,
-                    apt_cnt,
+                    effective_update_cnt,
                     l2_eligible,
                     state.kill_switch_active,
                     state.circuit_breaker_state == "TRIPPED",
@@ -3320,19 +3437,21 @@ pub async fn evaluate_otto_steady_state(
                 match decision {
                     WshAutoDispatchDecision::SkipObserve => {}
                     WshAutoDispatchDecision::AutoExecuteL2 => {
+                        let existing_pid = find_open_unexecuted_proposal_id("wsh_apt_dist_upgrade", "wsh");
                         l2_queue.push((
                             "wsh_apt_dist_upgrade".into(),
                             "wsh".into(),
                             params_val.to_string(),
                             tid.clone(),
+                            existing_pid,
                         ));
                     }
                     WshAutoDispatchDecision::DeferMaintenanceWindow
                     | WshAutoDispatchDecision::DeferCooldownOrCap => {
                         let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
-                            "WSH routine/security APT L2 Auto upgrade deferred until WSH maintenance window"
+                            "WSH DietPi APT/OS L2 Auto upgrade deferred until WSH maintenance window"
                         } else {
-                            "WSH routine/security APT L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
+                            "WSH DietPi APT/OS L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
                         };
                         let _ = guard.append_otto_trace_step(
                             &tid,
@@ -3348,30 +3467,118 @@ pub async fn evaluate_otto_steady_state(
                     }
                     WshAutoDispatchDecision::QueueShadow
                     | WshAutoDispatchDecision::QueueL3Approval => {
-                        let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
-                            AutonomyMode::Shadow
-                        } else if wsh_mode == AutonomyMode::L2Auto {
-                            AutonomyMode::L2Auto
+                        if !has_open_proposal("wsh_apt_dist_upgrade", "wsh") {
+                            let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
+                                AutonomyMode::Shadow
+                            } else if wsh_mode == AutonomyMode::L2Auto {
+                                AutonomyMode::L2Auto
+                            } else {
+                                AutonomyMode::L3Approval
+                            };
+                            if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
+                                &wsh_items,
+                                effective_prop_mode,
+                                Some(tid.clone()),
+                                &now_iso,
+                            ) {
+                                let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                                let title_copy = prop.title.clone();
+                                let rca_copy = prop.rca_summary.clone();
+                                let pid = prop.id.clone();
+                                if guard.insert_otto_proposal(&prop).is_ok() {
+                                    proposals_created.push(pid);
+                                    if is_l3_pending {
+                                        wsh_l3_pushover_items.push(FormattedBulletItem {
+                                            label: title_copy,
+                                            detail: rca_copy,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4a. WSH Graceful Reboot (`wsh_reboot_host`) when /var/run/reboot-required is active and no APT/OS batch is pending
+            if reboot_req && apt_cnt == 0 && !has_os_upd && !is_snoozed("wsh_reboot_host", "wsh") {
+                let rb_pol = policies.iter().find(|p| p.action_id == "wsh_reboot_host");
+                let rb_mode = rb_pol
+                    .and_then(|p| AutonomyMode::parse(&p.mode))
+                    .unwrap_or(AutonomyMode::L3Approval);
+                let rb_cool = is_cooldown_active(
+                    guard
+                        .last_executed_action_at("wsh_reboot_host", "wsh")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    rb_pol.map(|p| p.cooldown_secs).unwrap_or(3600),
+                    now,
+                );
+                let decision = decide_cloudflared_steady_state_action(
+                    rb_mode,
+                    state.kill_switch_active,
+                    state.circuit_breaker_state == "TRIPPED",
+                    rb_cool,
+                    hourly_l2 + l2_queue.len() as i64,
+                    in_wsh_maint_window,
+                );
+                match decision {
+                    WshAutoDispatchDecision::SkipObserve => {}
+                    WshAutoDispatchDecision::AutoExecuteL2 => {
+                        let existing_pid = find_open_unexecuted_proposal_id("wsh_reboot_host", "wsh");
+                        l2_queue.push((
+                            "wsh_reboot_host".into(),
+                            "wsh".into(),
+                            json!({ "radarItemId": "infra:wsh_reboot", "rebootRequired": true }).to_string(),
+                            tid.clone(),
+                            existing_pid,
+                        ));
+                    }
+                    WshAutoDispatchDecision::DeferMaintenanceWindow
+                    | WshAutoDispatchDecision::DeferCooldownOrCap => {
+                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
+                            "WSH L2 Auto graceful reboot deferred until WSH maintenance window"
                         } else {
-                            AutonomyMode::L3Approval
+                            "WSH L2 Auto graceful reboot deferred (cooldown or 3/hr L2 cap active)"
                         };
-                        if let Some(prop) = crate::otto_upgrade::build_wsh_upgrade_proposal_row(
-                            &wsh_items,
-                            effective_prop_mode,
-                            Some(tid.clone()),
-                            &now_iso,
-                        ) {
-                            let is_l3_pending = prop.status == "PENDING_APPROVAL";
-                            let title_copy = prop.title.clone();
-                            let rca_copy = prop.rca_summary.clone();
-                            let pid = prop.id.clone();
-                            if guard.insert_otto_proposal(&prop).is_ok() {
-                                proposals_created.push(pid);
-                                if is_l3_pending {
-                                    wsh_l3_pushover_items.push(FormattedBulletItem {
-                                        label: title_copy,
-                                        detail: rca_copy,
-                                    });
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            defer_reason,
+                            "DEFERRED",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "wsh_reboot_host", "cooldown": rb_cool }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                    WshAutoDispatchDecision::QueueShadow
+                    | WshAutoDispatchDecision::QueueL3Approval => {
+                        if !has_open_proposal("wsh_reboot_host", "wsh") {
+                            let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
+                                AutonomyMode::Shadow
+                            } else {
+                                AutonomyMode::L3Approval
+                            };
+                            if let Some(prop) = crate::otto_upgrade::build_wsh_reboot_proposal_row(
+                                effective_prop_mode,
+                                Some(tid.clone()),
+                                &now_iso,
+                            ) {
+                                let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                                let title_copy = prop.title.clone();
+                                let rca_copy = prop.rca_summary.clone();
+                                let pid = prop.id.clone();
+                                if guard.insert_otto_proposal(&prop).is_ok() {
+                                    proposals_created.push(pid);
+                                    if is_l3_pending {
+                                        wsh_l3_pushover_items.push(FormattedBulletItem {
+                                            label: title_copy,
+                                            detail: rca_copy,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -3443,7 +3650,7 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if cf_update_avail && !has_open_proposal("upgrade_cloudflared_tunnel", "wsh") {
+            if cf_update_avail && !is_snoozed("upgrade_cloudflared_tunnel", "wsh") {
                 let cf_pol = policies.iter().find(|p| p.action_id == "upgrade_cloudflared_tunnel");
                 let cf_mode = cf_pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3475,11 +3682,13 @@ pub async fn evaluate_otto_steady_state(
                             "radarItemId": "infra:cloudflared:version"
                         })
                         .to_string();
+                        let existing_pid = find_open_unexecuted_proposal_id("upgrade_cloudflared_tunnel", "wsh");
                         l2_queue.push((
                             "upgrade_cloudflared_tunnel".into(),
                             "wsh".into(),
                             params_str,
                             tid.clone(),
+                            existing_pid,
                         ));
                     }
                     WshAutoDispatchDecision::DeferMaintenanceWindow
@@ -3503,29 +3712,31 @@ pub async fn evaluate_otto_steady_state(
                     }
                     WshAutoDispatchDecision::QueueShadow
                     | WshAutoDispatchDecision::QueueL3Approval => {
-                        let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
-                            AutonomyMode::Shadow
-                        } else {
-                            AutonomyMode::L3Approval
-                        };
-                        if let Some(prop) = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
-                            input.cloudflared_running_version.as_deref(),
-                            input.cloudflared_latest_version.as_deref(),
-                            effective_prop_mode,
-                            Some(tid.clone()),
-                            &now_iso,
-                        ) {
-                            let is_l3_pending = prop.status == "PENDING_APPROVAL";
-                            let title_copy = prop.title.clone();
-                            let rca_copy = prop.rca_summary.clone();
-                            let pid = prop.id.clone();
-                            if guard.insert_otto_proposal(&prop).is_ok() {
-                                proposals_created.push(pid);
-                                if is_l3_pending {
-                                    wsh_l3_pushover_items.push(FormattedBulletItem {
-                                        label: title_copy,
-                                        detail: rca_copy,
-                                    });
+                        if !has_open_proposal("upgrade_cloudflared_tunnel", "wsh") {
+                            let effective_prop_mode = if decision == WshAutoDispatchDecision::QueueShadow {
+                                AutonomyMode::Shadow
+                            } else {
+                                AutonomyMode::L3Approval
+                            };
+                            if let Some(prop) = crate::otto_upgrade::build_cloudflared_upgrade_proposal_row(
+                                input.cloudflared_running_version.as_deref(),
+                                input.cloudflared_latest_version.as_deref(),
+                                effective_prop_mode,
+                                Some(tid.clone()),
+                                &now_iso,
+                            ) {
+                                let is_l3_pending = prop.status == "PENDING_APPROVAL";
+                                let title_copy = prop.title.clone();
+                                let rca_copy = prop.rca_summary.clone();
+                                let pid = prop.id.clone();
+                                if guard.insert_otto_proposal(&prop).is_ok() {
+                                    proposals_created.push(pid);
+                                    if is_l3_pending {
+                                        wsh_l3_pushover_items.push(FormattedBulletItem {
+                                            label: title_copy,
+                                            detail: rca_copy,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -3534,12 +3745,11 @@ pub async fn evaluate_otto_steady_state(
             }
         }
 
-        // 5. Shadow Burn-In Evaluation for Directly-Owned Stageable Upgrade Radar Patches (Zero live-repo mutation)
+        // 5. Directly-Owned Stageable Upgrade Radar Patches (Shadow / L3 / L2 Auto)
         {
             let _ = guard.supersede_stale_worktree_shadow_proposals();
-            let stage_mode = policies
-                .iter()
-                .find(|p| p.action_id == "stage_worktree_patch")
+            let stage_pol = policies.iter().find(|p| p.action_id == "stage_worktree_patch");
+            let stage_mode = stage_pol
                 .and_then(|p| AutonomyMode::parse(&p.mode))
                 .unwrap_or(AutonomyMode::Shadow);
             let open_radar = guard.list_otto_upgrade_radar_items(200).unwrap_or_default();
@@ -3579,19 +3789,17 @@ pub async fn evaluate_otto_steady_state(
                     .to_string(),
                 ),
             );
-            let _ = step_idx;
+            step_idx += 1;
 
-            if stage_mode == AutonomyMode::Shadow && !stageable_open.is_empty() {
+            if !stageable_open.is_empty() {
                 let mut grouped: std::collections::BTreeMap<String, Vec<crate::otto_db::OttoUpgradeRadarItemRow>> =
                     std::collections::BTreeMap::new();
                 for item in stageable_open {
                     grouped.entry(item.asset_slug.clone()).or_default().push(item);
                 }
+
+                let mut l2_staged_one = false;
                 for (slug, mut rows) in grouped {
-                    if has_open_proposal("stage_worktree_patch", &slug) {
-                        continue;
-                    }
-                    // Prioritize direct prod CVEs -> direct prod patches -> direct dev patches
                     rows.sort_by_key(|r| {
                         let own_rank = if ownership_of(&r.evidence_json) == "direct_prod" {
                             0
@@ -3608,6 +3816,56 @@ pub async fn evaluate_otto_steady_state(
                         (own_rank, cat_rank, sev_rank, r.package_name.clone())
                     });
                     let first = &rows[0];
+                    let stage_cool = is_cooldown_active(
+                        guard
+                            .last_executed_action_at("stage_worktree_patch", &slug)
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                        stage_pol.map(|p| p.cooldown_secs).unwrap_or(1800),
+                        now,
+                    );
+                    let decision = decide_non_window_steady_state_action(
+                        stage_mode,
+                        state.kill_switch_active,
+                        state.circuit_breaker_state == "TRIPPED",
+                        stage_cool,
+                        hourly_l2 + l2_queue.len() as i64,
+                    );
+
+                    if decision == WshAutoDispatchDecision::AutoExecuteL2 {
+                        if !l2_staged_one && !is_snoozed("stage_worktree_patch", &slug) {
+                            l2_staged_one = true;
+                            let params_str = json!({
+                                "appSlug": slug,
+                                "radarItemId": first.id,
+                                "packageName": first.package_name,
+                                "currentVersion": first.current_version,
+                                "targetVersion": first.target_version,
+                                "skipVerifyLocal": false
+                            })
+                            .to_string();
+                            let existing_pid = find_open_unexecuted_proposal_id("stage_worktree_patch", &slug);
+                            l2_queue.push((
+                                "stage_worktree_patch".into(),
+                                slug.clone(),
+                                params_str,
+                                tid.clone(),
+                                existing_pid,
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if !matches!(
+                        decision,
+                        WshAutoDispatchDecision::QueueShadow | WshAutoDispatchDecision::QueueL3Approval
+                    ) || has_open_proposal("stage_worktree_patch", &slug)
+                    {
+                        continue;
+                    }
+
+                    let is_shadow = decision == WshAutoDispatchDecision::QueueShadow;
                     let direct_prod_count = rows
                         .iter()
                         .filter(|r| ownership_of(&r.evidence_json) == "direct_prod")
@@ -3653,14 +3911,16 @@ pub async fn evaluate_otto_steady_state(
                         })
                         .to_string(),
                         title: format!(
-                            "[Shadow Burn-In] Would Stage Direct Patch for {} ({})",
+                            "{}Stage Direct Patch for {} ({})",
+                            if is_shadow { "[Shadow Burn-In] Would " } else { "" },
                             first.asset_name,
                             first.package_name
                         ),
                         severity: first.severity.clone(),
                         confidence: 0.92,
                         rca_summary: format!(
-                            "Shadow Burn-In: Otto detected {} directly owned package.json update(s) for {} ({} prod, {} dev: {}) and would verify inside an isolated %LOCALAPPDATA% Git worktree (--ignore-scripts, tsc, vitest, -VerifyLocal) if promoted out of Shadow mode.",
+                            "{}: Otto detected {} directly owned package.json update(s) for {} ({} prod, {} dev: {}).",
+                            if is_shadow { "Shadow Burn-In" } else { "L3 Approval" },
                             rows.len(),
                             first.asset_name,
                             direct_prod_count,
@@ -3675,8 +3935,13 @@ pub async fn evaluate_otto_steady_state(
                         .to_string(),
                         diff_preview: Some(pkg_list.iter().map(|p| format!("+ {}", p)).collect::<Vec<_>>().join("\n")),
                         rollback_plan_json: Some(json!({ "note": "Isolated worktree staging never mutates live repository." }).to_string()),
-                        blast_radius_flags_json: json!(["SHADOW_BURN_IN", "DIRECT_PACKAGE_JSON", "ISOLATED_WORKTREE_ONLY"]).to_string(),
-                        status: "SHADOW_LOGGED".to_string(),
+                        blast_radius_flags_json: json!([
+                            if is_shadow { "SHADOW_BURN_IN" } else { "L3_APPROVAL" },
+                            "DIRECT_PACKAGE_JSON",
+                            "ISOLATED_WORKTREE_ONLY"
+                        ])
+                        .to_string(),
+                        status: if is_shadow { "SHADOW_LOGGED" } else { "PENDING_APPROVAL" }.to_string(),
                         snoozed_until: None,
                         created_at: now_iso.clone(),
                         decided_at: None,
@@ -3684,6 +3949,57 @@ pub async fn evaluate_otto_steady_state(
                         verification_result_json: None,
                     });
                     proposals_created.push(pid);
+                }
+            }
+        }
+
+        // 5b. Autonomous Verified Patch Rollout (`deploy_verified_patch` when configured to L2_AUTO)
+        {
+            let deploy_pol = policies.iter().find(|p| p.action_id == "deploy_verified_patch");
+            let deploy_mode = deploy_pol
+                .and_then(|p| AutonomyMode::parse(&p.mode))
+                .unwrap_or(AutonomyMode::L3Approval);
+            let deploy_cooldown_secs = deploy_pol.map(|p| p.cooldown_secs).unwrap_or(600);
+            if deploy_mode == AutonomyMode::L2Auto
+                && !state.kill_switch_active
+                && state.circuit_breaker_state != "TRIPPED"
+                && (hourly_l2 + l2_queue.len() as i64) < 3
+            {
+                if let Some(verified_prop) = existing_open.iter().find(|p| {
+                    p.action_id == "deploy_verified_patch"
+                        && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
+                        && !is_snoozed("deploy_verified_patch", &p.asset_slug)
+                        && !is_cooldown_active(
+                            guard
+                                .last_executed_action_at("deploy_verified_patch", &p.asset_slug)
+                                .ok()
+                                .flatten()
+                                .as_deref(),
+                            deploy_cooldown_secs,
+                            now,
+                        )
+                }) {
+                    evaluated_checks += 1;
+                    let _ = guard.append_otto_trace_step(
+                        &tid,
+                        step_idx,
+                        "STAGE0_GATE",
+                        &format!(
+                            "Queued verified patch '{}' for autonomous L2 rollout on '{}'",
+                            verified_prop.title, verified_prop.asset_slug
+                        ),
+                        "OK",
+                        0,
+                        None,
+                        Some(&json!({ "proposalId": verified_prop.id, "assetSlug": verified_prop.asset_slug }).to_string()),
+                    );
+                    l2_queue.push((
+                        "deploy_verified_patch".into(),
+                        verified_prop.asset_slug.clone(),
+                        verified_prop.params_json.clone(),
+                        tid.clone(),
+                        Some(verified_prop.id.clone()),
+                    ));
                 }
             }
         }
@@ -3743,7 +4059,8 @@ pub async fn evaluate_otto_steady_state(
         );
     }
 
-    for (action_id, slug, params_json, tid) in l2_queue {
+    let mut any_wsh_exec_succeeded = false;
+    for (action_id, slug, params_json, tid, existing_proposal_id) in l2_queue {
         let db_arc = Arc::clone(db.inner());
         let rt_arc = Arc::clone(runtime.inner());
         let jm_arc = Arc::clone(job_manager.inner());
@@ -3756,15 +4073,29 @@ pub async fn evaluate_otto_steady_state(
             &slug,
             &params_json,
             Some("RELIABILITY"),
-            None,
+            existing_proposal_id.as_deref(),
             Some(&tid),
             false,
             None,
         )
         .await
         {
+            if out.success
+                && matches!(
+                    action_id.as_str(),
+                    "wsh_apt_dist_upgrade" | "wsh_reboot_host" | "upgrade_cloudflared_tunnel"
+                )
+            {
+                any_wsh_exec_succeeded = true;
+            }
             actions_executed.push(format!("{}: {}", action_id, out.final_status));
         }
+    }
+    if any_wsh_exec_succeeded {
+        let _ = app.emit(
+            "sre://agent-upgrade-radar-updated",
+            json!({ "assetSlug": "wsh", "autoExecuted": true }),
+        );
     }
 
     Ok(OttoSteadyStateResult {
@@ -3821,6 +4152,7 @@ pub fn queue_otto_manual_proposal(
         protected_ips: vec![],
         protected_asns: vec![],
         proposed_semver_bump: None,
+        wsh_escalate_high_risk_apt: false,
     });
 
     if matches!(
@@ -4383,6 +4715,7 @@ pub fn stage_otto_waf_defense_proposal(
         protected_ips,
         protected_asns,
         proposed_semver_bump: None,
+        wsh_escalate_high_risk_apt: false,
     });
 
     if matches!(
@@ -4992,6 +5325,11 @@ pub async fn run_otto_fast_edge_sweep(
         .find(|p| p.action_id == "apply_cf_temp_challenge")
         .and_then(|p| AutonomyMode::parse(&p.mode))
         .unwrap_or(AutonomyMode::Shadow);
+    let perm_waf_mode = policies
+        .iter()
+        .find(|p| p.action_id == "apply_cf_permanent_waf")
+        .and_then(|p| AutonomyMode::parse(&p.mode))
+        .unwrap_or(AutonomyMode::L3Approval);
 
     for (idx, (actor, mat_score)) in material_candidates.iter().take(3).enumerate() {
         let step_base = (idx as i64) * 3 + 1;
@@ -5068,7 +5406,7 @@ pub async fn run_otto_fast_edge_sweep(
         };
 
         let effective_policy_mode = if raw_plan.recommended_action.eq_ignore_ascii_case("block") {
-            AutonomyMode::L3Approval
+            perm_waf_mode
         } else {
             temp_challenge_mode
         };
@@ -5163,9 +5501,12 @@ pub async fn run_otto_fast_edge_sweep(
                 }
                 proposals_staged += 1;
 
-                // Post-Shadow L2 Auto execution ONLY for temporary 60m Managed Challenge when graduated
+                // Post-Shadow L2 Auto execution when configured for either temporary challenge or permanent WAF
                 if verified.policy_decision.verdict == PolicyVerdict::AllowL2Auto
-                    && verified.action_id == "apply_cf_temp_challenge"
+                    && matches!(
+                        verified.action_id.as_str(),
+                        "apply_cf_temp_challenge" | "apply_cf_permanent_waf"
+                    )
                 {
                     let _ = execute_compiled_otto_action(
                         &app,
@@ -5179,7 +5520,7 @@ pub async fn run_otto_fast_edge_sweep(
                         Some(&prop.id),
                         Some(&trace_run_id),
                         false,
-                        Some("Autonomous L2 60m Managed Challenge on confirmed MATERIAL_THREAT"),
+                        Some("Autonomous L2 Cloudflare WAF mitigation on confirmed MATERIAL_THREAT"),
                     )
                     .await;
                 }
@@ -6163,7 +6504,37 @@ pub async fn cue_otto_upgrade_radar_item(
                 }
             }
             "WSH_REBOOT_REQUIRED" => {
-                return Err("Host reboot requires explicit confirmation from DietPi Host & Crons (never auto-executed from Upgrade Radar).".to_string());
+                if let Some(existing) = find_open("wsh_reboot_host", "wsh") {
+                    existing
+                } else {
+                    let trace_id = guard
+                        .create_otto_trace_run("MANUAL", "UPGRADE", Some("wsh"), None, None)
+                        .ok();
+                    let created = crate::otto_upgrade::build_wsh_reboot_proposal_row(
+                        AutonomyMode::L3Approval,
+                        trace_id.clone(),
+                        &now_iso,
+                    )
+                    .ok_or_else(|| "Could not construct WSH reboot proposal".to_string())?;
+                    guard
+                        .insert_otto_proposal(&created)
+                        .map_err(|e| format!("Failed staging WSH reboot proposal: {}", e))?;
+                    if let Some(ref tid) = trace_id {
+                        let _ = guard.complete_otto_trace_run(
+                            tid,
+                            "COMPLETED",
+                            None,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            "Cued WSH DietPi graceful reboot from Upgrade Radar",
+                            None,
+                        );
+                    }
+                    created
+                }
             }
             _ => {
                 return Err(format!(
@@ -6442,9 +6813,49 @@ mod tests {
     fn system_prompt_and_catalog_include_upgrade_cloudflared_tunnel() {
         let prompt = otto_system_prompt();
         assert!(prompt.contains("upgrade_cloudflared_tunnel"));
+        assert!(prompt.contains("wsh_reboot_host"));
         assert!(compiled_action_catalog()
             .iter()
             .any(|c| c.action_id == "upgrade_cloudflared_tunnel"));
+        assert!(compiled_action_catalog()
+            .iter()
+            .any(|c| c.action_id == "wsh_reboot_host"));
+    }
+
+    #[test]
+    fn non_window_steady_state_dispatch_supports_full_l2_autonomy_with_safety_guards() {
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::Observe, false, false, false, 0),
+            WshAutoDispatchDecision::SkipObserve
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::Shadow, false, false, false, 0),
+            WshAutoDispatchDecision::QueueShadow
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L3Approval, false, false, false, 0),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L2Auto, false, false, false, 0),
+            WshAutoDispatchDecision::AutoExecuteL2
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L2Auto, true, false, false, 0),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L2Auto, false, true, false, 0),
+            WshAutoDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L2Auto, false, false, true, 0),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
+        assert_eq!(
+            decide_non_window_steady_state_action(AutonomyMode::L2Auto, false, false, false, 3),
+            WshAutoDispatchDecision::DeferCooldownOrCap
+        );
     }
 
     #[test]
