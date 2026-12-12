@@ -88,6 +88,7 @@ import {
   CfWafRuleDto,
   CloudflareWafSnapshotDto,
   QuarantinedAccessEmailRow,
+  OttoAutonomousOverviewDto,
   OttoContextSeed,
   OttoDefenseOverviewDto,
   OttoL4Invariant,
@@ -301,6 +302,9 @@ export const App: React.FC = () => {
   const [ottoSoaks, setOttoSoaks] = useState<OttoSoakSessionRow[]>([]);
   const [ottoDefenseOverview, setOttoDefenseOverview] = useState<OttoDefenseOverviewDto | null>(null);
   const [isLoadingOttoDefense, setIsLoadingOttoDefense] = useState<boolean>(false);
+  const [ottoAutonomousOverview, setOttoAutonomousOverview] =
+    useState<OttoAutonomousOverviewDto | null>(null);
+  const [isLoadingOttoAutonomous, setIsLoadingOttoAutonomous] = useState<boolean>(false);
   const [confirmGlobalCueProposal, setConfirmGlobalCueProposal] = useState<OttoProposalRow | null>(null);
   const [confirmGlobalCueWshUpgrade, setConfirmGlobalCueWshUpgrade] = useState<boolean>(false);
   const [isGlobalCueExecuting, setIsGlobalCueExecuting] = useState<boolean>(false);
@@ -1608,9 +1612,32 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshOttoAutonomous = useCallback(async () => {
+    setIsLoadingOttoAutonomous(true);
+    try {
+      const dto = await invoke<OttoAutonomousOverviewDto>('get_otto_autonomous_actions', {
+        limit: 100,
+      });
+      setOttoAutonomousOverview(dto ?? null);
+    } catch (err) {
+      console.warn('[PanoramaSRE] Failed to hydrate Otto autonomous actions:', err);
+    } finally {
+      setIsLoadingOttoAutonomous(false);
+    }
+  }, []);
+
   const refreshOttoState = useCallback(async () => {
     try {
-      const [statusDto, policiesList, invariantsList, tracesList, proposalsList, soaksList, defenseDto] =
+      const [
+        statusDto,
+        policiesList,
+        invariantsList,
+        tracesList,
+        proposalsList,
+        soaksList,
+        defenseDto,
+        autonomousDto,
+      ] =
         await Promise.all([
           invoke<OttoStatusDto>('get_otto_status'),
           invoke<OttoPolicyRow[]>('get_otto_policies'),
@@ -1619,6 +1646,9 @@ export const App: React.FC = () => {
           invoke<OttoProposalRow[]>('get_otto_proposals', { limit: 80 }),
           invoke<OttoSoakSessionRow[]>('get_otto_soak_sessions', { limit: 25 }),
           invoke<OttoDefenseOverviewDto>('get_otto_defense_overview').catch(() => null),
+          invoke<OttoAutonomousOverviewDto>('get_otto_autonomous_actions', { limit: 100 }).catch(
+            () => null
+          ),
         ]);
       setOttoStatus(statusDto);
       setOttoPolicies(Array.isArray(policiesList) ? policiesList : []);
@@ -1627,6 +1657,7 @@ export const App: React.FC = () => {
       setOttoProposals(Array.isArray(proposalsList) ? proposalsList : []);
       setOttoSoaks(Array.isArray(soaksList) ? soaksList : []);
       if (defenseDto) setOttoDefenseOverview(defenseDto);
+      if (autonomousDto) setOttoAutonomousOverview(autonomousDto);
     } catch (err) {
       console.warn('[PanoramaSRE] Failed to hydrate Otto state:', err);
     }
@@ -5370,6 +5401,9 @@ export const App: React.FC = () => {
               defenseOverview={ottoDefenseOverview}
               isLoadingDefense={isLoadingOttoDefense}
               onRefreshDefense={refreshOttoDefense}
+              autonomousOverview={ottoAutonomousOverview}
+              isLoadingAutonomous={isLoadingOttoAutonomous}
+              onRefreshAutonomous={refreshOttoAutonomous}
               initialSubView={ottoNav.tab}
               initialSubViewNonce={ottoNav.nonce}
               pendingContextSeed={ottoPendingSeed.seed}

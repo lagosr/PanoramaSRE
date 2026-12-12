@@ -835,7 +835,9 @@ pub fn compute_7d_window(
             }
         }
 
-        let is_expected_schedule_passed = day_offset > 0 || now_local.hour() >= 2;
+        // 20-minute grace window after 02:00 AM so laptop wake / backup startup doesn't trigger false missed-run alerts
+        let is_expected_schedule_passed =
+            day_offset > 0 || now_local.hour() > 2 || (now_local.hour() == 2 && now_local.minute() >= 20);
 
         let day_status = match latest_for_day {
             Some((_, _, _, true)) => "Success".to_string(),

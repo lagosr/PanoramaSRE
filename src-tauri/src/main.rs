@@ -1431,6 +1431,9 @@ mod tests {
                 zone_name: Some("Kids isolation".into()),
                 oui_vendor: Some("Unknown".into()),
                 client_type: Some("WIRED".into()),
+                uplink_device_id: None,
+                uplink_device_name: None,
+                connected_at: None,
             }],
             policies: vec![],
             networks: vec![],
@@ -2201,6 +2204,9 @@ mod tests {
                     zone_name: Some("Kids isolation".into()),
                     oui_vendor: None,
                     client_type: Some("WIRELESS".into()),
+                    uplink_device_id: None,
+                    uplink_device_name: None,
+                    connected_at: None,
                 },
                 UnifiClientDto {
                     id: "priv-1".into(),
@@ -2213,6 +2219,9 @@ mod tests {
                     zone_name: Some("Adult".into()),
                     oui_vendor: Some("Realtek".into()),
                     client_type: Some("WIRED".into()),
+                    uplink_device_id: None,
+                    uplink_device_name: None,
+                    connected_at: None,
                 },
             ],
             policies: vec![],
@@ -7108,5 +7117,516 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("-4")
         );
+    }
+
+    #[test]
+    fn test_ephemeral_ip_less_vlan_less_unifi_client_is_class_b_medium_and_reconciles() {
+        use panorama_sre_lib::commands::threat_intel_ops::reconcile_ephemeral_unifi_clients_after_repoll;
+        use panorama_sre_lib::otto_defense::is_hard_invariant_rule;
+
+        let now_iso = "2026-12-12T02:36:31Z";
+        let prior_lan = vec![LanClientBaselineRow {
+            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            ip_address: Some("10.10.1.10".into()),
+            hostname: Some("Trusted".into()),
+            network_vlan: Some("Default".into()),
+            oui_vendor: Some("Apple".into()),
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            is_trusted: true,
+            label: "Trusted".into(),
+        }];
+
+        let ghost_mac = "10:63:B9:FE:00:6B";
+        let unifi_initial = UnifiSecuritySnapshot {
+            base_url: "https://ui.panoramadr.com".into(),
+            app_version: "11.0.104".into(),
+            captured_at: now_iso.into(),
+            sites: vec![],
+            devices: vec![],
+            clients: vec![UnifiClientDto {
+                id: "ghost-1".into(),
+                mac_address: ghost_mac.into(),
+                ip_address: None,
+                name: Some("10:63:b9:fe:00:6b".into()),
+                hostname: None,
+                network_name: None,
+                vlan_id: None,
+                zone_name: None,
+                oui_vendor: None,
+                client_type: Some("WIRED".into()),
+                uplink_device_id: Some("sw-1".into()),
+                uplink_device_name: Some("Core Switch".into()),
+                connected_at: None,
+            }],
+            policies: vec![],
+            networks: vec![],
+            zones: vec![],
+        };
+
+        let mut triage_vanish = evaluate_stage0_triage(
+            "run-ghost-1",
+            now_iso,
+            None,
+            Some(&unifi_initial),
+            None,
+            &[],
+            &prior_lan,
+            &[],
+        );
+
+        let f_ghost = triage_vanish
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "UNIFI_ROGUE_LAN_CLIENT")
+            .expect("ghost mac finding");
+        assert_eq!(f_ghost.severity, "MEDIUM");
+        assert!(!is_hard_invariant_rule(&f_ghost.rule_id, &f_ghost.severity));
+        assert!(!triage_vanish.has_hard_invariant);
+        assert!(f_ghost.evidence_json.contains("\"ephemeralUnassigned\":true"));
+
+        // Case A: Ghost MAC vanished on re-poll with 0 CEF/SSH/Auth correlation -> suppressed to LOW
+        let recs_vanish = reconcile_ephemeral_unifi_clients_after_repoll(
+            &mut triage_vanish,
+            &[],
+            None,
+            now_iso,
+        );
+        assert_eq!(recs_vanish.len(), 1);
+        assert_eq!(recs_vanish[0].decision, "SUPPRESSED_BENIGN");
+        assert_eq!(triage_vanish.overall_severity, "LOW");
+        assert!(!triage_vanish.hard_hit);
+        assert!(!triage_vanish.has_hard_invariant);
+        let f_after = triage_vanish
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "UNIFI_ROGUE_LAN_CLIENT")
+            .unwrap();
+        assert_eq!(f_after.disposition, "OTTO_TRIAGED_SUPPRESSED");
+        assert_eq!(f_after.severity, "LOW");
+
+        // Case B: Ghost MAC obtained a privileged LAN IP on re-poll -> promoted to Class A HIGH
+        let mut triage_priv = evaluate_stage0_triage(
+            "run-ghost-2",
+            now_iso,
+            None,
+            Some(&unifi_initial),
+            None,
+            &[],
+            &prior_lan,
+            &[],
+        );
+        let repoll_priv = vec![UnifiClientDto {
+            id: "ghost-1".into(),
+            mac_address: ghost_mac.into(),
+            ip_address: Some("172.25.25.99".into()),
+            name: Some("rogue-pc".into()),
+            hostname: Some("rogue-pc".into()),
+            network_name: Some("Default (VLAN 1)".into()),
+            vlan_id: Some(1),
+            zone_name: Some("Internal".into()),
+            oui_vendor: None,
+            client_type: Some("WIRED".into()),
+            uplink_device_id: None,
+            uplink_device_name: None,
+            connected_at: None,
+        }];
+        let recs_priv = reconcile_ephemeral_unifi_clients_after_repoll(
+            &mut triage_priv,
+            &repoll_priv,
+            None,
+            now_iso,
+        );
+        assert_eq!(recs_priv.len(), 1);
+        assert_eq!(recs_priv[0].decision, "PROMOTED_CONFIRMED");
+        assert_eq!(triage_priv.overall_severity, "HIGH");
+        assert!(triage_priv.hard_hit);
+        assert!(triage_priv.has_hard_invariant);
+        assert!(triage_priv.suspect_macs.contains(&ghost_mac.to_string()));
+
+        // Case C: Ghost MAC obtained an isolated Guest VLAN IP on re-poll -> suppressed to LOW
+        let mut triage_guest = evaluate_stage0_triage(
+            "run-ghost-3",
+            now_iso,
+            None,
+            Some(&unifi_initial),
+            None,
+            &[],
+            &prior_lan,
+            &[],
+        );
+        let repoll_guest = vec![UnifiClientDto {
+            id: "ghost-1".into(),
+            mac_address: ghost_mac.into(),
+            ip_address: Some("10.10.50.88".into()),
+            name: None,
+            hostname: None,
+            network_name: Some("Guest (VLAN 50)".into()),
+            vlan_id: Some(50),
+            zone_name: Some("Guest".into()),
+            oui_vendor: None,
+            client_type: Some("WIRED".into()),
+            uplink_device_id: None,
+            uplink_device_name: None,
+            connected_at: None,
+        }];
+        let recs_guest = reconcile_ephemeral_unifi_clients_after_repoll(
+            &mut triage_guest,
+            &repoll_guest,
+            None,
+            now_iso,
+        );
+        assert_eq!(recs_guest[0].decision, "SUPPRESSED_BENIGN");
+        assert_eq!(triage_guest.overall_severity, "LOW");
+        assert!(!triage_guest.hard_hit);
+    }
+
+    #[test]
+    fn test_parse_unifi_clients_extracts_uplink_and_connected_at_and_enriches() {
+        use panorama_sre_lib::commands::unifi_ops::{
+            enrich_unifi_client_uplinks, parse_unifi_clients_json, UnifiDeviceDto,
+        };
+
+        let raw = serde_json::json!({
+            "data": [
+                {
+                    "id": "cli-1",
+                    "macAddress": "10:63:b9:fe:00:6b",
+                    "type": "WIRED",
+                    "uplinkDeviceId": "dev-sw-1",
+                    "connectedAt": "2026-12-12T02:35:10Z"
+                },
+                {
+                    "id": "cli-2",
+                    "macAddress": "aa:bb:cc:dd:ee:ff",
+                    "ipAddress": "10.10.20.15",
+                    "type": "WIRELESS",
+                    "uplink": {
+                        "deviceId": "dev-ap-1",
+                        "networkName": "Untrusted"
+                    },
+                    "assocTime": "2026-12-12T01:00:00Z"
+                }
+            ]
+        });
+
+        let mut clients = parse_unifi_clients_json(&raw);
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].uplink_device_id.as_deref(), Some("dev-sw-1"));
+        assert_eq!(clients[0].connected_at.as_deref(), Some("2026-12-12T02:35:10Z"));
+        assert_eq!(clients[1].uplink_device_id.as_deref(), Some("dev-ap-1"));
+        assert_eq!(clients[1].connected_at.as_deref(), Some("2026-12-12T01:00:00Z"));
+
+        let devices = vec![
+            UnifiDeviceDto {
+                id: "dev-sw-1".into(),
+                name: "Core Switch 24".into(),
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: Some("172.25.25.2".into()),
+                model: Some("USW-Pro-24".into()),
+                state: "ONLINE".into(),
+                firmware_version: None,
+            },
+            UnifiDeviceDto {
+                id: "dev-ap-1".into(),
+                name: "Office AP".into(),
+                mac_address: "00:11:22:33:44:66".into(),
+                ip_address: Some("172.25.25.3".into()),
+                model: Some("U6-Pro".into()),
+                state: "ONLINE".into(),
+                firmware_version: None,
+            },
+        ];
+
+        enrich_unifi_client_uplinks(&devices, &mut clients);
+        assert_eq!(clients[0].uplink_device_name.as_deref(), Some("Core Switch 24"));
+        assert_eq!(clients[1].uplink_device_name.as_deref(), Some("Office AP"));
+    }
+
+    #[test]
+    fn test_get_otto_autonomous_overview_aggregation() {
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        db.append_otto_audit(
+            "UPGRADE_RADAR_SCAN",
+            Some("stage_worktree_patch"),
+            Some("fleet"),
+            "OK",
+            "Upgrade Radar scanned 9 apps",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "POLICY_CHANGE",
+            Some("wsh_reboot_host"),
+            Some("wsh"),
+            "L2_AUTO",
+            "Mode switched",
+            None,
+        )
+        .unwrap();
+
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_unifi_ghost_mac"),
+            Some("10:63:B9:FE:00:6B"),
+            "SUPPRESSED_BENIGN",
+            "IP-less MAC vanished on 10s re-poll",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_appliance_reprobe"),
+            Some("appliance:genmon"),
+            "SUPPRESSED_BENIGN",
+            "Genmon responded ONLINE on 4s re-probe",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_collector_retry"),
+            Some("unifi"),
+            "RECOVERED_ON_RETRY",
+            "UniFi collector succeeded on auto-retry",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_unifi_ghost_mac"),
+            Some("DE:AD:BE:EF:00:99"),
+            "PROMOTED_CONFIRMED",
+            "MAC obtained privileged IP 172.25.25.99",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("wsh_apt_dist_upgrade"),
+            Some("wsh"),
+            "EXECUTED_L2",
+            r#"{"exitCode":0,"rebootRequired":false,"verified":true}"#,
+            Some("trace-1"),
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "SOAK_VERIFIED",
+            Some("rollback_n3_db_safe"),
+            Some("spendy"),
+            "HEALTHY_VERIFIED",
+            "Release passed 15m soak",
+            Some("trace-2"),
+        )
+        .unwrap();
+
+        let overview = db
+            .get_otto_autonomous_overview(50, None)
+            .expect("query autonomous overview");
+
+        assert_eq!(overview.summary.total_autonomous_count, 6);
+        assert_eq!(overview.summary.suppressed_alerts_count, 3);
+        assert_eq!(overview.summary.suppressed_alerts_24h, 3);
+        assert_eq!(overview.summary.suppressed_alerts_7d, 3);
+        assert_eq!(overview.summary.l2_self_heals_count, 1);
+        assert_eq!(overview.summary.soaks_verified_count, 1);
+        assert_eq!(overview.summary.collector_recoveries_count, 1);
+        assert_eq!(overview.summary.promoted_confirmed_count, 1);
+        assert_eq!(overview.items.len(), 6);
+        assert!(overview.items.iter().any(|i| i.category == "PRE_ELEVATION_TRIAGE" && i.prevented_alert));
+        assert!(overview.items.iter().any(|i| i.category == "L2_SELF_HEAL"));
+        assert!(overview.items.iter().any(|i| i.category == "SOAK_GUARD"));
+
+        let flow_ghost = overview
+            .by_flow_counts
+            .iter()
+            .find(|f| f.flow_id == "triage_unifi_ghost_mac")
+            .expect("ghost mac flow count");
+        assert_eq!(flow_ghost.total_count, 2);
+        assert_eq!(flow_ghost.prevented_count, 1);
+
+        let triage_only = db
+            .get_otto_autonomous_overview(50, Some("PRE_ELEVATION_TRIAGE"))
+            .expect("filtered overview");
+        assert_eq!(triage_only.items.len(), 4);
+        assert!(triage_only.items.iter().all(|i| i.category == "PRE_ELEVATION_TRIAGE"));
+    }
+
+    #[test]
+    fn test_slice2_backup_grace_window_and_missed_backup_debounce() {
+        use chrono::TimeZone;
+        use panorama_sre_lib::commands::ledger::compute_7d_window;
+        use panorama_sre_lib::commands::monitor::{TrustedNetworkState, TrustedNetworkVerdict};
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, BackupObservationDto, PushoverPreferences,
+            SyncAlertEvaluationInput,
+        };
+
+        // 1. 20-minute scheduled backup grace window at 02:05 vs 02:25 local (all 6 prior days succeeded)
+        let records = vec![
+            serde_json::json!({ "timestamp": "2026-11-07T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+            serde_json::json!({ "timestamp": "2026-11-08T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+            serde_json::json!({ "timestamp": "2026-11-09T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+            serde_json::json!({ "timestamp": "2026-11-10T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+            serde_json::json!({ "timestamp": "2026-11-11T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+            serde_json::json!({ "timestamp": "2026-11-12T09:00:05Z", "status": "Success", "run_type": "Automated" }),
+        ];
+        let at_0205 = chrono::Local.with_ymd_and_hms(2026, 11, 13, 2, 5, 0).unwrap();
+        let (_, _, failed_0205, _) = compute_7d_window(&records, at_0205);
+        assert_eq!(failed_0205, 0, "02:05 local must be inside 20m backup grace window");
+
+        let at_0225 = chrono::Local.with_ymd_and_hms(2026, 11, 13, 2, 25, 0).unwrap();
+        let (_, _, failed_0225, _) = compute_7d_window(&records, at_0225);
+        assert_eq!(failed_0225, 1, "02:25 local must count missed backup after grace window");
+
+        // 2. missed:* backup incident requires 2 strikes and logs triage_backup_grace on recovery
+        let db = SreDatabase::new(":memory:").unwrap();
+        let prefs = PushoverPreferences::default();
+        let home = TrustedNetworkVerdict {
+            state: TrustedNetworkState::TrustedHomeOrVpn,
+            is_trusted: true,
+            wsh_resolved_ips: vec!["172.25.25.5".into()],
+            matched_expected_wsh_ip: true,
+            wsh_reachable: true,
+            canary_reachable: true,
+            reason: "Home LAN".into(),
+        };
+        let now = chrono::Utc::now();
+
+        let missed_input = SyncAlertEvaluationInput {
+            backup: Some(BackupObservationDto {
+                incident_key: Some("missed:2026-12-12".into()),
+                last_run_status: Some("Success".into()),
+                failed_runs_7d: 1,
+                failed_apps: vec![],
+            }),
+            ..Default::default()
+        };
+        // Strike 1 for missed: suppressed
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &home, &missed_input, now).is_empty());
+
+        // Clears on next sync -> logs SUPPRESSED_BENIGN in agent_audit_ledger, 0 Pushover alerts
+        let ok_input = SyncAlertEvaluationInput {
+            backup: Some(BackupObservationDto {
+                incident_key: None,
+                last_run_status: Some("Success".into()),
+                failed_runs_7d: 0,
+                failed_apps: vec![],
+            }),
+            ..Default::default()
+        };
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &home, &ok_input, now).is_empty());
+        let auto = db.get_otto_autonomous_overview(20, None).unwrap();
+        assert!(auto.items.iter().any(|i| i.action_id.as_deref() == Some("triage_backup_grace") && i.decision == "SUPPRESSED_BENIGN"));
+
+        // Explicit failed:* backup must STILL fire immediately on strike 1!
+        let failed_input = SyncAlertEvaluationInput {
+            backup: Some(BackupObservationDto {
+                incident_key: Some("failed:2026-12-12T09:00:00Z|2026-12-12".into()),
+                last_run_status: Some("Failed".into()),
+                failed_runs_7d: 1,
+                failed_apps: vec!["SpendyLedger".into()],
+            }),
+            ..Default::default()
+        };
+        let immediate = plan_pushover_batches_from_sync(&db, &prefs, &home, &failed_input, now);
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(immediate[0].dedup_keys_notified, vec!["backup:gfs".to_string()]);
+    }
+
+    #[test]
+    fn test_slice2_appliance_and_single_app_pre_elevation_reprobe_and_collector_retry() {
+        use panorama_sre_lib::commands::monitor::{TrustedNetworkState, TrustedNetworkVerdict};
+        use panorama_sre_lib::commands::threat_intel_ops::is_transient_collector_error;
+        use panorama_sre_lib::pushover::{
+            apply_app_health_reprobe_verdict, apply_appliance_reprobe_verdict,
+            find_pending_pre_elevation_candidates, plan_pushover_batches_from_sync,
+            AppHealthObservationDto, ApplianceObservationDto, PushoverPreferences,
+            SyncAlertEvaluationInput,
+        };
+
+        // Collector retry classification
+        assert!(is_transient_collector_error("operation timed out"));
+        assert!(is_transient_collector_error("UniFi API returned HTTP 502: Bad Gateway"));
+        assert!(!is_transient_collector_error("UniFi API authentication/permission denied (HTTP 401)"));
+        assert!(!is_transient_collector_error("HTTP 403 Forbidden"));
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        let mut prefs = PushoverPreferences::default();
+        prefs.categories.recovery_alerts = true;
+        let home = TrustedNetworkVerdict {
+            state: TrustedNetworkState::TrustedHomeOrVpn,
+            is_trusted: true,
+            wsh_resolved_ips: vec!["172.25.25.5".into()],
+            matched_expected_wsh_ip: true,
+            wsh_reachable: true,
+            canary_reachable: true,
+            reason: "Home LAN".into(),
+        };
+        let now = chrono::Utc::now();
+
+        let mut input = SyncAlertEvaluationInput {
+            appliances: Some(vec![ApplianceObservationDto {
+                key: "genmon".into(),
+                name: "Generator Monitor".into(),
+                host: "genmon.panoramadr.com".into(),
+                status: "OFFLINE".into(),
+            }]),
+            apps: Some(vec![AppHealthObservationDto {
+                slug: "spendy".into(),
+                display_name: "SpendyLedger".into(),
+                base_path: "/spendy".into(),
+                status: "unreachable".into(),
+                detail: Some("No /api/health response".into()),
+            }]),
+            ..Default::default()
+        };
+
+        // Strike 1 -> debounced (no candidates pending immediate trigger yet)
+        let (cand_appl_1, cand_apps_1) = find_pending_pre_elevation_candidates(&db, &prefs, &input);
+        assert!(cand_appl_1.is_empty());
+        assert!(cand_apps_1.is_empty());
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &home, &input, now).is_empty());
+
+        // Strike 2 -> both are now on the trigger threshold!
+        let (cand_appl_2, cand_apps_2) = find_pending_pre_elevation_candidates(&db, &prefs, &input);
+        assert_eq!(cand_appl_2.len(), 1);
+        assert_eq!(cand_apps_2.len(), 1);
+
+        // Otto's live re-probe sees genmon ONLINE and spendy healthy -> both suppressed, 0 Pushover batches, 0 fake Recovery alerts
+        apply_appliance_reprobe_verdict(
+            &db,
+            &mut input,
+            &[ApplianceObservationDto {
+                key: "genmon".into(),
+                name: "Generator Monitor".into(),
+                host: "genmon.panoramadr.com".into(),
+                status: "ONLINE".into(),
+            }],
+        );
+        apply_app_health_reprobe_verdict(
+            &db,
+            &mut input,
+            &[("spendy".to_string(), true, "healthy".to_string())],
+        );
+
+        let after_suppress = plan_pushover_batches_from_sync(&db, &prefs, &home, &input, now);
+        assert!(after_suppress.is_empty(), "Recovered on re-probe must emit neither Failure nor Recovery");
+
+        let auto = db.get_otto_autonomous_overview(20, None).unwrap();
+        assert!(auto.items.iter().any(|i| i.action_id.as_deref() == Some("triage_appliance_reprobe") && i.decision == "SUPPRESSED_BENIGN"));
+        assert!(auto.items.iter().any(|i| i.action_id.as_deref() == Some("triage_app_health_reprobe") && i.decision == "SUPPRESSED_BENIGN"));
+
+        // >= 3 simultaneous app failures MUST NOT be held for single-app re-probe
+        let mass_outage = SyncAlertEvaluationInput {
+            apps: Some(vec![
+                AppHealthObservationDto { slug: "a".into(), display_name: "A".into(), base_path: "/a".into(), status: "unreachable".into(), detail: None },
+                AppHealthObservationDto { slug: "b".into(), display_name: "B".into(), base_path: "/b".into(), status: "unreachable".into(), detail: None },
+                AppHealthObservationDto { slug: "c".into(), display_name: "C".into(), base_path: "/c".into(), status: "unreachable".into(), detail: None },
+            ]),
+            ..Default::default()
+        };
+        let (_, cand_mass) = find_pending_pre_elevation_candidates(&db, &prefs, &mass_outage);
+        assert!(cand_mass.is_empty(), ">=3 simultaneous app failures must alert immediately without re-probe deferral");
     }
 }

@@ -1,6 +1,9 @@
 use crate::commands::dietpi_ops::default_ssh_key_path;
 use crate::commands::monitor::load_env_key_from_workspace;
-use crate::commands::unifi_ops::{collect_unifi_snapshot, test_unifi_api_key, UnifiSecuritySnapshot};
+use crate::commands::unifi_ops::{
+    collect_unifi_clients_only, collect_unifi_snapshot, test_unifi_api_key, UnifiClientDto,
+    UnifiSecuritySnapshot,
+};
 use crate::commands::workspace::resolve_suite_workspace_root;
 use crate::db::{
     CachedAuthSessionProofRow, LanClientBaselineRow, QuarantineReconcileOutcome,
@@ -4651,9 +4654,36 @@ pub fn evaluate_stage0_triage_full(
                 let zone_disp = cli.zone_name.as_deref().unwrap_or("Unassigned Zone");
                 let is_isolated_lan =
                     is_isolated_lan_zone(cli.zone_name.as_deref(), cli.network_name.as_deref());
-                let rogue_sev = if is_isolated_lan { "LOW" } else { "HIGH" };
-                if !is_isolated_lan {
+                let has_assigned_ip = cli
+                    .ip_address
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_resolved_net = cli
+                    .network_name
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || cli
+                        .zone_name
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                let is_ephemeral_unassigned =
+                    !is_isolated_lan && !has_assigned_ip && !has_resolved_net;
+                let rogue_sev = if is_isolated_lan {
+                    "LOW"
+                } else if is_ephemeral_unassigned {
+                    "MEDIUM"
+                } else {
+                    "HIGH"
+                };
+                if rogue_sev == "HIGH" {
                     suspect_macs.insert(mac.clone());
+                }
+                let mut ev_val = json!(cli);
+                if let Some(obj) = ev_val.as_object_mut() {
+                    obj.insert("ephemeralUnassigned".to_string(), json!(is_ephemeral_unassigned));
                 }
                 make_finding(
                     "UNIFI",
@@ -4675,7 +4705,7 @@ pub fn evaluate_stage0_triage_full(
                     cli.ip_address.clone(),
                     None,
                     vec![],
-                    json!(cli),
+                    ev_val,
                 );
             }
         }
@@ -5400,6 +5430,7 @@ pub fn evaluate_stage0_triage_full(
                 "summary": f.summary,
                 "host": f.host,
                 "ip": f.actor_ip,
+                "ephemeralUnassigned": ev_val.get("ephemeralUnassigned").and_then(|v| v.as_bool()).unwrap_or(false),
                 "rayIds": serde_json::from_str::<Value>(&f.ray_ids_json).unwrap_or(json!([])),
                 "matchedSamples": ev_val.get("matchedSamples").cloned().unwrap_or(json!([])),
             })
@@ -5494,6 +5525,271 @@ pub fn evaluate_stage0_triage_full(
         session_proof_cache_rows,
         identity_telemetry_health,
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct EphemeralMacTriageRecord {
+    pub mac: String,
+    pub decision: String, // "SUPPRESSED_BENIGN" | "PROMOTED_CONFIRMED"
+    pub reason: String,
+}
+
+fn has_wsh_correlation_for_mac(mac_upper: &str, wsh_opt: Option<&WshSecuritySnapshot>) -> bool {
+    let Some(wsh) = wsh_opt else {
+        return false;
+    };
+    if !wsh.panorama_auth.anomalies.is_empty() {
+        return true;
+    }
+    let mac_lower = mac_upper.to_ascii_lowercase();
+    for ev in &wsh.unifi_cef_events {
+        let cef_mac = ev
+            .resolved_src_mac()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_uppercase();
+        if cef_mac == mac_upper {
+            let sub = ev.sub_category.as_deref().unwrap_or("").to_ascii_lowercase();
+            let risk = ev.risk.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_ips = sub.contains("intrusion")
+                || ev.ips_signature.is_some()
+                || ev.name.to_ascii_lowercase().contains("threat detected");
+            let is_high_fw = risk == "high" || risk == "critical" || risk == "medium";
+            if is_ips || is_high_fw {
+                return true;
+            }
+        }
+    }
+    wsh.ssh_logs_raw.to_ascii_lowercase().contains(&mac_lower)
+}
+
+/// Reconciles Stage 0 `UNIFI_ROGUE_LAN_CLIENT` findings flagged with `ephemeralUnassigned: true`
+/// after Otto's follow-up UniFi client re-poll, updating finding severity/disposition and
+/// recomputing `overall_severity`, `has_hard_invariant`, `hard_hit`, and `dossier`.
+pub fn reconcile_ephemeral_unifi_clients_after_repoll(
+    stage0: &mut Stage0TriageResult,
+    repoll_clients: &[UnifiClientDto],
+    wsh_opt: Option<&WshSecuritySnapshot>,
+    now_iso: &str,
+) -> Vec<EphemeralMacTriageRecord> {
+    let mut records = Vec::new();
+    let repoll_by_mac: HashMap<String, &UnifiClientDto> = repoll_clients
+        .iter()
+        .map(|c| (c.mac_address.trim().to_ascii_uppercase(), c))
+        .collect();
+
+    for f in stage0.findings.iter_mut() {
+        if f.rule_id != "UNIFI_ROGUE_LAN_CLIENT" || !f.disposition.eq_ignore_ascii_case("ACTIVE") {
+            continue;
+        }
+        let Ok(mut ev_val) = serde_json::from_str::<Value>(&f.evidence_json) else {
+            continue;
+        };
+        let is_ephemeral = ev_val
+            .get("ephemeralUnassigned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !is_ephemeral {
+            continue;
+        }
+        let mac = ev_val
+            .get("macAddress")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if mac.is_empty() {
+            continue;
+        }
+
+        let wsh_correlated = has_wsh_correlation_for_mac(&mac, wsh_opt);
+        if let Some(fresh) = repoll_by_mac.get(&mac) {
+            let has_ip = fresh
+                .ip_address
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_net = fresh
+                .network_name
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || fresh
+                    .zone_name
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            let isolated = is_isolated_lan_zone(
+                fresh.zone_name.as_deref(),
+                fresh.network_name.as_deref(),
+            );
+
+            if isolated {
+                f.severity = "LOW".to_string();
+                f.disposition = "OTTO_TRIAGED_SUPPRESSED".to_string();
+                f.resolved_at = Some(now_iso.to_string());
+                let net_disp = fresh.network_name.as_deref().unwrap_or("Isolated VLAN");
+                let note = format!(
+                    "Otto First-Pass Triage: MAC {} resolved to isolated segment '{}' (IP {}) on re-poll — suppressed elevation.",
+                    mac,
+                    net_disp,
+                    fresh.ip_address.as_deref().unwrap_or("unassigned")
+                );
+                f.resolution_note = Some(note.clone());
+                f.host = fresh.network_name.clone();
+                f.actor_ip = fresh.ip_address.clone();
+                records.push(EphemeralMacTriageRecord {
+                    mac,
+                    decision: "SUPPRESSED_BENIGN".to_string(),
+                    reason: note,
+                });
+            } else if has_ip || has_net || wsh_correlated {
+                f.severity = "HIGH".to_string();
+                f.host = fresh.network_name.clone();
+                f.actor_ip = fresh.ip_address.clone();
+                if !stage0.suspect_macs.contains(&mac) {
+                    stage0.suspect_macs.push(mac.clone());
+                }
+                if let Some(obj) = ev_val.as_object_mut() {
+                    obj.insert("ephemeralUnassigned".to_string(), json!(false));
+                    obj.insert("repollIpAddress".to_string(), json!(fresh.ip_address));
+                    obj.insert("repollNetworkName".to_string(), json!(fresh.network_name));
+                    obj.insert("repollZoneName".to_string(), json!(fresh.zone_name));
+                    obj.insert("wshCorrelated".to_string(), json!(wsh_correlated));
+                }
+                f.evidence_json = serde_json::to_string(&ev_val).unwrap_or_else(|_| f.evidence_json.clone());
+                let reason = format!(
+                    "Otto First-Pass Triage: MAC {} confirmed on re-poll (IP {}, Network {}, wshCorrelated={}) — promoted to Class A HIGH.",
+                    mac,
+                    fresh.ip_address.as_deref().unwrap_or("unassigned"),
+                    fresh.network_name.as_deref().unwrap_or("Unknown VLAN"),
+                    wsh_correlated
+                );
+                f.summary = format!("{} [{}]", f.summary, reason);
+                records.push(EphemeralMacTriageRecord {
+                    mac,
+                    decision: "PROMOTED_CONFIRMED".to_string(),
+                    reason,
+                });
+            } else {
+                // Still IP-less and VLAN-less with 0 correlated security events: keep Class B MEDIUM for AI triage
+                if let Some(obj) = ev_val.as_object_mut() {
+                    obj.insert("repollPersistedWithoutIp".to_string(), json!(true));
+                }
+                f.evidence_json = serde_json::to_string(&ev_val).unwrap_or_else(|_| f.evidence_json.clone());
+            }
+        } else if wsh_correlated {
+            f.severity = "HIGH".to_string();
+            if !stage0.suspect_macs.contains(&mac) {
+                stage0.suspect_macs.push(mac.clone());
+            }
+            if let Some(obj) = ev_val.as_object_mut() {
+                obj.insert("ephemeralUnassigned".to_string(), json!(false));
+                obj.insert("wshCorrelated".to_string(), json!(true));
+            }
+            f.evidence_json = serde_json::to_string(&ev_val).unwrap_or_else(|_| f.evidence_json.clone());
+            let reason = format!(
+                "Otto First-Pass Triage: transient MAC {} had correlated WSH/CEF/Auth anomaly — promoted to Class A HIGH.",
+                mac
+            );
+            records.push(EphemeralMacTriageRecord {
+                mac,
+                decision: "PROMOTED_CONFIRMED".to_string(),
+                reason,
+            });
+        } else {
+            f.severity = "LOW".to_string();
+            f.disposition = "OTTO_TRIAGED_SUPPRESSED".to_string();
+            f.resolved_at = Some(now_iso.to_string());
+            let uplink = ev_val
+                .get("uplinkDeviceName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("UniFi switch/AP");
+            let note = format!(
+                "Otto First-Pass Triage: ephemeral IP-less MAC {} (uplink: {}) vanished on 10s re-poll with 0 CEF/SSH/Auth anomalies — suppressed false HIGH alert.",
+                mac, uplink
+            );
+            f.resolution_note = Some(note.clone());
+            records.push(EphemeralMacTriageRecord {
+                mac,
+                decision: "SUPPRESSED_BENIGN".to_string(),
+                reason: note,
+            });
+        }
+    }
+
+    // Recompute Stage 0 aggregate posture flags & refresh dossier snapshot
+    let mut new_sev = "LOW";
+    let mut new_hard_hit = false;
+    let mut new_hard_inv = false;
+    for f in &stage0.findings {
+        let is_active = f.disposition.eq_ignore_ascii_case("ACTIVE");
+        let is_hard = is_hard_invariant_rule(&f.rule_id, &f.severity);
+        if is_active || is_hard {
+            new_sev = max_severity(new_sev, &f.severity);
+            if matches!(f.severity.as_str(), "HIGH" | "CRITICAL") {
+                new_hard_hit = true;
+            }
+        }
+        if is_hard && is_active {
+            new_hard_inv = true;
+        }
+    }
+    stage0.overall_severity = new_sev.to_string();
+    stage0.hard_hit = new_hard_hit;
+    stage0.has_hard_invariant = new_hard_inv;
+
+    if let Some(d_obj) = stage0.dossier.as_object_mut() {
+        d_obj.insert("stage0OverallSeverity".to_string(), json!(stage0.overall_severity));
+        d_obj.insert("stage0HardHit".to_string(), json!(stage0.hard_hit));
+        d_obj.insert("stage0HasHardInvariant".to_string(), json!(stage0.has_hard_invariant));
+        d_obj.insert("suspectMacs".to_string(), json!(stage0.suspect_macs));
+        let refreshed_compact: Vec<Value> = stage0
+            .findings
+            .iter()
+            .filter(|f| f.disposition.eq_ignore_ascii_case("ACTIVE"))
+            .take(40)
+            .map(|f| {
+                let ev_val = serde_json::from_str::<Value>(&f.evidence_json).unwrap_or(json!({}));
+                json!({
+                    "id": f.id,
+                    "layer": f.source_layer,
+                    "ruleId": f.rule_id,
+                    "isHardInvariant": is_hard_invariant_rule(&f.rule_id, &f.severity),
+                    "severity": f.severity,
+                    "title": f.title,
+                    "summary": f.summary,
+                    "host": f.host,
+                    "ip": f.actor_ip,
+                    "ephemeralUnassigned": ev_val.get("ephemeralUnassigned").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "rayIds": serde_json::from_str::<Value>(&f.ray_ids_json).unwrap_or(json!([])),
+                    "matchedSamples": ev_val.get("matchedSamples").cloned().unwrap_or(json!([])),
+                })
+            })
+            .collect();
+        d_obj.insert("deterministicFindings".to_string(), json!(refreshed_compact));
+    }
+
+    records
+}
+
+/// Classifies whether a collector error string represents a transient network/timeout/5xx failure
+/// eligible for a single bounded retry (excluding auth/permission errors).
+pub fn is_transient_collector_error(err: &str) -> bool {
+    let lower = err.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("authentication")
+        || lower.contains("permission denied")
+        || lower.contains("not configured")
+        || lower.contains("unauthorized")
+    {
+        return false;
+    }
+    true
 }
 
 // ============================================================================
@@ -6809,7 +7105,7 @@ pub async fn execute_threat_audit_pipeline(
     let cf_fut = async {
         match cf_token.as_ref() {
             Some(tok) => {
-                let res = collect_cloudflare_snapshot(
+                let mut res = collect_cloudflare_snapshot(
                     db,
                     &tok.value,
                     cf_acct.as_deref(),
@@ -6817,6 +7113,44 @@ pub async fn execute_threat_audit_pipeline(
                     started_at,
                 )
                 .await;
+                if let Err(ref first_err) = res {
+                    if is_transient_collector_error(first_err) {
+                        let first_err_copy = first_err.clone();
+                        emit_audit_progress(
+                            app,
+                            run_id_ref,
+                            "collectors",
+                            "Collecting 3-Layer Telemetry",
+                            "INFO",
+                            format!("Cloudflare collector transient error ({}); retrying once in 4s...", first_err_copy),
+                        );
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let retry_res = collect_cloudflare_snapshot(
+                            db,
+                            &tok.value,
+                            cf_acct.as_deref(),
+                            window_start,
+                            started_at,
+                        )
+                        .await;
+                        if retry_res.is_ok() {
+                            if let Ok(guard) = db.lock() {
+                                let _ = guard.append_otto_audit(
+                                    "PRE_ELEVATION_TRIAGE",
+                                    Some("triage_collector_retry"),
+                                    Some("cloudflare"),
+                                    "RECOVERED_ON_RETRY",
+                                    &format!(
+                                        "Otto First-Pass Triage: Cloudflare collector recovered on automatic 4s retry after transient error ({}); prevented collector-offline alert (audit={})",
+                                        first_err_copy, run_id_ref
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        res = retry_res;
+                    }
+                }
                 match &res {
                     Ok(snap) => emit_audit_progress(
                         app,
@@ -6861,7 +7195,38 @@ pub async fn execute_threat_audit_pipeline(
     let unifi_fut = async {
         match unifi_key.as_ref() {
             Some(k) => {
-                let res = collect_unifi_snapshot(&prefs.unifi_base_url, &k.value).await;
+                let mut res = collect_unifi_snapshot(&prefs.unifi_base_url, &k.value).await;
+                if let Err(ref first_err) = res {
+                    if is_transient_collector_error(first_err) {
+                        let first_err_copy = first_err.clone();
+                        emit_audit_progress(
+                            app,
+                            run_id_ref,
+                            "collectors",
+                            "Collecting 3-Layer Telemetry",
+                            "INFO",
+                            format!("UniFi collector transient error ({}); retrying once in 4s...", first_err_copy),
+                        );
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let retry_res = collect_unifi_snapshot(&prefs.unifi_base_url, &k.value).await;
+                        if retry_res.is_ok() {
+                            if let Ok(guard) = db.lock() {
+                                let _ = guard.append_otto_audit(
+                                    "PRE_ELEVATION_TRIAGE",
+                                    Some("triage_collector_retry"),
+                                    Some("unifi"),
+                                    "RECOVERED_ON_RETRY",
+                                    &format!(
+                                        "Otto First-Pass Triage: UniFi collector recovered on automatic 4s retry after transient error ({}); prevented collector-offline alert (audit={})",
+                                        first_err_copy, run_id_ref
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        res = retry_res;
+                    }
+                }
                 match &res {
                     Ok(snap) => emit_audit_progress(
                         app,
@@ -6963,7 +7328,14 @@ pub async fn execute_threat_audit_pipeline(
         }
     }
 
-    // Update LAN clients baseline & UniFi topology cache in SQLite
+    // Update UniFi topology cache & baseline for already-known or IP/VLAN-resolved clients.
+    // Newly seen IP-less & VLAN-less clients wait for Otto's 10s re-poll so vanished ghost MACs
+    // do not pollute lan_clients_baseline.
+    let prior_mac_set: HashSet<String> = prior_lan
+        .iter()
+        .map(|r| r.mac_address.to_ascii_uppercase())
+        .collect();
+    let mut deferred_ephemeral_clients: Vec<&UnifiClientDto> = Vec::new();
     if let Some(ref unifi) = unifi_opt {
         let now_str = started_at.to_rfc3339();
         if let Ok(guard) = db.lock() {
@@ -6971,8 +7343,28 @@ pub async fn execute_threat_audit_pipeline(
                 let _ = guard.set_setting(SETTING_UNIFI_TOPOLOGY_CACHE, &topo_json);
             }
             for cli in &unifi.clients {
+                let mac_up = cli.mac_address.to_ascii_uppercase();
+                let has_ip = cli
+                    .ip_address
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_net = cli
+                    .network_name
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || cli
+                        .zone_name
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                if !prior_mac_set.contains(&mac_up) && !has_ip && !has_net {
+                    deferred_ephemeral_clients.push(cli);
+                    continue;
+                }
                 let row = LanClientBaselineRow {
-                    mac_address: cli.mac_address.to_ascii_uppercase(),
+                    mac_address: mac_up,
                     ip_address: cli.ip_address.clone(),
                     hostname: cli.hostname.clone().or_else(|| cli.name.clone()),
                     network_vlan: cli.network_name.clone(),
@@ -7041,6 +7433,107 @@ pub async fn execute_threat_audit_pipeline(
         &cached_session_proofs,
     );
 
+    // Otto First-Pass Triage: verify transient IP-less/VLAN-less UniFi MACs before Stage 1 / alerting
+    let has_ephemeral_unifi_finding = stage0.findings.iter().any(|f| {
+        f.rule_id == "UNIFI_ROGUE_LAN_CLIENT"
+            && f.disposition.eq_ignore_ascii_case("ACTIVE")
+            && serde_json::from_str::<Value>(&f.evidence_json)
+                .ok()
+                .and_then(|v| v.get("ephemeralUnassigned").and_then(|b| b.as_bool()))
+                .unwrap_or(false)
+    });
+    if has_ephemeral_unifi_finding {
+        if let (Some(ref unifi), Some(ref ukey)) = (unifi_opt.as_ref(), unifi_key.as_ref()) {
+            emit_audit_progress(
+                app,
+                run_id_ref,
+                "stage0",
+                "Otto First-Pass UniFi Triage",
+                "INFO",
+                "Transient IP-less UniFi MAC detected — waiting 10s to re-poll UniFi before elevation...",
+            );
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut nets_clone = unifi.networks.clone();
+            let mut zones_clone = unifi.zones.clone();
+            if let Ok(fresh_clients) = collect_unifi_clients_only(
+                &prefs.unifi_base_url,
+                &ukey.value,
+                &unifi.sites,
+                &mut nets_clone,
+                &mut zones_clone,
+                &unifi.devices,
+            )
+            .await
+            {
+                let repoll_ts = Utc::now().to_rfc3339();
+                let triage_recs = reconcile_ephemeral_unifi_clients_after_repoll(
+                    &mut stage0,
+                    &fresh_clients,
+                    wsh_opt.as_ref(),
+                    &repoll_ts,
+                );
+                let suppressed_macs: HashSet<String> = triage_recs
+                    .iter()
+                    .filter(|r| r.decision == "SUPPRESSED_BENIGN")
+                    .map(|r| r.mac.to_ascii_uppercase())
+                    .collect();
+                if let Ok(guard) = db.lock() {
+                    for rec in &triage_recs {
+                        let _ = guard.append_otto_audit(
+                            "PRE_ELEVATION_TRIAGE",
+                            Some("triage_unifi_ghost_mac"),
+                            Some(&rec.mac),
+                            &rec.decision,
+                            &format!("{} (audit={})", rec.reason, run_id_ref),
+                            None,
+                        );
+                    }
+                    // Persist only non-suppressed deferred clients (or updated re-poll rows)
+                    for cli in &deferred_ephemeral_clients {
+                        let mac_up = cli.mac_address.to_ascii_uppercase();
+                        if suppressed_macs.contains(&mac_up) {
+                            continue;
+                        }
+                        let src = fresh_clients
+                            .iter()
+                            .find(|fc| fc.mac_address.eq_ignore_ascii_case(&mac_up))
+                            .unwrap_or(cli);
+                        let row = LanClientBaselineRow {
+                            mac_address: mac_up,
+                            ip_address: src.ip_address.clone(),
+                            hostname: src.hostname.clone().or_else(|| src.name.clone()),
+                            network_vlan: src.network_name.clone(),
+                            oui_vendor: src.oui_vendor.clone(),
+                            first_seen_at: repoll_ts.clone(),
+                            last_seen_at: repoll_ts.clone(),
+                            is_trusted: false,
+                            label: src.name.clone().unwrap_or_default(),
+                        };
+                        let _ = guard.upsert_lan_client(&row);
+                    }
+                }
+            }
+        }
+    } else if !deferred_ephemeral_clients.is_empty() {
+        let now_str = started_at.to_rfc3339();
+        if let Ok(guard) = db.lock() {
+            for cli in &deferred_ephemeral_clients {
+                let row = LanClientBaselineRow {
+                    mac_address: cli.mac_address.to_ascii_uppercase(),
+                    ip_address: cli.ip_address.clone(),
+                    hostname: cli.hostname.clone().or_else(|| cli.name.clone()),
+                    network_vlan: cli.network_name.clone(),
+                    oui_vendor: cli.oui_vendor.clone(),
+                    first_seen_at: now_str.clone(),
+                    last_seen_at: now_str.clone(),
+                    is_trusted: false,
+                    label: cli.name.clone().unwrap_or_default(),
+                };
+                let _ = guard.upsert_lan_client(&row);
+            }
+        }
+    }
+
     emit_audit_progress(
         app,
         run_id_ref,
@@ -7080,6 +7573,7 @@ pub async fn execute_threat_audit_pipeline(
         Severity rules: UNCORRELATED_US_SESSION (LOW) under a verified-intact allowlisted Family Access gate (0 broad rules, panoramaAuthOk=true, 0 anomalies, clean US IP intel) is benign cached-cookie roaming (LOW / NO_EVIDENCE). \
         Ignore routine WAF/DNS rule creations by allowlistedAdminEmails (LOW audit only). \
         Finding Adjudications: For any Class B heuristic finding (isHardInvariant=false) in deterministicFindings that you determine is benign or caused by a detection bug, return an entry in finding_adjudications with verdict FALSE_POSITIVE_BENIGN or DETECTION_DEFECT_SUSPECTED and rationale (Class A Hard Invariants with isHardInvariant=true CANNOT be downgraded). \
+        Note: UNIFI_ROGUE_LAN_CLIENT with severity=MEDIUM and ephemeralUnassigned=true (isHardInvariant=false) is a Class B transient IP-less MAC finding and may be adjudicated FALSE_POSITIVE_BENIGN if zero CEF/SSH/Auth anomalies correlate with it. \
         Escalation rule: Set escalate_to_tier2=true ONLY for HIGH/CRITICAL suspected intrusions, real ORIGIN_BREACH_THROUGH findings, Zero Trust bypasses, or privileged-zone unknown LAN devices — NEVER for UNCORRELATED_US_SESSION (LOW), adjudicated false positives, or isolated Kids/Guest/IoT/Hotspot VLAN devices. \
         Do NOT recommend adding a WAF rule for threats already covered by deployedWafRules; never spend Free-plan slots on single disposable scanner IPs.";
 

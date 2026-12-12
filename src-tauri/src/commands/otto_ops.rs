@@ -1055,6 +1055,18 @@ pub fn get_otto_l4_invariants() -> Vec<L4HardBlockInvariant> {
     l4_hard_blocked_invariants()
 }
 
+#[tauri::command]
+pub fn get_otto_autonomous_actions(
+    db: State<'_, Arc<Mutex<SreDatabase>>>,
+    limit: Option<i64>,
+    category: Option<String>,
+) -> Result<crate::otto_db::OttoAutonomousOverviewDto, String> {
+    let guard = db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    guard
+        .get_otto_autonomous_overview(limit.unwrap_or(100), category.as_deref())
+        .map_err(|e| format!("Failed to load Otto autonomous actions: {}", e))
+}
+
 // ============================================================================
 // Tauri IPC Commands — Verbose Traces & Debug Bundle Export
 // ============================================================================

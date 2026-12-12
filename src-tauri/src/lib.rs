@@ -237,6 +237,7 @@ pub fn run() {
             get_otto_policies,
             update_otto_policy_mode,
             get_otto_l4_invariants,
+            get_otto_autonomous_actions,
             get_otto_trace_runs,
             get_otto_trace_detail,
             export_otto_trace_bundle,

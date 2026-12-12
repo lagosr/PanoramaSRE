@@ -39,6 +39,7 @@ import { CustomSelect } from '../ui/CustomSelect';
 import { formatLocalDateTime, formatRelativeTime } from '../../lib/formatters';
 import type {
   DiscoveredApp,
+  OttoAutonomousOverviewDto,
   OttoContextSeed,
   OttoDefenseOverviewDto,
   OttoHandoffPacketRow,
@@ -59,6 +60,7 @@ import type {
 } from '../../lib/types';
 import { AskOttoPanel } from './AskOttoPanel';
 import { OttoDefensePanel } from './OttoDefensePanel';
+import { OttoSelfHealsPanel } from './OttoSelfHealsPanel';
 import {
   OttoUpgradeRadarPanel,
   getOttoRadarCueAction,
@@ -67,7 +69,14 @@ import {
 import { OttoIcon } from './OttoAvatar';
 import { OttoTraceInspectorDrawer } from './OttoTraceInspectorDrawer';
 
-export type OttoSubView = 'ask' | 'traces' | 'upgrades' | 'defense' | 'approvals' | 'policies';
+export type OttoSubView =
+  | 'ask'
+  | 'selfheals'
+  | 'traces'
+  | 'upgrades'
+  | 'defense'
+  | 'approvals'
+  | 'policies';
 
 export interface OttoNavState {
   tab: OttoSubView;
@@ -94,6 +103,7 @@ export function resolveOttoNavigationTransition(params: {
   const { currentActiveTab, requestedSubTab, prevNav, prevInspectTrace } = params;
   const validSubTab: OttoSubView | null =
     requestedSubTab === 'ask' ||
+    requestedSubTab === 'selfheals' ||
     requestedSubTab === 'traces' ||
     requestedSubTab === 'upgrades' ||
     requestedSubTab === 'defense' ||
@@ -136,6 +146,9 @@ interface OttoAgentViewProps {
   defenseOverview?: OttoDefenseOverviewDto | null;
   isLoadingDefense?: boolean;
   onRefreshDefense?: () => Promise<void>;
+  autonomousOverview?: OttoAutonomousOverviewDto | null;
+  isLoadingAutonomous?: boolean;
+  onRefreshAutonomous?: () => Promise<void>;
   initialSubView?: OttoSubView;
   initialSubViewNonce?: number;
   pendingContextSeed?: OttoContextSeed | null;
@@ -220,6 +233,9 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
   defenseOverview = null,
   isLoadingDefense = false,
   onRefreshDefense,
+  autonomousOverview = null,
+  isLoadingAutonomous = false,
+  onRefreshAutonomous,
   initialSubView = 'ask',
   initialSubViewNonce = 0,
   pendingContextSeed = null,
@@ -1108,6 +1124,11 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
               icon: <MessageSquare className="w-3.5 h-3.5" />,
             },
             {
+              value: 'selfheals',
+              label: `Self-Heals & Triage (${autonomousOverview?.summary.totalAutonomousCount ?? 0})`,
+              icon: <ShieldCheck className="w-3.5 h-3.5" />,
+            },
+            {
               value: 'traces',
               label: `Traces & Activity (${traces.length})`,
               icon: <Activity className="w-3.5 h-3.5" />,
@@ -1154,6 +1175,17 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           onDecideProposal={onDecideProposal}
           onAbortStep={onAbortStep}
           onNavigateToSettings={onNavigateToSettings}
+        />
+      )}
+
+      {/* Sub-View 1B: Autonomous Self-Heals & Pre-Elevation Triage Dashboard */}
+      {subView === 'selfheals' && (
+        <OttoSelfHealsPanel
+          overview={autonomousOverview}
+          isLoading={isLoadingAutonomous}
+          onRefresh={onRefreshAutonomous ?? onRefreshOtto}
+          onInspectTrace={(id) => setInspectedTraceId(id)}
+          onAskOtto={onAskOtto}
         />
       )}
 

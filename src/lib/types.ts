@@ -2158,5 +2158,44 @@ export interface OttoWorkstationGuardrailsStatusDto {
   verdict: WorkstationGuardrailVerdict;
 }
 
+export interface OttoAutonomousFlowCount {
+  flowId: string;
+  label: string;
+  totalCount: number;
+  preventedCount: number;
+  escalatedCount: number;
+}
+
+export interface OttoAutonomousSummary {
+  totalAutonomousCount: number;
+  suppressedAlertsCount: number;
+  suppressedAlerts24h: number;
+  suppressedAlerts7d: number;
+  l2SelfHealsCount: number;
+  soaksVerifiedCount: number;
+  collectorRecoveriesCount: number;
+  promotedConfirmedCount: number;
+}
+
+export interface OttoAutonomousActionItem {
+  id: string;
+  eventType: string;
+  category: 'PRE_ELEVATION_TRIAGE' | 'L2_SELF_HEAL' | 'SOAK_GUARD' | 'WAF_AUTO_DEFENSE' | string;
+  actionId?: string | null;
+  assetSlug?: string | null;
+  title: string;
+  decision: string;
+  reason: string;
+  preventedAlert: boolean;
+  traceRunId?: string | null;
+  createdAt: string;
+}
+
+export interface OttoAutonomousOverviewDto {
+  summary: OttoAutonomousSummary;
+  byFlowCounts: OttoAutonomousFlowCount[];
+  items: OttoAutonomousActionItem[];
+}
+
 
 

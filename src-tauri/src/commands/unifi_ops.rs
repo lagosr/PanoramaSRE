@@ -42,6 +42,12 @@ pub struct UnifiClientDto {
     pub zone_name: Option<String>,
     pub oui_vendor: Option<String>,
     pub client_type: Option<String>,
+    #[serde(default)]
+    pub uplink_device_id: Option<String>,
+    #[serde(default)]
+    pub uplink_device_name: Option<String>,
+    #[serde(default)]
+    pub connected_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +337,13 @@ pub fn parse_unifi_clients_json(raw: &Value) -> Vec<UnifiClientDto> {
                     .and_then(|u| u.as_object())
                     .and_then(|u| pick_opt_str(u, &["networkName", "name"]))
             });
+        let uplink_device_id = pick_opt_str(obj, &["uplinkDeviceId", "uplink_device_id"])
+            .or_else(|| {
+                obj.get("uplink")
+                    .and_then(|u| u.as_object())
+                    .and_then(|u| pick_opt_str(u, &["deviceId", "device_id"]))
+            });
+        let connected_at = pick_opt_str(obj, &["connectedAt", "connected_at", "assocTime"]);
         out.push(UnifiClientDto {
             id,
             mac_address: mac,
@@ -342,6 +355,9 @@ pub fn parse_unifi_clients_json(raw: &Value) -> Vec<UnifiClientDto> {
             zone_name: None,
             oui_vendor: pick_opt_str(obj, &["oui", "vendor", "manufacturer"]),
             client_type: pick_opt_str(obj, &["type", "connectionType"]),
+            uplink_device_id,
+            uplink_device_name: None,
+            connected_at,
         });
     }
     out
@@ -649,6 +665,66 @@ pub fn enrich_unifi_topology(
     }
 }
 
+/// Resolves each client's `uplink_device_id` to the switch/AP display name from `devices`.
+pub fn enrich_unifi_client_uplinks(
+    devices: &[UnifiDeviceDto],
+    clients: &mut [UnifiClientDto],
+) {
+    let device_name_by_id: HashMap<String, String> = devices
+        .iter()
+        .map(|d| {
+            let label = if !d.name.trim().is_empty() {
+                d.name.clone()
+            } else {
+                d.model.clone().unwrap_or_else(|| d.mac_address.clone())
+            };
+            (d.id.clone(), label)
+        })
+        .collect();
+
+    for cli in clients.iter_mut() {
+        if cli.uplink_device_name.is_none() {
+            if let Some(ref uid) = cli.uplink_device_id {
+                cli.uplink_device_name = device_name_by_id.get(uid).cloned();
+            }
+        }
+    }
+}
+
+/// Fast client-list-only re-poll across UniFi sites used by Otto's pre-elevation ghost-MAC verification.
+pub async fn collect_unifi_clients_only(
+    base_url: &str,
+    api_key: &str,
+    sites: &[UnifiSiteDto],
+    networks: &mut [UnifiNetworkDto],
+    zones: &mut [UnifiZoneDto],
+    devices: &[UnifiDeviceDto],
+) -> Result<Vec<UnifiClientDto>, String> {
+    let client = shared_unifi_client()
+        .ok_or_else(|| "Failed to build UniFi HTTPS client".to_string())?;
+    let base = normalize_unifi_base_url(base_url);
+    let prefix = format!("{}/proxy/network/integration/v1", base);
+
+    let mut clients = Vec::new();
+    for site in sites {
+        clients.extend(
+            fetch_unifi_paginated(
+                client,
+                &format!("{}/sites/{}/clients", prefix, site.id),
+                api_key,
+                200,
+                5,
+                parse_unifi_clients_json,
+            )
+            .await?,
+        );
+    }
+
+    enrich_unifi_topology(networks, zones, &mut clients);
+    enrich_unifi_client_uplinks(devices, &mut clients);
+    Ok(clients)
+}
+
 fn normalize_unifi_base_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -840,6 +916,7 @@ pub async fn collect_unifi_snapshot(
     }
 
     enrich_unifi_topology(&mut networks, &mut zones, &mut clients);
+    enrich_unifi_client_uplinks(&devices, &mut clients);
 
     Ok(UnifiSecuritySnapshot {
         base_url: base,
@@ -867,4 +944,67 @@ pub async fn test_unifi_api_key(base_url: &str, api_key: &str) -> Result<Value, 
         "zoneCount": snap.zones.len(),
         "policyCount": snap.policies.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_unifi_clients_extracts_uplink_and_connected_at_and_enriches() {
+        let raw = serde_json::json!({
+            "data": [
+                {
+                    "id": "cli-1",
+                    "macAddress": "10:63:b9:fe:00:6b",
+                    "type": "WIRED",
+                    "uplinkDeviceId": "dev-sw-1",
+                    "connectedAt": "2026-12-12T02:35:10Z"
+                },
+                {
+                    "id": "cli-2",
+                    "macAddress": "aa:bb:cc:dd:ee:ff",
+                    "ipAddress": "10.10.20.15",
+                    "type": "WIRELESS",
+                    "uplink": {
+                        "deviceId": "dev-ap-1",
+                        "networkName": "Untrusted"
+                    },
+                    "assocTime": "2026-12-12T01:00:00Z"
+                }
+            ]
+        });
+
+        let mut clients = parse_unifi_clients_json(&raw);
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].uplink_device_id.as_deref(), Some("dev-sw-1"));
+        assert_eq!(clients[0].connected_at.as_deref(), Some("2026-12-12T02:35:10Z"));
+        assert_eq!(clients[1].uplink_device_id.as_deref(), Some("dev-ap-1"));
+        assert_eq!(clients[1].connected_at.as_deref(), Some("2026-12-12T01:00:00Z"));
+
+        let devices = vec![
+            UnifiDeviceDto {
+                id: "dev-sw-1".into(),
+                name: "Core Switch 24".into(),
+                mac_address: "00:11:22:33:44:55".into(),
+                ip_address: Some("172.25.25.2".into()),
+                model: Some("USW-Pro-24".into()),
+                state: "ONLINE".into(),
+                firmware_version: None,
+            },
+            UnifiDeviceDto {
+                id: "dev-ap-1".into(),
+                name: "Office AP".into(),
+                mac_address: "00:11:22:33:44:66".into(),
+                ip_address: Some("172.25.25.3".into()),
+                model: Some("U6-Pro".into()),
+                state: "ONLINE".into(),
+                firmware_version: None,
+            },
+        ];
+
+        enrich_unifi_client_uplinks(&devices, &mut clients);
+        assert_eq!(clients[0].uplink_device_name.as_deref(), Some("Core Switch 24"));
+        assert_eq!(clients[1].uplink_device_name.as_deref(), Some("Office AP"));
+    }
 }

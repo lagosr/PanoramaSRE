@@ -252,6 +252,53 @@ pub struct OttoUpgradeRadarItemRow {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoAutonomousFlowCount {
+    pub flow_id: String,
+    pub label: String,
+    pub total_count: usize,
+    pub prevented_count: usize,
+    pub escalated_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoAutonomousSummary {
+    pub total_autonomous_count: usize,
+    pub suppressed_alerts_count: usize,
+    pub suppressed_alerts_24h: usize,
+    pub suppressed_alerts_7d: usize,
+    pub l2_self_heals_count: usize,
+    pub soaks_verified_count: usize,
+    pub collector_recoveries_count: usize,
+    pub promoted_confirmed_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoAutonomousActionItem {
+    pub id: String,
+    pub event_type: String,
+    pub category: String, // "PRE_ELEVATION_TRIAGE" | "L2_SELF_HEAL" | "SOAK_GUARD" | "WAF_AUTO_DEFENSE"
+    pub action_id: Option<String>,
+    pub asset_slug: Option<String>,
+    pub title: String,
+    pub decision: String,
+    pub reason: String,
+    pub prevented_alert: bool,
+    pub trace_run_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoAutonomousOverviewDto {
+    pub summary: OttoAutonomousSummary,
+    pub by_flow_counts: Vec<OttoAutonomousFlowCount>,
+    pub items: Vec<OttoAutonomousActionItem>,
+}
+
 fn default_wsh_maint_enabled() -> bool {
     true
 }
@@ -1719,6 +1766,206 @@ impl SreDatabase {
         Ok(())
     }
 
+    pub fn get_otto_autonomous_overview(
+        &self,
+        limit: i64,
+        category_filter: Option<&str>,
+    ) -> Result<OttoAutonomousOverviewDto> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, event_type, action_id, asset_slug, decision, reason, trace_run_id, created_at
+             FROM agent_audit_ledger
+             WHERE event_type = 'PRE_ELEVATION_TRIAGE'
+                OR (event_type = 'ACTION_EXECUTION' AND decision IN ('EXECUTED_L2', 'ROLLED_BACK', 'VERIFIED', 'FAILED'))
+                OR event_type IN ('SOAK_VERIFIED', 'SOAK_ROLLBACK', 'WAF_TTL_RECONCILE', 'WAF_LEASE_AUTO_REVERTED')
+             ORDER BY created_at DESC
+             LIMIT 1000",
+        )?;
+
+        let now = Utc::now();
+        let cutoff_24h = now - chrono::Duration::hours(24);
+        let cutoff_7d = now - chrono::Duration::days(7);
+
+        let mut summary = OttoAutonomousSummary::default();
+        let mut flow_stats: std::collections::HashMap<&'static str, (usize, usize, usize)> =
+            std::collections::HashMap::new();
+
+        let flow_defs: [(&'static str, &'static str); 7] = [
+            ("triage_unifi_ghost_mac", "UniFi Ghost-MAC Re-Poll"),
+            ("triage_appliance_reprobe", "Appliance Live Re-Probe"),
+            ("triage_app_health_reprobe", "App Health Re-Probe"),
+            ("triage_backup_grace", "GFS Backup Grace"),
+            ("triage_collector_retry", "Collector Auto-Retry"),
+            ("l2_self_heal", "Autonomous L2 Self-Heals"),
+            ("soak_guard", "Soak & WAF Auto-Guards"),
+        ];
+
+        let mut all_items: Vec<OttoAutonomousActionItem> = Vec::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+
+        for row_res in rows {
+            let (id, event_type, action_id, asset_slug, decision, reason, trace_run_id, created_at) =
+                row_res?;
+
+            let category = match event_type.as_str() {
+                "PRE_ELEVATION_TRIAGE" => "PRE_ELEVATION_TRIAGE",
+                "ACTION_EXECUTION" => "L2_SELF_HEAL",
+                "SOAK_VERIFIED" | "SOAK_ROLLBACK" => "SOAK_GUARD",
+                "WAF_TTL_RECONCILE" | "WAF_LEASE_AUTO_REVERTED" => "WAF_AUTO_DEFENSE",
+                _ => "L2_SELF_HEAL",
+            };
+
+            let prevented_alert =
+                decision == "SUPPRESSED_BENIGN" || decision == "RECOVERED_ON_RETRY";
+            let is_promoted = decision == "PROMOTED_CONFIRMED";
+
+            summary.total_autonomous_count += 1;
+            if prevented_alert {
+                summary.suppressed_alerts_count += 1;
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(created_at.trim()) {
+                    let utc_dt = dt.with_timezone(&Utc);
+                    if utc_dt >= cutoff_24h {
+                        summary.suppressed_alerts_24h += 1;
+                    }
+                    if utc_dt >= cutoff_7d {
+                        summary.suppressed_alerts_7d += 1;
+                    }
+                }
+            }
+            if decision == "RECOVERED_ON_RETRY" {
+                summary.collector_recoveries_count += 1;
+            }
+            if is_promoted {
+                summary.promoted_confirmed_count += 1;
+            }
+            if category == "L2_SELF_HEAL" && decision != "FAILED" {
+                summary.l2_self_heals_count += 1;
+            }
+            if event_type == "SOAK_VERIFIED" {
+                summary.soaks_verified_count += 1;
+            }
+
+            let flow_key: &'static str = match action_id.as_deref() {
+                Some("triage_unifi_ghost_mac") => "triage_unifi_ghost_mac",
+                Some("triage_appliance_reprobe") => "triage_appliance_reprobe",
+                Some("triage_app_health_reprobe") => "triage_app_health_reprobe",
+                Some("triage_backup_grace") => "triage_backup_grace",
+                Some("triage_collector_retry") => "triage_collector_retry",
+                _ if category == "L2_SELF_HEAL" => "l2_self_heal",
+                _ => "soak_guard",
+            };
+            let entry = flow_stats.entry(flow_key).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if prevented_alert {
+                entry.1 += 1;
+            }
+            if is_promoted {
+                entry.2 += 1;
+            }
+
+            let title = match action_id.as_deref() {
+                Some("triage_unifi_ghost_mac") => format!(
+                    "UniFi Ghost-MAC Triage ({})",
+                    asset_slug.as_deref().unwrap_or("LAN")
+                ),
+                Some("triage_appliance_reprobe") => format!(
+                    "Appliance Live Re-Probe ({})",
+                    asset_slug.as_deref().unwrap_or("appliance")
+                ),
+                Some("triage_app_health_reprobe") => format!(
+                    "App Health Re-Probe ({})",
+                    asset_slug.as_deref().unwrap_or("app")
+                ),
+                Some("triage_backup_grace") => "GFS Backup Wake/Schedule Grace".to_string(),
+                Some("triage_collector_retry") => format!(
+                    "Threat Collector Auto-Retry ({})",
+                    asset_slug.as_deref().unwrap_or("collector")
+                ),
+                Some(act) if category == "L2_SELF_HEAL" => format!(
+                    "L2 Self-Heal: {} ({})",
+                    act,
+                    asset_slug.as_deref().unwrap_or("suite")
+                ),
+                _ if event_type == "SOAK_VERIFIED" => format!(
+                    "Post-Deploy Soak Verified ({})",
+                    asset_slug.as_deref().unwrap_or("app")
+                ),
+                _ if event_type == "SOAK_ROLLBACK" => format!(
+                    "Auto-Rollback Triggered ({})",
+                    asset_slug.as_deref().unwrap_or("app")
+                ),
+                _ if category == "WAF_AUTO_DEFENSE" => format!(
+                    "WAF TTL Lease Auto-Reconciled ({})",
+                    asset_slug.as_deref().unwrap_or("zone")
+                ),
+                _ => format!(
+                    "{} ({})",
+                    action_id.as_deref().unwrap_or(&event_type),
+                    asset_slug.as_deref().unwrap_or("system")
+                ),
+            };
+
+            all_items.push(OttoAutonomousActionItem {
+                id,
+                event_type,
+                category: category.to_string(),
+                action_id,
+                asset_slug,
+                title,
+                decision,
+                reason,
+                prevented_alert,
+                trace_run_id,
+                created_at,
+            });
+        }
+
+        let cat_filter_norm = category_filter
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty() && c != "ALL");
+        let max_items = limit.clamp(1, 500) as usize;
+        let items: Vec<OttoAutonomousActionItem> = all_items
+            .into_iter()
+            .filter(|item| {
+                cat_filter_norm
+                    .as_deref()
+                    .map(|c| item.category == c)
+                    .unwrap_or(true)
+            })
+            .take(max_items)
+            .collect();
+
+        let by_flow_counts = flow_defs
+            .into_iter()
+            .map(|(fid, label)| {
+                let (tot, prev, esc) = flow_stats.get(fid).copied().unwrap_or((0, 0, 0));
+                OttoAutonomousFlowCount {
+                    flow_id: fid.to_string(),
+                    label: label.to_string(),
+                    total_count: tot,
+                    prevented_count: prev,
+                    escalated_count: esc,
+                }
+            })
+            .collect();
+
+        Ok(OttoAutonomousOverviewDto {
+            summary,
+            by_flow_counts,
+            items,
+        })
+    }
+
     // ------------------------------------------------------------------------
     // Phase 3: Cloudflare WAF TTL Leases & 1-Click Revert Snapshots
     // ------------------------------------------------------------------------
@@ -3085,5 +3332,116 @@ mod tests {
         assert_eq!(saved.wsh_maintenance_start_hour, 23);
         assert_eq!(saved.wsh_maintenance_end_hour, 23);
         assert!(saved.wsh_escalate_high_risk_apt);
+    }
+
+    #[test]
+    fn test_get_otto_autonomous_overview_aggregation() {
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        // Seed routine noise that MUST be excluded from autonomous self-heals dashboard
+        db.append_otto_audit(
+            "UPGRADE_RADAR_SCAN",
+            Some("stage_worktree_patch"),
+            Some("fleet"),
+            "OK",
+            "Upgrade Radar scanned 9 apps",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "POLICY_CHANGE",
+            Some("wsh_reboot_host"),
+            Some("wsh"),
+            "L2_AUTO",
+            "Mode switched",
+            None,
+        )
+        .unwrap();
+
+        // Seed pre-elevation triage suppressions, collector recovery, confirmed escalation, L2 heal, soak
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_unifi_ghost_mac"),
+            Some("10:63:B9:FE:00:6B"),
+            "SUPPRESSED_BENIGN",
+            "IP-less MAC vanished on 10s re-poll",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_appliance_reprobe"),
+            Some("appliance:genmon"),
+            "SUPPRESSED_BENIGN",
+            "Genmon responded ONLINE on 4s re-probe",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_collector_retry"),
+            Some("unifi"),
+            "RECOVERED_ON_RETRY",
+            "UniFi collector succeeded on auto-retry",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_unifi_ghost_mac"),
+            Some("DE:AD:BE:EF:00:99"),
+            "PROMOTED_CONFIRMED",
+            "MAC obtained privileged IP 172.25.25.99",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("wsh_apt_dist_upgrade"),
+            Some("wsh"),
+            "EXECUTED_L2",
+            r#"{"exitCode":0,"rebootRequired":false,"verified":true}"#,
+            Some("trace-1"),
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "SOAK_VERIFIED",
+            Some("rollback_n3_db_safe"),
+            Some("spendy"),
+            "HEALTHY_VERIFIED",
+            "Release passed 15m soak",
+            Some("trace-2"),
+        )
+        .unwrap();
+
+        let overview = db
+            .get_otto_autonomous_overview(50, None)
+            .expect("query autonomous overview");
+
+        assert_eq!(overview.summary.total_autonomous_count, 6);
+        assert_eq!(overview.summary.suppressed_alerts_count, 3);
+        assert_eq!(overview.summary.suppressed_alerts_24h, 3);
+        assert_eq!(overview.summary.suppressed_alerts_7d, 3);
+        assert_eq!(overview.summary.l2_self_heals_count, 1);
+        assert_eq!(overview.summary.soaks_verified_count, 1);
+        assert_eq!(overview.summary.collector_recoveries_count, 1);
+        assert_eq!(overview.summary.promoted_confirmed_count, 1);
+        assert_eq!(overview.items.len(), 6);
+        assert!(overview.items.iter().any(|i| i.category == "PRE_ELEVATION_TRIAGE" && i.prevented_alert));
+        assert!(overview.items.iter().any(|i| i.category == "L2_SELF_HEAL"));
+        assert!(overview.items.iter().any(|i| i.category == "SOAK_GUARD"));
+
+        let flow_ghost = overview
+            .by_flow_counts
+            .iter()
+            .find(|f| f.flow_id == "triage_unifi_ghost_mac")
+            .expect("ghost mac flow count");
+        assert_eq!(flow_ghost.total_count, 2);
+        assert_eq!(flow_ghost.prevented_count, 1);
+
+        let triage_only = db
+            .get_otto_autonomous_overview(50, Some("PRE_ELEVATION_TRIAGE"))
+            .expect("filtered overview");
+        assert_eq!(triage_only.items.len(), 4);
+        assert!(triage_only.items.iter().all(|i| i.category == "PRE_ELEVATION_TRIAGE"));
     }
 }

@@ -1456,11 +1456,31 @@ pub fn plan_pushover_batches_from_sync(
                 .as_deref()
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
+            let prev_bk = db.get_pushover_alert_state("backup:gfs").ok().flatten();
+            if fp.is_none() {
+                if let Some(ref p) = prev_bk {
+                    if !p.is_failing && p.consecutive_count > 0 && p.fingerprint.starts_with("missed:") {
+                        let _ = db.append_otto_audit(
+                            "PRE_ELEVATION_TRIAGE",
+                            Some("triage_backup_grace"),
+                            Some("backup:gfs"),
+                            "SUPPRESSED_BENIGN",
+                            "Otto First-Pass Triage: GFS backup completed during wake/schedule catch-up grace window; prevented false alert",
+                            None,
+                        );
+                    }
+                }
+            }
+            let backup_debounce = if fp.map(|s| s.starts_with("missed:")).unwrap_or(false) {
+                2
+            } else {
+                1
+            };
             match evaluate_incident_key(
                 db,
                 "backup:gfs",
                 fp,
-                1,
+                backup_debounce,
                 |prev, curr| prev != curr,
                 &now_iso,
             ) {
@@ -2039,6 +2059,158 @@ pub async fn send_test_pushover_notification(
     Ok(receipt)
 }
 
+/// Identifies appliances and single-app (`simultaneous_failures < 3`) health failures that
+/// are on the threshold of triggering a Pushover alert on this sync tick, so Otto can run
+/// a live pre-elevation verification re-probe before waking the user.
+pub fn find_pending_pre_elevation_candidates(
+    db: &SreDatabase,
+    prefs: &PushoverPreferences,
+    input: &SyncAlertEvaluationInput,
+) -> (Vec<ApplianceObservationDto>, Vec<AppHealthObservationDto>) {
+    if !prefs.enabled || !prefs.categories.app_and_host_failures || input.maintenance_suppressed {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut cand_appliances = Vec::new();
+    if let Some(ref appliances) = input.appliances {
+        for appl in appliances {
+            if appl.status.eq_ignore_ascii_case("ONLINE") {
+                continue;
+            }
+            let key = format!("appliance:{}", appl.key);
+            let prev = db.get_pushover_alert_state(&key).ok().flatten();
+            let was_active = prev.as_ref().map(|r| r.is_failing).unwrap_or(false);
+            let prev_count = prev
+                .as_ref()
+                .filter(|r| r.fingerprint != "ok")
+                .map(|r| r.consecutive_count)
+                .unwrap_or(0);
+            if !was_active && prev_count.saturating_add(1) >= 2 {
+                cand_appliances.push(appl.clone());
+            }
+        }
+    }
+
+    let mut cand_apps = Vec::new();
+    if let Some(ref apps) = input.apps {
+        let simultaneous_failures = apps.iter().filter(|a| a.status != "healthy").count();
+        // >= 3 simultaneous app failures indicate a systemic outage and MUST alert immediately
+        if simultaneous_failures > 0 && simultaneous_failures < 3 {
+            for app in apps {
+                if app.status == "healthy" || app.base_path.trim().is_empty() {
+                    continue;
+                }
+                let key = format!("app_health:{}", app.slug);
+                let prev = db.get_pushover_alert_state(&key).ok().flatten();
+                let was_active = prev.as_ref().map(|r| r.is_failing).unwrap_or(false);
+                let prev_count = prev
+                    .as_ref()
+                    .filter(|r| r.fingerprint != "ok")
+                    .map(|r| r.consecutive_count)
+                    .unwrap_or(0);
+                if !was_active && prev_count.saturating_add(1) >= 2 {
+                    cand_apps.push(app.clone());
+                }
+            }
+        }
+    }
+
+    (cand_appliances, cand_apps)
+}
+
+/// Applies Otto's live appliance re-probe verdicts to `input` and `pushover_alert_state`,
+/// recording `PRE_ELEVATION_TRIAGE` entries in `agent_audit_ledger`.
+pub fn apply_appliance_reprobe_verdict(
+    db: &SreDatabase,
+    input: &mut SyncAlertEvaluationInput,
+    reprobed: &[ApplianceObservationDto],
+) {
+    let Some(ref mut appliances) = input.appliances else {
+        return;
+    };
+    for fresh in reprobed {
+        let key = format!("appliance:{}", fresh.key);
+        if let Some(existing) = appliances.iter_mut().find(|a| a.key == fresh.key) {
+            existing.status = fresh.status.clone();
+        }
+        if fresh.status.eq_ignore_ascii_case("ONLINE") {
+            let _ = db.upsert_pushover_alert_state(&key, "ok", false, 0, None);
+            let _ = db.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_appliance_reprobe"),
+                Some(&key),
+                "SUPPRESSED_BENIGN",
+                &format!(
+                    "Otto First-Pass Triage: {} ({}) responded ONLINE on live 4s re-probe; suppressed Pushover alert.",
+                    fresh.name, fresh.host
+                ),
+                None,
+            );
+        } else {
+            let _ = db.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_appliance_reprobe"),
+                Some(&key),
+                "PROMOTED_CONFIRMED",
+                &format!(
+                    "Otto First-Pass Triage: {} ({}) remained OFFLINE on live 4s re-probe; confirmed alert elevation.",
+                    fresh.name, fresh.host
+                ),
+                None,
+            );
+        }
+    }
+}
+
+/// Applies Otto's live `/api/health` re-probe verdicts `(slug, is_healthy, status_label)` to
+/// `input` and `pushover_alert_state`, recording `PRE_ELEVATION_TRIAGE` entries.
+pub fn apply_app_health_reprobe_verdict(
+    db: &SreDatabase,
+    input: &mut SyncAlertEvaluationInput,
+    reprobed: &[(String, bool, String)],
+) {
+    let Some(ref mut apps) = input.apps else {
+        return;
+    };
+    for (slug, is_healthy, status_label) in reprobed {
+        let key = format!("app_health:{}", slug);
+        if let Some(existing) = apps.iter_mut().find(|a| &a.slug == slug) {
+            if *is_healthy {
+                existing.status = "healthy".to_string();
+                existing.detail = None;
+            } else {
+                existing.status = status_label.clone();
+            }
+        }
+        if *is_healthy {
+            let _ = db.upsert_pushover_alert_state(&key, "ok", false, 0, None);
+            let _ = db.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_app_health_reprobe"),
+                Some(slug),
+                "SUPPRESSED_BENIGN",
+                &format!(
+                    "Otto First-Pass Triage: {} /api/health returned healthy on live 4s re-probe; suppressed Pushover alert.",
+                    slug
+                ),
+                None,
+            );
+        } else {
+            let _ = db.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_app_health_reprobe"),
+                Some(slug),
+                "PROMOTED_CONFIRMED",
+                &format!(
+                    "Otto First-Pass Triage: {} /api/health remained {} on live 4s re-probe; confirmed alert elevation.",
+                    slug, status_label
+                ),
+                None,
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn evaluate_and_notify_sync(
     db: tauri::State<'_, Arc<Mutex<SreDatabase>>>,
@@ -2094,9 +2266,9 @@ pub async fn evaluate_and_notify_sync(
         });
     }
 
-    let planned_batches = {
+    let mut sanitized_input = input.clone();
+    let (cand_appliances, cand_apps, kill_switch_active) = {
         let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
-        let mut sanitized_input = input.clone();
         if let Some(ref mut bk) = sanitized_input.backup {
             if let Some(ref key) = bk.incident_key {
                 let dismissed = load_dismissed_backup_keys(&guard);
@@ -2105,6 +2277,63 @@ pub async fn evaluate_and_notify_sync(
                 }
             }
         }
+        let ks = guard
+            .get_otto_state()
+            .map(|s| s.kill_switch_active)
+            .unwrap_or(false);
+        let (ca, cp) = find_pending_pre_elevation_candidates(&guard, &prefs, &sanitized_input);
+        (ca, cp, ks)
+    };
+
+    if !kill_switch_active && (!cand_appliances.is_empty() || !cand_apps.is_empty()) {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let reprobed_appliances: Vec<ApplianceObservationDto> = if !cand_appliances.is_empty() {
+            let tuples: Vec<(String, String, String)> = cand_appliances
+                .iter()
+                .map(|a| (a.key.clone(), a.name.clone(), a.host.clone()))
+                .collect();
+            crate::commands::monitor::probe_appliances(tuples, Some(2500))
+                .await
+                .into_iter()
+                .map(|res| ApplianceObservationDto {
+                    key: res.key,
+                    name: res.name,
+                    host: res.host,
+                    status: res.status,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut reprobed_apps: Vec<(String, bool, String)> = Vec::new();
+        for app in &cand_apps {
+            let clean_bp = app.base_path.trim().trim_end_matches('/');
+            let url = format!("https://wsh.panoramadr.com{}/api/health", clean_bp);
+            let res = crate::commands::monitor::probe_app_health(
+                app.slug.clone(),
+                url,
+                Some(4000),
+                None,
+                None,
+            )
+            .await;
+            let is_healthy = res.status == "healthy";
+            reprobed_apps.push((app.slug.clone(), is_healthy, res.status));
+        }
+
+        let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
+        if !reprobed_appliances.is_empty() {
+            apply_appliance_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_appliances);
+        }
+        if !reprobed_apps.is_empty() {
+            apply_app_health_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_apps);
+        }
+    }
+
+    let planned_batches = {
+        let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
         plan_pushover_batches_from_sync(&guard, &prefs, &verdict, &sanitized_input, chrono::Utc::now())
     };
 
