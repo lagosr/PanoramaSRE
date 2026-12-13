@@ -2198,9 +2198,22 @@ impl SreDatabase {
         }
 
         if reconciled > 0 {
+            let preview_ids: Vec<String> = updates
+                .iter()
+                .take(6)
+                .map(|(id, sev, disp)| format!("{}->{}/{}", id, sev, disp))
+                .collect();
+            let extra = if updates.len() > 6 {
+                format!(" (+{} more)", updates.len() - 6)
+            } else {
+                String::new()
+            };
             let summary = format!(
-                "Reconciled {} stale HIGH/ACTIVE threat actor(s) whose findings were adjudicated LOW/RESOLVED (at {})",
-                reconciled, now_iso
+                "Reconciled {} stale HIGH/ACTIVE threat actor(s) with 0 origin_200s and no remaining ACTIVE HIGH/CRITICAL findings [{}]{} (at {})",
+                reconciled,
+                preview_ids.join(", "),
+                extra,
+                now_iso
             );
             let _ = self.append_otto_audit(
                 "PRE_ELEVATION_TRIAGE",

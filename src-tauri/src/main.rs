@@ -7773,6 +7773,162 @@ mod tests {
     }
 
     #[test]
+    fn test_autonomous_overview_hydrates_reasoning_steps_and_trace_thinking() {
+        use panorama_sre_lib::db::{ThreatActorRow, ThreatFindingRow};
+
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        let now_iso = "2026-12-13T18:53:15Z";
+
+        // 1. Pre-elevation triage items (trace_run_id = None -> DETERMINISTIC_GATE)
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_appliance_reprobe"),
+            Some("appliance:genmon"),
+            "SUPPRESSED_BENIGN",
+            "Otto First-Pass Triage: Generator Monitor (genmon.panoramadr.com) responded ONLINE on live 4s re-probe; suppressed Pushover alert.",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_backup_grace"),
+            Some("backup:gfs"),
+            "SUPPRESSED_BENIGN",
+            "Otto First-Pass Triage: GFS backup completed during wake/schedule catch-up grace window; prevented false alert",
+            None,
+        )
+        .unwrap();
+
+        // 2. Stale HIGH/ACTIVE actor reconciliation should include reconciled IPs in reason + triage steps
+        db.upsert_threat_actor(&ThreatActorRow {
+            id: "206.189.233.36".into(),
+            actor_type: "IP".into(),
+            ip_address: Some("206.189.233.36".into()),
+            asn: Some("14061".into()),
+            as_org: Some("DigitalOcean, LLC".into()),
+            country: Some("US".into()),
+            intel_tags_json: "[]".into(),
+            intel_summary: None,
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            runs_seen: 1,
+            total_requests: 31,
+            total_origin_200s: 0,
+            highest_severity: "HIGH".into(),
+            latest_classification: Some("OPPORTUNISTIC_SCANNER".into()),
+            target_hosts_json: "[]".into(),
+            sample_paths_json: "[]".into(),
+            disposition: "ACTIVE".into(),
+            snoozed_until: None,
+        })
+        .unwrap();
+        db.replace_threat_findings_for_run(
+            "run-adj-trace",
+            &[ThreatFindingRow {
+                id: "f-206".into(),
+                run_id: "run-adj-trace".into(),
+                source_layer: "CLOUDFLARE".into(),
+                rule_id: "SECRET_EXPLOIT_PROBE".into(),
+                severity: "LOW".into(),
+                category: "HTTP_ATTACK".into(),
+                title: "Redirected probe".into(),
+                summary: "Edge 301".into(),
+                host: Some("wsh.panoramadr.com".into()),
+                actor_ip: Some("206.189.233.36".into()),
+                actor_asn: Some("14061".into()),
+                ray_ids_json: "[]".into(),
+                evidence_json: "{}".into(),
+                created_at: now_iso.into(),
+                disposition: "DETECTION_DEFECT_SUSPECTED".into(),
+                snoozed_until: None,
+                resolved_at: Some(now_iso.into()),
+                resolution_note: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(db.reconcile_stale_adjudicated_threat_actors(now_iso).unwrap(), 1);
+
+        // 3. Trace-linked ACTION_EXECUTION with real agent_trace_steps + thinking_summary_md
+        let trace_id = db
+            .create_otto_trace_run("AUTO", "UPGRADE", Some("wsh"), Some("gemini-4-neon"), Some("high"))
+            .unwrap();
+        db.append_otto_trace_step(
+            &trace_id,
+            0,
+            "POLICY_KERNEL",
+            "Execution-time Policy Kernel re-check for 'wsh_apt_dist_upgrade' (L2_AUTO) -> AllowL2Auto",
+            "OK",
+            12,
+            Some("Verified APT package list has 0 high-risk blockers and host uptime is stable."),
+            None,
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &trace_id,
+            1,
+            "EXECUTE",
+            "WSH DietPi APT dist-upgrade completed cleanly (no reboot required).",
+            "OK",
+            450,
+            None,
+            Some(r#"{"exitCode":0,"verified":true}"#),
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("wsh_apt_dist_upgrade"),
+            Some("wsh"),
+            "EXECUTED_L2",
+            r#"{"exitCode":0,"rebootRequired":false,"verified":true}"#,
+            Some(&trace_id),
+        )
+        .unwrap();
+
+        let overview = db.get_otto_autonomous_overview(50, None).unwrap();
+
+        let trace_item = overview
+            .items
+            .iter()
+            .find(|i| i.trace_run_id.as_deref() == Some(&trace_id))
+            .expect("trace-linked L2 item");
+        assert_eq!(trace_item.evaluation_mode, "LLM_AND_POLICY");
+        assert!(
+            trace_item
+                .thinking_summary_md
+                .as_deref()
+                .unwrap_or("")
+                .contains("0 high-risk blockers"),
+            "Expected thinking_summary_md hydrated from agent_trace_steps"
+        );
+        assert_eq!(trace_item.reasoning_steps.len(), 2);
+        assert_eq!(trace_item.reasoning_steps[0].step_type, "POLICY_KERNEL");
+
+        let genmon_item = overview
+            .items
+            .iter()
+            .find(|i| i.action_id.as_deref() == Some("triage_appliance_reprobe"))
+            .expect("genmon triage item");
+        assert_eq!(genmon_item.evaluation_mode, "DETERMINISTIC_GATE");
+        assert_eq!(genmon_item.reasoning_steps.len(), 3);
+        assert_eq!(genmon_item.reasoning_steps[0].step_type, "TRIGGER");
+        assert_eq!(genmon_item.reasoning_steps[1].step_type, "CHECK");
+        assert_eq!(genmon_item.reasoning_steps[2].step_type, "VERDICT");
+        assert!(genmon_item.reasoning_steps[1].detail.contains("appliance:genmon"));
+
+        let actor_item = overview
+            .items
+            .iter()
+            .find(|i| i.action_id.as_deref() == Some("triage_actor_reconcile"))
+            .expect("actor reconcile triage item");
+        assert_eq!(actor_item.evaluation_mode, "DETERMINISTIC_GATE");
+        assert_eq!(actor_item.reasoning_steps.len(), 3);
+        assert!(
+            actor_item.reason.contains("206.189.233.36"),
+            "Reconcile reason should include reconciled actor IP(s)"
+        );
+    }
+
+    #[test]
     fn test_slice2_backup_grace_window_and_missed_backup_debounce() {
         use chrono::TimeZone;
         use panorama_sre_lib::commands::ledger::compute_7d_window;

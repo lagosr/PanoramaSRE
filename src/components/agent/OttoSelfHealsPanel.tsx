@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
 import {
   Activity,
+  BrainCircuit,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,16 +17,20 @@ import {
   Wrench,
 } from 'lucide-react';
 import { CustomSelect } from '../ui/CustomSelect';
+import { OttoMarkdownRenderer } from './OttoMarkdownRenderer';
 import { formatLocalDateTime, formatRelativeTime } from '../../lib/formatters';
 import type {
   OttoAutonomousActionItem,
   OttoAutonomousOverviewDto,
+  OttoAutonomousReasoningStep,
   OttoContextSeed,
+  OttoTraceDetailDto,
 } from '../../lib/types';
 
 interface OttoSelfHealsPanelProps {
   overview: OttoAutonomousOverviewDto | null;
   isLoading?: boolean;
+  initialExpandedIds?: string[];
   onRefresh: () => Promise<void>;
   onInspectTrace: (traceRunId: string) => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
@@ -185,9 +191,144 @@ function categoryBadgeLabel(category: string): string {
   }
 }
 
+export interface AutonomousReasoningModel {
+  modeLabel: string;
+  modeBadgeVariant: 'success' | 'info' | 'warning' | 'danger' | 'neutral';
+  thinkingSummaryMd: string | null;
+  steps: OttoAutonomousReasoningStep[];
+  rawDetails: string | null;
+}
+
+function summarizePayloadText(raw?: string | null): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  const parsed = formatAutonomousReason(trimmed);
+  return parsed.summary || trimmed;
+}
+
+function buildFallbackReasoningSteps(
+  item: OttoAutonomousActionItem,
+  formattedSummary: string
+): OttoAutonomousReasoningStep[] {
+  const target = item.assetSlug || 'system';
+  const verdictStatus =
+    item.decision === 'FAILED' || item.decision === 'ROLLED_BACK'
+      ? 'FAILED'
+      : item.decision === 'PROMOTED_CONFIRMED'
+      ? 'WARN'
+      : 'OK';
+
+  return [
+    {
+      stepType: 'TRIGGER',
+      title: 'Trigger Signal Observed',
+      detail: `Otto evaluated '${item.actionId || item.eventType}' for ${target}.`,
+      status: 'OK',
+    },
+    {
+      stepType: 'CHECK',
+      title:
+        item.category === 'PRE_ELEVATION_TRIAGE'
+          ? 'Pre-Elevation Verification Gate ($0 LLM)'
+          : 'Policy Kernel & Runtime Validation',
+      detail:
+        item.category === 'PRE_ELEVATION_TRIAGE'
+          ? `Verified live telemetry before alerting or escalating ${target}.`
+          : `Validated Kill-Switch, Circuit Breaker, cooldowns, and invariants for ${target}.`,
+      status: 'OK',
+    },
+    {
+      stepType: 'VERDICT',
+      title: `Decision: ${item.decision}`,
+      detail: formattedSummary,
+      status: verdictStatus,
+    },
+  ];
+}
+
+export function buildAutonomousReasoningModel(
+  item: OttoAutonomousActionItem,
+  traceDetail?: OttoTraceDetailDto | null
+): AutonomousReasoningModel {
+  const formatted = formatAutonomousReason(item.reason);
+
+  const traceSteps = traceDetail?.steps ?? [];
+  const traceThoughts = traceSteps
+    .map((s) => (s.thinkingSummaryMd || '').trim())
+    .filter(Boolean);
+
+  const thinkingSummaryMd =
+    (traceThoughts.length > 0 ? traceThoughts.join('\n\n') : null) ??
+    (item.thinkingSummaryMd && item.thinkingSummaryMd.trim()
+      ? item.thinkingSummaryMd.trim()
+      : null);
+
+  const steps: OttoAutonomousReasoningStep[] =
+    traceSteps.length > 0
+      ? traceSteps.map((s) => ({
+          stepType: s.stepType,
+          title: s.title,
+          detail:
+            (s.thinkingSummaryMd && s.thinkingSummaryMd.trim()) ||
+            summarizePayloadText(s.structuredPayloadJson) ||
+            s.title,
+          status: s.status,
+        }))
+      : item.reasoningSteps && item.reasoningSteps.length > 0
+      ? item.reasoningSteps
+      : buildFallbackReasoningSteps(item, formatted.summary);
+
+  const hasLlmThinking =
+    Boolean(thinkingSummaryMd) ||
+    item.evaluationMode === 'LLM_AND_POLICY' ||
+    steps.some((s) => s.stepType.toUpperCase() === 'LLM_THINKING');
+
+  const isPolicyMode =
+    item.evaluationMode === 'POLICY_KERNEL' ||
+    Boolean(item.traceRunId) ||
+    item.category === 'L2_SELF_HEAL' ||
+    item.category === 'SOAK_GUARD' ||
+    item.category === 'WAF_AUTO_DEFENSE';
+
+  const modeLabel = hasLlmThinking
+    ? 'Deep-Thinking + Policy Kernel'
+    : isPolicyMode
+    ? 'Policy Kernel Guard'
+    : 'Deterministic Gate · $0 LLM';
+
+  const modeBadgeVariant: 'success' | 'info' | 'neutral' = hasLlmThinking
+    ? 'info'
+    : isPolicyMode
+    ? 'neutral'
+    : 'success';
+
+  const tracePayloadFallback =
+    traceSteps
+      .map((s) => (s.structuredPayloadJson || '').trim())
+      .filter(Boolean)
+      .pop() || null;
+
+  return {
+    modeLabel,
+    modeBadgeVariant,
+    thinkingSummaryMd,
+    steps,
+    rawDetails: formatted.rawDetails ?? tracePayloadFallback,
+  };
+}
+
+function stepStatusVariant(status: string): 'success' | 'danger' | 'warning' | 'neutral' {
+  const up = status.trim().toUpperCase();
+  if (up === 'OK' || up === 'PASS' || up === 'VERIFIED' || up === 'COMPLETED') return 'success';
+  if (up === 'FAILED' || up === 'BLOCKED' || up === 'ERROR') return 'danger';
+  if (up === 'WARN' || up === 'DEFERRED') return 'warning';
+  return 'neutral';
+}
+
 export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
   overview,
   isLoading = false,
+  initialExpandedIds = [],
   onRefresh,
   onInspectTrace,
   onAskOtto,
@@ -195,7 +336,15 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [onlyPrevented, setOnlyPrevented] = useState<boolean>(false);
-  const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>({});
+  const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const id of initialExpandedIds) {
+      initial[id] = true;
+    }
+    return initial;
+  });
+  const [traceDetailsById, setTraceDetailsById] = useState<Record<string, OttoTraceDetailDto | null>>({});
+  const [loadingTraceIds, setLoadingTraceIds] = useState<Record<string, boolean>>({});
 
   const summary = overview?.summary ?? {
     totalAutonomousCount: 0,
@@ -221,8 +370,46 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
     });
   }, [overview?.items, categoryFilter, searchQuery, onlyPrevented]);
 
-  const toggleDetails = (id: string) => {
-    setExpandedDetailIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  const ensureTraceLoaded = (traceRunId?: string | null) => {
+    if (!traceRunId) return;
+    if (traceRunId in traceDetailsById || loadingTraceIds[traceRunId]) return;
+    setLoadingTraceIds((prev) => ({ ...prev, [traceRunId]: true }));
+    void invoke<OttoTraceDetailDto | null>('get_otto_trace_detail', { traceRunId })
+      .then((res) => {
+        setTraceDetailsById((prev) => ({ ...prev, [traceRunId]: res ?? null }));
+      })
+      .catch(() => {
+        setTraceDetailsById((prev) => ({ ...prev, [traceRunId]: null }));
+      })
+      .finally(() => {
+        setLoadingTraceIds((prev) => ({ ...prev, [traceRunId]: false }));
+      });
+  };
+
+  const toggleDetails = (item: OttoAutonomousActionItem) => {
+    const nextExpanded = !expandedDetailIds[item.id];
+    setExpandedDetailIds((prev) => ({ ...prev, [item.id]: nextExpanded }));
+    if (nextExpanded && item.traceRunId) {
+      ensureTraceLoaded(item.traceRunId);
+    }
+  };
+
+  const areAllFilteredExpanded =
+    filteredItems.length > 0 && filteredItems.every((item) => Boolean(expandedDetailIds[item.id]));
+
+  const handleToggleExpandAll = () => {
+    if (areAllFilteredExpanded) {
+      setExpandedDetailIds({});
+    } else {
+      const next: Record<string, boolean> = { ...expandedDetailIds };
+      for (const item of filteredItems) {
+        next[item.id] = true;
+        if (item.traceRunId) {
+          ensureTraceLoaded(item.traceRunId);
+        }
+      }
+      setExpandedDetailIds(next);
+    }
   };
 
   return (
@@ -368,7 +555,21 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {filteredItems.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleExpandAll}
+                className="btn-secondary text-xs px-3 py-1.5 min-h-[36px] flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+              >
+                {areAllFilteredExpanded ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                <span>{areAllFilteredExpanded ? 'Collapse All' : 'Expand All Reasoning'}</span>
+              </button>
+            )}
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               Prevented Alerts Only
             </span>
@@ -397,13 +598,20 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
             {filteredItems.map((item) => {
               const formatted = formatAutonomousReason(item.reason);
               const isExpanded = Boolean(expandedDetailIds[item.id]);
+              const loadedTrace = item.traceRunId ? traceDetailsById[item.traceRunId] : undefined;
+              const isLoadingTrace = Boolean(item.traceRunId && loadingTraceIds[item.traceRunId]);
+              const reasoning = buildAutonomousReasoningModel(item, loadedTrace);
               return (
                 <div
                   key={item.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-2"
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-2.5"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1 min-w-0 flex-1">
+                    <div
+                      className="space-y-1 min-w-0 flex-1 cursor-pointer"
+                      onClick={() => toggleDetails(item)}
+                      title="Click to expand or collapse Otto's reasoning"
+                    >
                       <div className="flex flex-wrap items-center gap-2">
                         <StatusBadge
                           label={decisionBadgeLabel(item)}
@@ -433,25 +641,26 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                         <div>{formatLocalDateTime(item.createdAt)}</div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {formatted.rawDetails && (
-                          <button
-                            type="button"
-                            onClick={() => toggleDetails(item.id)}
-                            className="btn-ghost text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap"
-                          >
-                            {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                            <span>Details</span>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          data-testid={`selfheal-expand-${item.id}`}
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleDetails(item)}
+                          className="btn-tonal text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                          <BrainCircuit className="w-3.5 h-3.5" />
+                          <span>Reasoning</span>
+                        </button>
                         {item.traceRunId && (
                           <button
                             type="button"
                             onClick={() => onInspectTrace(item.traceRunId!)}
-                            className="btn-secondary text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap"
+                            className="btn-secondary text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                           >
                             <Eye className="w-3.5 h-3.5" />
                             <span>Inspect Trace</span>
@@ -486,7 +695,7 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                                 ],
                               })
                             }
-                            className="btn-ghost text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap"
+                            className="btn-ghost text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
                             <span>Ask Otto</span>
@@ -496,10 +705,92 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                     </div>
                   </div>
 
-                  {formatted.rawDetails && isExpanded && (
-                    <pre className="mt-2 p-3 rounded-lg bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto whitespace-pre-wrap">
-                      {formatted.rawDetails}
-                    </pre>
+                  {isExpanded && (
+                    <div
+                      data-testid={`selfheal-reasoning-${item.id}`}
+                      className="mt-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <BrainCircuit className="w-4 h-4 text-[var(--color-accent-text)] shrink-0" />
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                            Otto&apos;s Reasoning Chain
+                          </span>
+                          <StatusBadge
+                            label={reasoning.modeLabel}
+                            variant={reasoning.modeBadgeVariant}
+                          />
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          {loadedTrace?.run?.modelUsed
+                            ? `${loadedTrace.run.modelUsed} · ${loadedTrace.run.durationMs}ms`
+                            : item.traceRunId
+                            ? `Trace ${item.traceRunId}`
+                            : `Audit ${item.id}`}
+                        </div>
+                      </div>
+
+                      {isLoadingTrace && (
+                        <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                          Loading full trace reasoning steps...
+                        </div>
+                      )}
+
+                      {reasoning.thinkingSummaryMd && (
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-accent-text)]">
+                            Deep-Thinking Summary
+                          </div>
+                          <OttoMarkdownRenderer
+                            markdown={reasoning.thinkingSummaryMd}
+                            variant="thinking"
+                          />
+                        </div>
+                      )}
+
+                      <div className="space-y-2">
+                        {reasoning.steps.map((step, idx) => (
+                          <div
+                            key={`${item.id}-step-${idx}`}
+                            className="flex items-start gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5"
+                          >
+                            <span className="w-5 h-5 rounded-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-mono font-bold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                              {idx + 1}
+                            </span>
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300">
+                                    {step.stepType}
+                                  </span>
+                                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                    {step.title}
+                                  </span>
+                                </div>
+                                <StatusBadge
+                                  label={step.status}
+                                  variant={stepStatusVariant(step.status)}
+                                />
+                              </div>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 break-words">
+                                {step.detail}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {reasoning.rawDetails && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            Raw Execution / Telemetry Output
+                          </div>
+                          <pre className="p-3 rounded-lg bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto whitespace-pre-wrap">
+                            {reasoning.rawDetails}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               );

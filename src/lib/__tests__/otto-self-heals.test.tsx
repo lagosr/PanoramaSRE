@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   OttoSelfHealsPanel,
+  buildAutonomousReasoningModel,
   filterAutonomousActions,
   formatAutonomousReason,
 } from '../../components/agent/OttoSelfHealsPanel';
@@ -251,5 +252,81 @@ describe('Otto Autonomous Self-Heals & Pre-Elevation Triage Dashboard', () => {
 
     expect(html).toContain('Self-Heals &amp; Triage (5)');
     expect(html).toContain('Autonomous Self-Heals &amp; Pre-Elevation Triage');
+  });
+
+  it('builds structured reasoning chains and renders expandable Otto thinking on every entry', () => {
+    const overview = makeAutonomousOverview();
+    overview.items[0] = {
+      ...overview.items[0],
+      evaluationMode: 'DETERMINISTIC_GATE',
+      reasoningSteps: [
+        {
+          stepType: 'TRIGGER',
+          title: 'Ephemeral Client Sighting Detected',
+          detail: 'UniFi controller reported client 10:63:B9:FE:00:6B without steady IP.',
+          status: 'OK',
+        },
+        {
+          stepType: 'CHECK',
+          title: '10s Re-Poll & Privilege Signal Check',
+          detail: 'Re-polled UniFi stations; client vanished with 0 CEF/SSH/Auth anomalies.',
+          status: 'OK',
+        },
+        {
+          stepType: 'VERDICT',
+          title: 'Decision: SUPPRESSED_BENIGN',
+          detail: overview.items[0].reason,
+          status: 'OK',
+        },
+      ],
+    };
+    overview.items[1] = {
+      ...overview.items[1],
+      evaluationMode: 'LLM_AND_POLICY',
+      thinkingSummaryMd: 'Verified 0 high-risk APT blockers and host health nominal before L2 upgrade.',
+      reasoningSteps: [
+        {
+          stepType: 'POLICY_KERNEL',
+          title: 'Policy Kernel re-check -> AllowL2Auto',
+          detail: 'No Kill-Switch, no Circuit Breaker, maintenance window satisfied.',
+          status: 'OK',
+        },
+      ],
+    };
+
+    const triageModel = buildAutonomousReasoningModel(overview.items[0]);
+    expect(triageModel.modeLabel).toContain('Deterministic Gate');
+    expect(triageModel.steps).toHaveLength(3);
+
+    const llmModel = buildAutonomousReasoningModel(overview.items[1]);
+    expect(llmModel.modeLabel).toContain('Deep-Thinking');
+    expect(llmModel.thinkingSummaryMd).toContain('0 high-risk APT blockers');
+    expect(llmModel.rawDetails).toContain('1 upgraded');
+
+    // Item without backend-hydrated steps still gets deterministic fallback steps
+    const fallbackModel = buildAutonomousReasoningModel(overview.items[3]);
+    expect(fallbackModel.steps.length).toBeGreaterThanOrEqual(3);
+
+    const html = renderToStaticMarkup(
+      <OttoSelfHealsPanel
+        overview={overview}
+        initialExpandedIds={['audit-1', 'audit-2']}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onInspectTrace={vi.fn()}
+        onAskOtto={vi.fn()}
+      />
+    );
+
+    // Every entry (including audit-1..audit-4) exposes an expand toggle
+    for (const item of overview.items) {
+      expect(html).toContain(`data-testid="selfheal-expand-${item.id}"`);
+    }
+    expect(html).toContain('data-testid="selfheal-reasoning-audit-1"');
+    expect(html).toContain('data-testid="selfheal-reasoning-audit-2"');
+    expect(html).toContain('Otto&#x27;s Reasoning Chain');
+    expect(html).toContain('Ephemeral Client Sighting Detected');
+    expect(html).toContain('0 high-risk APT blockers');
+    expect(html).toContain('bg-slate-50 dark:bg-[#050b14]');
+    expect(html).not.toContain('<select');
   });
 });

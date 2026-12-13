@@ -277,6 +277,15 @@ pub struct OttoAutonomousSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OttoAutonomousReasoningStep {
+    pub step_type: String,
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OttoAutonomousActionItem {
     pub id: String,
     pub event_type: String,
@@ -289,6 +298,12 @@ pub struct OttoAutonomousActionItem {
     pub prevented_alert: bool,
     pub trace_run_id: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub evaluation_mode: String,
+    #[serde(default)]
+    pub thinking_summary_md: Option<String>,
+    #[serde(default)]
+    pub reasoning_steps: Vec<OttoAutonomousReasoningStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1934,14 +1949,18 @@ impl SreDatabase {
                 prevented_alert,
                 trace_run_id,
                 created_at,
+                evaluation_mode: String::new(),
+                thinking_summary_md: None,
+                reasoning_steps: Vec::new(),
             });
         }
+        drop(stmt);
 
         let cat_filter_norm = category_filter
             .map(|c| c.trim().to_ascii_uppercase())
             .filter(|c| !c.is_empty() && c != "ALL");
         let max_items = limit.clamp(1, 500) as usize;
-        let items: Vec<OttoAutonomousActionItem> = all_items
+        let mut items: Vec<OttoAutonomousActionItem> = all_items
             .into_iter()
             .filter(|item| {
                 cat_filter_norm
@@ -1951,6 +1970,102 @@ impl SreDatabase {
             })
             .take(max_items)
             .collect();
+
+        // Hydrate each item with either real agent_trace_steps (+ Deep-Thinking) or
+        // deterministic gate reasoning steps so the UI can expand every entry inline.
+        let mut step_stmt = self.conn().prepare(
+            "SELECT step_type, title, status, thinking_summary_md, structured_payload_json
+             FROM agent_trace_steps
+             WHERE trace_run_id = ?1
+             ORDER BY step_index ASC",
+        )?;
+
+        for item in &mut items {
+            let mut hydrated_steps: Vec<OttoAutonomousReasoningStep> = Vec::new();
+            let mut thought_blocks: Vec<String> = Vec::new();
+            let mut has_llm_thinking = false;
+
+            if let Some(ref tid) = item.trace_run_id {
+                let step_rows = step_stmt.query_map(params![tid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+
+                for sr in step_rows {
+                    let (step_type, title, status, thinking_opt, payload_opt) = sr?;
+                    if step_type.eq_ignore_ascii_case("LLM_THINKING")
+                        || thinking_opt
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                    {
+                        has_llm_thinking = true;
+                    }
+                    if let Some(ref t) = thinking_opt {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            thought_blocks.push(trimmed.to_string());
+                        }
+                    }
+                    let detail = thinking_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            payload_opt
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| summarize_trace_payload(s))
+                        })
+                        .unwrap_or_else(|| title.clone());
+                    hydrated_steps.push(OttoAutonomousReasoningStep {
+                        step_type,
+                        title,
+                        detail,
+                        status,
+                    });
+                }
+            }
+
+            if !hydrated_steps.is_empty() {
+                item.evaluation_mode = if has_llm_thinking {
+                    "LLM_AND_POLICY".to_string()
+                } else {
+                    "POLICY_KERNEL".to_string()
+                };
+                item.thinking_summary_md = if thought_blocks.is_empty() {
+                    None
+                } else {
+                    Some(thought_blocks.join("\n\n"))
+                };
+                item.reasoning_steps = hydrated_steps;
+            } else {
+                item.evaluation_mode = if item.trace_run_id.is_some()
+                    || item.event_type == "ACTION_EXECUTION"
+                    || item.event_type.starts_with("SOAK_")
+                    || item.event_type.starts_with("WAF_")
+                {
+                    "POLICY_KERNEL".to_string()
+                } else {
+                    "DETERMINISTIC_GATE".to_string()
+                };
+                item.reasoning_steps = build_deterministic_triage_reasoning(
+                    &item.event_type,
+                    item.action_id.as_deref(),
+                    item.asset_slug.as_deref(),
+                    &item.decision,
+                    &item.reason,
+                );
+            }
+        }
+        drop(step_stmt);
 
         let by_flow_counts = flow_defs
             .into_iter()
@@ -3111,6 +3226,197 @@ impl SreDatabase {
         );
         Ok(deleted_age + deleted_cap)
     }
+}
+
+fn summarize_trace_payload(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(summary) = v
+                .get("summary")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return summary.trim().to_string();
+            }
+            if let Some(detail) = v
+                .get("detail")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return detail.trim().to_string();
+            }
+            let mut parts = Vec::new();
+            if let Some(code) = v.get("exitCode").and_then(|x| x.as_i64()) {
+                parts.push(format!("Exit code {}", code));
+            }
+            if let Some(ver) = v.get("verified").and_then(|x| x.as_bool()) {
+                parts.push(
+                    if ver {
+                        "Verified PASS"
+                    } else {
+                        "Verification FAILED"
+                    }
+                    .to_string(),
+                );
+            }
+            if let Some(rb) = v.get("rebootRequired").and_then(|x| x.as_bool()) {
+                parts.push(
+                    if rb {
+                        "Reboot required"
+                    } else {
+                        "No reboot required"
+                    }
+                    .to_string(),
+                );
+            }
+            if !parts.is_empty() {
+                return parts.join(" · ");
+            }
+        }
+    }
+    let clean: String = trimmed.chars().take(280).collect();
+    if trimmed.chars().count() > 280 {
+        format!("{}...", clean)
+    } else {
+        clean
+    }
+}
+
+pub fn build_deterministic_triage_reasoning(
+    event_type: &str,
+    action_id: Option<&str>,
+    asset_slug: Option<&str>,
+    decision: &str,
+    reason: &str,
+) -> Vec<OttoAutonomousReasoningStep> {
+    let target = asset_slug.unwrap_or("system");
+    let verdict_status = match decision {
+        "FAILED" | "ROLLED_BACK" => "FAILED",
+        "PROMOTED_CONFIRMED" => "WARN",
+        _ => "OK",
+    }
+    .to_string();
+
+    let (trigger_title, trigger_detail, check_title, check_detail) = match action_id {
+        Some("triage_unifi_ghost_mac") => (
+            "Ephemeral Client Sighting Detected",
+            format!(
+                "UniFi controller reported client '{}' without an established steady state.",
+                target
+            ),
+            "10s Re-Poll & Privilege Signal Check",
+            format!(
+                "Re-polled live UniFi stations for '{}' and correlated DHCP/VLAN IP allocation, CEF IPS alerts, SSH bursts, and PanoramaAuth anomalies.",
+                target
+            ),
+        ),
+        Some("triage_appliance_reprobe") => (
+            "Initial Appliance Probe Anomaly",
+            format!(
+                "First telemetry pass flagged '{}' offline or unreachable; Pushover hold gate engaged.",
+                target
+            ),
+            "4-Second Direct Live Re-Probe",
+            format!(
+                "Re-probed '{}' directly over the workstation/LAN socket with a 4s timeout to rule out transient wake/mDNS blips.",
+                target
+            ),
+        ),
+        Some("triage_app_health_reprobe") => (
+            "Single-App Health Anomaly",
+            format!(
+                "Monitor detected an isolated health error on '{}' while sibling suite apps remained healthy.",
+                target
+            ),
+            "Isolated 4-Second Health Re-Probe",
+            format!(
+                "Re-queried the health endpoint for '{}' after 4s without acquiring WSH SSH locks to confirm whether it was a momentary restart.",
+                target
+            ),
+        ),
+        Some("triage_backup_grace") => (
+            "Post-Wake Backup Window Check",
+            format!(
+                "Scheduled 02:00 AM GFS ledger ('{}') showed an in-progress wake/Task Scheduler catch-up window.",
+                target
+            ),
+            "Local GFS Ledger & Running PID Correlation",
+            "Inspected backup_history.json and backup_run_state.json for active BackupManager.ps1 execution and verified today's snapshot."
+                .to_string(),
+        ),
+        Some("triage_collector_retry") => (
+            "360 Threat Collector Transient Error",
+            format!(
+                "Initial Stage 0 fetch for collector '{}' failed on the first attempt.",
+                target
+            ),
+            "4-Second Single Automatic Collector Retry",
+            format!(
+                "Retried the '{}' API collector once after a 4s backoff before firing an outage alert.",
+                target
+            ),
+        ),
+        Some("triage_actor_reconcile") => (
+            "Stale Threat Actor Severity Mismatch Check",
+            "Background hygiene scan checked HIGH/CRITICAL active threat_actors rows with zero origin_200s."
+                .to_string(),
+            "Finding Disposition & Origin-Breach Cross-Check",
+            "Verified whether any ACTIVE HIGH/CRITICAL findings remain for those zero-breach IPs before updating actor severity/disposition."
+                .to_string(),
+        ),
+        _ if event_type == "SOAK_VERIFIED" || event_type == "SOAK_ROLLBACK" => (
+            "Post-Deploy Soak Telemetry Window",
+            format!(
+                "Evaluated production health, HTTP 5xx, and latency samples for '{}' over the post-deploy soak window.",
+                target
+            ),
+            "Soak Health Gate Evaluation",
+            format!(
+                "Evaluated soak acceptance invariants and Policy Kernel constraints for '{}'.",
+                target
+            ),
+        ),
+        _ if event_type.starts_with("WAF_") => (
+            "Cloudflare WAF Lease Lifecycle Check",
+            format!("Inspected expiring/active managed WAF rule lease on '{}'.", target),
+            "Cloudflare Ruleset Reconciliation",
+            "Compared leased rule expiration timestamp against Cloudflare ruleset state while preserving L4-06 anti-self-lockout bounds."
+                .to_string(),
+        ),
+        _ => (
+            "Autonomous Trigger Condition Met",
+            format!(
+                "Otto steady-state / event evaluator triggered '{}' on '{}'.",
+                action_id.unwrap_or(event_type),
+                target
+            ),
+            "Compiled Policy Kernel & Guardrail Validation",
+            "Verified Kill-Switch off, Circuit Breaker closed, cooldowns, hourly L2 cap, and compiled action invariants."
+                .to_string(),
+        ),
+    };
+
+    vec![
+        OttoAutonomousReasoningStep {
+            step_type: "TRIGGER".to_string(),
+            title: trigger_title.to_string(),
+            detail: trigger_detail,
+            status: "OK".to_string(),
+        },
+        OttoAutonomousReasoningStep {
+            step_type: "CHECK".to_string(),
+            title: check_title.to_string(),
+            detail: check_detail,
+            status: "OK".to_string(),
+        },
+        OttoAutonomousReasoningStep {
+            step_type: "VERDICT".to_string(),
+            title: format!("Decision: {}", decision),
+            detail: reason.trim().to_string(),
+            status: verdict_status,
+        },
+    ]
 }
 
 #[cfg(test)]

@@ -2177,6 +2177,13 @@ export interface OttoAutonomousSummary {
   promotedConfirmedCount: number;
 }
 
+export interface OttoAutonomousReasoningStep {
+  stepType: string;
+  title: string;
+  detail: string;
+  status: string;
+}
+
 export interface OttoAutonomousActionItem {
   id: string;
   eventType: string;
@@ -2189,6 +2196,9 @@ export interface OttoAutonomousActionItem {
   preventedAlert: boolean;
   traceRunId?: string | null;
   createdAt: string;
+  evaluationMode?: 'DETERMINISTIC_GATE' | 'POLICY_KERNEL' | 'LLM_AND_POLICY' | string;
+  thinkingSummaryMd?: string | null;
+  reasoningSteps?: OttoAutonomousReasoningStep[];
 }
 
 export interface OttoAutonomousOverviewDto {
