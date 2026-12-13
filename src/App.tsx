@@ -1562,6 +1562,7 @@ export const App: React.FC = () => {
     let unlistenOttoDefense: (() => void) | undefined;
     let unlistenOttoHandoffs: (() => void) | undefined;
     let unlistenOttoRadar: (() => void) | undefined;
+    let unlistenBackupLedger: (() => void) | undefined;
     listen('sre://agent-defense-updated', () => {
       void invoke<OttoDefenseOverviewDto>('get_otto_defense_overview')
         .then((dto) => setOttoDefenseOverview(dto))
@@ -1579,15 +1580,23 @@ export const App: React.FC = () => {
     }).then((unsub) => {
       unlistenOttoHandoffs = unsub;
     });
-    void listen('sre://agent-upgrade-radar-updated', () => {
+    void listen<{ actionId?: string }>('sre://agent-upgrade-radar-updated', (ev) => {
       void invoke<OttoProposalRow[]>('get_otto_proposals', { limit: 80 })
         .then((list) => {
           if (Array.isArray(list)) setOttoProposals(list);
         })
         .catch(() => {});
+      if (ev.payload?.actionId === 'run_gfs_backup') {
+        void refreshBackupLedger();
+      }
       void refreshMcpStatus();
     }).then((unsub) => {
       unlistenOttoRadar = unsub;
+    });
+    void listen('sre://backup-ledger-updated', () => {
+      void refreshBackupLedger();
+    }).then((unsub) => {
+      unlistenBackupLedger = unsub;
     });
     return () => {
       if (unlistenThreat) unlistenThreat();
@@ -1597,8 +1606,9 @@ export const App: React.FC = () => {
       if (unlistenOttoDefense) unlistenOttoDefense();
       if (unlistenOttoHandoffs) unlistenOttoHandoffs();
       if (unlistenOttoRadar) unlistenOttoRadar();
+      if (unlistenBackupLedger) unlistenBackupLedger();
     };
-  }, [refreshThreatIntelState, refreshMcpStatus]);
+  }, [refreshThreatIntelState, refreshMcpStatus, refreshBackupLedger]);
 
   const refreshOttoDefense = useCallback(async () => {
     setIsLoadingOttoDefense(true);

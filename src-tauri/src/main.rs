@@ -6728,6 +6728,326 @@ mod tests {
     }
 
     #[test]
+    fn test_secret_exploit_probe_edge_tls_redirect_301_308_not_high() {
+        // 2 edge-terminated HTTP->HTTPS redirects (301/308, origin_status=0, no Lighttpd ray)
+        // must NEVER trigger a false HIGH SECRET_EXPLOIT_PROBE alert.
+        let cf_301 = CloudflareSecuritySnapshot {
+            http_events: vec![
+                make_wsh_probe_event("206.189.233.36", "/.git/config", "", 301, 0, "ray-301-1"),
+                make_wsh_probe_event("206.189.233.36", "/.env", "", 308, 0, "ray-308-2"),
+            ],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-edge-301-308",
+            "2026-12-13T17:18:17Z",
+            Some(&cf_301),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+
+        assert!(
+            triage
+                .findings
+                .iter()
+                .all(|f| !(f.rule_id == "SECRET_EXPLOIT_PROBE" && f.severity == "HIGH")),
+            "Edge-only 301/308 TLS redirects with origin_status=0 must not produce HIGH SECRET_EXPLOIT_PROBE"
+        );
+        assert!(!triage.hard_hit);
+        assert_ne!(triage.overall_severity, "HIGH");
+        assert!(
+            triage
+                .actor_candidates
+                .iter()
+                .all(|a| !(a.id == "206.189.233.36" && a.highest_severity == "HIGH")),
+            "Actor 206.189.233.36 must not be marked HIGH for edge-only 301/308 redirects"
+        );
+
+        // Fail-closed guardrail: if Lighttpd observed the CF-Ray at origin (origin_status=404),
+        // even a 301 edge status MUST still escalate to HIGH.
+        let cf_origin_hit = CloudflareSecuritySnapshot {
+            http_events: vec![make_wsh_probe_event(
+                "206.189.233.37",
+                "/.env",
+                "",
+                301,
+                0,
+                "ray-301-origin",
+            )],
+            access_app_count: 1,
+            waf_read_status: "ok".into(),
+            access_policies_sync_ok: true,
+            ..Default::default()
+        };
+        let wsh_origin_hit = WshSecuritySnapshot {
+            lighttpd_cf_access_audit_present: true,
+            lighttpd_cf_access_entries: vec![LighttpdCfAccessAuditEntry {
+                timestamp: "2026-12-13T17:18:00Z".into(),
+                peer_ip: "100.64.250.2".into(),
+                cf_connecting_ip: "206.189.233.37".into(),
+                ray_id: "ray-301-origin".into(),
+                email: None,
+                host: "wsh.panoramadr.com".into(),
+                method: "GET".into(),
+                path: "/.env".into(),
+                status: 404,
+            }],
+            ..Default::default()
+        };
+        let triage_origin = evaluate_stage0_triage(
+            "run-edge-301-origin",
+            "2026-12-13T17:18:17Z",
+            Some(&cf_origin_hit),
+            None,
+            Some(&wsh_origin_hit),
+            &[],
+            &[],
+            &[],
+        );
+        let high_f = triage_origin
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "SECRET_EXPLOIT_PROBE")
+            .expect("Origin-hit 301 probe must still emit finding");
+        assert_eq!(high_f.severity, "HIGH");
+        assert!(triage_origin.hard_hit);
+    }
+
+    #[test]
+    fn test_ai_adjudication_downgrades_actor_candidates_and_reconciles_stale_high_actors() {
+        use panorama_sre_lib::commands::threat_intel_ops::{
+            apply_ai_finding_adjudications, reconcile_actor_candidates_after_adjudication,
+            GeminiBriefDto, GeminiFindingAdjudicationDto,
+        };
+        use panorama_sre_lib::db::{SreDatabase, ThreatActorRow, ThreatFindingRow};
+
+        let now_iso = "2026-12-13T17:19:21Z";
+
+        // Case A: Inline actor candidate reconciliation when AI adjudicates finding as DETECTION_DEFECT_SUSPECTED
+        let mut findings = vec![ThreatFindingRow {
+            id: "f-206".into(),
+            run_id: "run-adj-1".into(),
+            source_layer: "CLOUDFLARE".into(),
+            rule_id: "SECRET_EXPLOIT_PROBE".into(),
+            severity: "HIGH".into(),
+            category: "HTTP_ATTACK".into(),
+            title: "Stack-Relevant Secret/Exploit Probing (2 hits)".into(),
+            summary: "Probes terminated by 301 TLS redirect".into(),
+            host: Some("wsh.panoramadr.com".into()),
+            actor_ip: Some("206.189.233.36".into()),
+            actor_asn: Some("AS14061".into()),
+            ray_ids_json: "[]".into(),
+            evidence_json: "{}".into(),
+            created_at: now_iso.into(),
+            disposition: "ACTIVE".into(),
+            snoozed_until: None,
+            resolved_at: None,
+            resolution_note: None,
+        }];
+        let mut actors = vec![
+            ThreatActorRow {
+                id: "206.189.233.36".into(),
+                actor_type: "IP".into(),
+                ip_address: Some("206.189.233.36".into()),
+                asn: Some("14061".into()),
+                as_org: Some("DigitalOcean, LLC".into()),
+                country: Some("US".into()),
+                intel_tags_json: "[]".into(),
+                intel_summary: None,
+                first_seen_at: now_iso.into(),
+                last_seen_at: now_iso.into(),
+                runs_seen: 1,
+                total_requests: 31,
+                total_origin_200s: 0,
+                highest_severity: "HIGH".into(),
+                latest_classification: Some("OPPORTUNISTIC_SCANNER".into()),
+                target_hosts_json: "[\"wsh.panoramadr.com\"]".into(),
+                sample_paths_json: "[\"/.env\"]".into(),
+                disposition: "ACTIVE".into(),
+                snoozed_until: None,
+            },
+            // Case B: Fail-closed actor with origin_200s > 0 must remain HIGH & ACTIVE
+            ThreatActorRow {
+                id: "198.51.100.99".into(),
+                actor_type: "IP".into(),
+                ip_address: Some("198.51.100.99".into()),
+                asn: Some("64512".into()),
+                as_org: Some("Evil Net".into()),
+                country: Some("US".into()),
+                intel_tags_json: "[]".into(),
+                intel_summary: None,
+                first_seen_at: now_iso.into(),
+                last_seen_at: now_iso.into(),
+                runs_seen: 1,
+                total_requests: 5,
+                total_origin_200s: 2,
+                highest_severity: "HIGH".into(),
+                latest_classification: Some("EXPLOIT_ATTEMPT".into()),
+                target_hosts_json: "[\"wsh.panoramadr.com\"]".into(),
+                sample_paths_json: "[\"/.env\"]".into(),
+                disposition: "ACTIVE".into(),
+                snoozed_until: None,
+            },
+        ];
+
+        let brief = GeminiBriefDto {
+            overall_severity: "LOW".into(),
+            intrusion_verdict: "NO_EVIDENCE".into(),
+            escalate_to_tier2: false,
+            escalation_reasons: vec![],
+            suspect_ips: vec![],
+            suspect_macs: vec![],
+            executive_summary: "Edge 301 only".into(),
+            zero_trust_assessment: "Intact".into(),
+            internal_network_assessment: "Clean".into(),
+            attack_campaigns: vec![],
+            actor_assessments: vec![],
+            recommended_actions: vec![],
+            finding_adjudications: vec![GeminiFindingAdjudicationDto {
+                finding_id: "f-206".into(),
+                rule_id: "SECRET_EXPLOIT_PROBE".into(),
+                verdict: "DETECTION_DEFECT_SUSPECTED".into(),
+                rationale: "Edge HTTP 301 TLS redirect with originStatus=0".into(),
+                recommended_rule_fix: Some("Ignore 301/308 when originStatus=0".into()),
+            }],
+        };
+
+        let _handoffs = apply_ai_finding_adjudications(&mut findings, &brief, now_iso);
+        reconcile_actor_candidates_after_adjudication(&mut actors, &findings);
+
+        let a206 = actors.iter().find(|a| a.id == "206.189.233.36").unwrap();
+        assert_eq!(a206.highest_severity, "LOW");
+        assert_eq!(a206.disposition, "RESOLVED");
+
+        let a_breach = actors.iter().find(|a| a.id == "198.51.100.99").unwrap();
+        assert_eq!(a_breach.highest_severity, "HIGH");
+        assert_eq!(a_breach.disposition, "ACTIVE");
+
+        // Case C: Retroactive DB cleanup for stale HIGH/ACTIVE actors with zero origin_200s and no ACTIVE HIGH findings
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.upsert_threat_actor(&ThreatActorRow {
+            id: "206.189.233.36".into(),
+            actor_type: "IP".into(),
+            ip_address: Some("206.189.233.36".into()),
+            asn: Some("14061".into()),
+            as_org: Some("DigitalOcean, LLC".into()),
+            country: Some("US".into()),
+            intel_tags_json: "[]".into(),
+            intel_summary: None,
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            runs_seen: 1,
+            total_requests: 31,
+            total_origin_200s: 0,
+            highest_severity: "HIGH".into(),
+            latest_classification: Some("OPPORTUNISTIC_SCANNER".into()),
+            target_hosts_json: "[]".into(),
+            sample_paths_json: "[]".into(),
+            disposition: "ACTIVE".into(),
+            snoozed_until: None,
+        })
+        .unwrap();
+        db.upsert_threat_actor(&ThreatActorRow {
+            id: "104.28.245.124".into(),
+            actor_type: "IP".into(),
+            ip_address: Some("104.28.245.124".into()),
+            asn: Some("13335".into()),
+            as_org: Some("Cloudflare, Inc.".into()),
+            country: Some("US".into()),
+            intel_tags_json: "[]".into(),
+            intel_summary: None,
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            runs_seen: 1,
+            total_requests: 10,
+            total_origin_200s: 0,
+            highest_severity: "HIGH".into(),
+            latest_classification: Some("OPPORTUNISTIC_SCANNER".into()),
+            target_hosts_json: "[]".into(),
+            sample_paths_json: "[]".into(),
+            disposition: "ACTIVE".into(),
+            snoozed_until: None,
+        })
+        .unwrap();
+        db.upsert_threat_actor(&ThreatActorRow {
+            id: "198.51.100.99".into(),
+            actor_type: "IP".into(),
+            ip_address: Some("198.51.100.99".into()),
+            asn: None,
+            as_org: None,
+            country: Some("US".into()),
+            intel_tags_json: "[]".into(),
+            intel_summary: None,
+            first_seen_at: now_iso.into(),
+            last_seen_at: now_iso.into(),
+            runs_seen: 1,
+            total_requests: 2,
+            total_origin_200s: 2,
+            highest_severity: "HIGH".into(),
+            latest_classification: None,
+            target_hosts_json: "[]".into(),
+            sample_paths_json: "[]".into(),
+            disposition: "ACTIVE".into(),
+            snoozed_until: None,
+        })
+        .unwrap();
+
+        db.replace_threat_findings_for_run(
+            "run-db-stale",
+            &[
+                findings[0].clone(),
+                ThreatFindingRow {
+                    id: "f-104".into(),
+                    run_id: "run-db-stale".into(),
+                    source_layer: "CLOUDFLARE".into(),
+                    rule_id: "SECRET_EXPLOIT_PROBE".into(),
+                    severity: "LOW".into(),
+                    category: "HTTP_ATTACK".into(),
+                    title: "Blocked at edge".into(),
+                    summary: "100% blocked".into(),
+                    host: Some("wsh.panoramadr.com".into()),
+                    actor_ip: Some("104.28.245.124".into()),
+                    actor_asn: Some("13335".into()),
+                    ray_ids_json: "[]".into(),
+                    evidence_json: "{}".into(),
+                    created_at: now_iso.into(),
+                    disposition: "ACTIVE".into(),
+                    snoozed_until: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let reconciled_count = db.reconcile_stale_adjudicated_threat_actors(now_iso).unwrap();
+        assert_eq!(reconciled_count, 2);
+
+        let all_actors = db.list_threat_actors(Some("ALL")).unwrap();
+        let db_206 = all_actors.iter().find(|a| a.id == "206.189.233.36").unwrap();
+        assert_eq!(db_206.highest_severity, "LOW");
+        assert_eq!(db_206.disposition, "RESOLVED");
+
+        let db_104 = all_actors.iter().find(|a| a.id == "104.28.245.124").unwrap();
+        assert_eq!(db_104.highest_severity, "LOW");
+        assert_eq!(db_104.disposition, "ACTIVE");
+
+        let db_198 = all_actors.iter().find(|a| a.id == "198.51.100.99").unwrap();
+        assert_eq!(db_198.highest_severity, "HIGH");
+        assert_eq!(db_198.disposition, "ACTIVE");
+
+        // Idempotent second call
+        assert_eq!(db.reconcile_stale_adjudicated_threat_actors(now_iso).unwrap(), 0);
+    }
+
+    #[test]
     fn test_taxonomy_php_profiler_and_dot_github_boundary() {
         let base_paths = vec!["/auth".to_string(), "/spendy".to_string()];
 

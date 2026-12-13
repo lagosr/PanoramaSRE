@@ -2130,7 +2130,89 @@ impl SreDatabase {
         let _ = self.resolve_legacy_parakith_fp_findings();
         let _ = self.expire_due_snoozed_actors(now_iso);
         let _ = self.expire_due_snoozed_findings(now_iso);
+        let _ = self.reconcile_stale_adjudicated_threat_actors(now_iso);
         Ok((benign_deleted, expired_actors, downgraded))
+    }
+
+    /// Downgrades/resolves legacy `HIGH`/`CRITICAL` + `ACTIVE` `threat_actors` rows that have
+    /// zero `total_origin_200s` and zero remaining `ACTIVE` `HIGH`/`CRITICAL` findings in `threat_findings`.
+    pub fn reconcile_stale_adjudicated_threat_actors(&self, now_iso: &str) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(ip_address, id)
+             FROM threat_actors
+             WHERE UPPER(COALESCE(disposition, 'ACTIVE')) = 'ACTIVE'
+               AND UPPER(COALESCE(highest_severity, 'LOW')) IN ('HIGH', 'CRITICAL')
+               AND total_origin_200s = 0",
+        )?;
+        let candidates: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut finding_stmt = self.conn.prepare(
+            "SELECT UPPER(COALESCE(severity, 'LOW')), UPPER(COALESCE(disposition, 'ACTIVE'))
+             FROM threat_findings
+             WHERE LOWER(COALESCE(actor_ip, '')) IN (LOWER(?1), LOWER(?2))",
+        )?;
+
+        let mut updates: Vec<(String, &'static str, &'static str)> = Vec::new();
+        for (id, ip) in candidates {
+            let rows: Vec<(String, String)> = finding_stmt
+                .query_map(params![id, ip], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let has_active_high = rows.iter().any(|(sev, disp)| {
+                disp == "ACTIVE" && matches!(sev.as_str(), "HIGH" | "CRITICAL")
+            });
+            if has_active_high {
+                continue;
+            }
+            let active_medium = rows
+                .iter()
+                .any(|(sev, disp)| disp == "ACTIVE" && sev == "MEDIUM");
+            let active_any = rows.iter().any(|(_, disp)| disp == "ACTIVE");
+            let new_sev = if active_medium { "MEDIUM" } else { "LOW" };
+            let new_disp = if active_any { "ACTIVE" } else { "RESOLVED" };
+            updates.push((id, new_sev, new_disp));
+        }
+        drop(finding_stmt);
+
+        let mut reconciled = 0usize;
+        for (id, new_sev, new_disp) in &updates {
+            reconciled += self.conn.execute(
+                "UPDATE threat_actors
+                 SET highest_severity = ?2, disposition = ?3, snoozed_until = NULL
+                 WHERE id = ?1",
+                params![id, new_sev, new_disp],
+            )?;
+        }
+
+        if reconciled > 0 {
+            let summary = format!(
+                "Reconciled {} stale HIGH/ACTIVE threat actor(s) whose findings were adjudicated LOW/RESOLVED (at {})",
+                reconciled, now_iso
+            );
+            let _ = self.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_actor_reconcile"),
+                Some("threat_actors"),
+                "SUPPRESSED_BENIGN",
+                &summary,
+                None,
+            );
+        }
+
+        Ok(reconciled)
     }
 
     fn severity_rank(sev: &str) -> u8 {
@@ -2232,18 +2314,25 @@ impl SreDatabase {
             prev_snoozed_until,
         )) = existing_opt
         {
-            let highest_severity =
-                if Self::severity_rank(&actor.highest_severity) > Self::severity_rank(&prev_sev) {
-                    actor.highest_severity.clone()
-                } else {
-                    prev_sev.clone()
-                };
+            let force_reconcile_low = prev_o200 == 0
+                && actor.total_origin_200s == 0
+                && actor.disposition.eq_ignore_ascii_case("RESOLVED")
+                && actor.highest_severity.eq_ignore_ascii_case("LOW");
+            let highest_severity = if force_reconcile_low {
+                "LOW".to_string()
+            } else if Self::severity_rank(&actor.highest_severity) > Self::severity_rank(&prev_sev) {
+                actor.highest_severity.clone()
+            } else {
+                prev_sev.clone()
+            };
             let merged_tags = Self::merge_json_string_arrays(&prev_tags, &actor.intel_tags_json, 24);
             let merged_hosts = Self::merge_json_string_arrays(&prev_hosts, &actor.target_hosts_json, 24);
             let merged_paths = Self::merge_json_string_arrays(&prev_paths, &actor.sample_paths_json, 32);
 
             let (new_disp, new_snoozed) = if prev_disp == "ALLOWLISTED" {
                 ("ALLOWLISTED".to_string(), None)
+            } else if force_reconcile_low {
+                ("RESOLVED".to_string(), None)
             } else if prev_disp == "SNOOZED" {
                 let ref_now = chrono::DateTime::parse_from_rfc3339(actor.last_seen_at.trim())
                     .map(|dt| dt.with_timezone(&chrono::Utc))

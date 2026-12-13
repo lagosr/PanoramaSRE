@@ -240,6 +240,16 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             cooldown_secs: 3600,
         },
         ActionCatalogSpec {
+            action_id: "run_gfs_backup",
+            domain: "HEAL",
+            label: "Automated GFS Database Backup",
+            description: "Execute BackupManager.ps1 -AutomatedRun under LocalBackupIo lock when a daily GFS backup is missed (after 5m wake grace) or failed.",
+            asset_tier: AssetTier::Tier1ChildApp,
+            default_mode: AutonomyMode::Shadow,
+            max_allowed_mode: AutonomyMode::L2Auto,
+            cooldown_secs: 3600,
+        },
+        ActionCatalogSpec {
             action_id: "prune_buildkit_cache",
             domain: "HEAL",
             label: "Calibrated BuildKit Cache Prune",
@@ -1218,6 +1228,29 @@ mod tests {
         assert_eq!(
             evaluate_policy_decision(&l3_req).verdict,
             PolicyVerdict::RequireL3Approval
+        );
+    }
+
+    #[test]
+    fn run_gfs_backup_allows_full_l2_auto_with_shadow_default() {
+        let catalog = compiled_action_catalog();
+        let spec = catalog
+            .iter()
+            .find(|s| s.action_id == "run_gfs_backup")
+            .expect("run_gfs_backup registered in compiled catalog");
+        assert_eq!(spec.domain, "HEAL");
+        assert_eq!(spec.default_mode, AutonomyMode::Shadow);
+        assert_eq!(spec.max_allowed_mode, AutonomyMode::L2Auto);
+        assert_eq!(spec.cooldown_secs, 3600);
+
+        let mut req = base_req("run_gfs_backup");
+        req.asset_slug = "backup:gfs".to_string();
+        req.asset_tier = AssetTier::Tier1ChildApp;
+        req.configured_mode = AutonomyMode::L2Auto;
+        req.raw_payload_text = r#"run_gfs_backup backup:gfs {"reason":"missed_today"}"#.to_string();
+        assert_eq!(
+            evaluate_policy_decision(&req).verdict,
+            PolicyVerdict::AllowL2Auto
         );
     }
 }

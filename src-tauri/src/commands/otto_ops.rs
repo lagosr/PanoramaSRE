@@ -1,3 +1,7 @@
+use crate::commands::ledger::{
+    evaluate_gfs_backup_actionable_state, read_backup_ledger_sync_default,
+    GfsBackupActionableReason,
+};
 use crate::commands::threat_intel_ops::{
     classify_host_sensitivity, collect_cloudflare_snapshot, is_access_edge_intercepted,
     is_allowlisted, is_edge_blocked, is_high_risk_intel_tag, is_public_wsh_non_breach_path,
@@ -762,7 +766,7 @@ Whenever analyzing Threat SOC findings, internal perimeter alerts, or external a
    - You NEVER emit raw shell commands for autonomous execution.
    - You NEVER propose mutating production SQLite DBs, flushing iptables, touching `.ssh/`, `.env.local.keys`, bumping Major/Minor SemVer versions, or blocking Protected Allowlist/LAN/Cloudflare/health/JWKS targets.
 3. **Optional Structured Proposal Block:**
-   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `wsh_reboot_host`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
+   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `run_gfs_backup`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `wsh_reboot_host`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
 ```otto-proposal
 {
   "actionId": "create_bug_handoff",
@@ -2944,6 +2948,48 @@ pub fn decide_non_window_steady_state_action(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GfsBackupDispatchDecision {
+    SkipObserve,
+    QueueShadow,
+    QueueL3Approval,
+    AutoExecuteL2,
+    DeferCooldownOrCap,
+    DeferWakeGrace,
+}
+
+/// Pure steady-state dispatcher for `run_gfs_backup`.
+/// Applies a 5-minute (300s) wake/Task-Scheduler catch-up grace period for `MissedToday`
+/// so Task Scheduler can complete naturally on boot without racing, while `Failed` runs
+/// dispatch immediately (0s grace).
+pub fn decide_gfs_backup_steady_state_action(
+    mode: AutonomyMode,
+    is_failed_latest_run: bool,
+    elapsed_grace_secs: i64,
+    kill_switch_active: bool,
+    circuit_breaker_tripped: bool,
+    cooldown_active: bool,
+    queued_plus_hourly_l2: i64,
+) -> GfsBackupDispatchDecision {
+    const WAKE_CATCHUP_GRACE_SECS: i64 = 300;
+    match mode {
+        AutonomyMode::Observe | AutonomyMode::L4HardBlocked => GfsBackupDispatchDecision::SkipObserve,
+        AutonomyMode::Shadow => GfsBackupDispatchDecision::QueueShadow,
+        AutonomyMode::L3Approval => GfsBackupDispatchDecision::QueueL3Approval,
+        AutonomyMode::L2Auto => {
+            if kill_switch_active || circuit_breaker_tripped {
+                GfsBackupDispatchDecision::QueueL3Approval
+            } else if cooldown_active || queued_plus_hourly_l2 >= 3 {
+                GfsBackupDispatchDecision::DeferCooldownOrCap
+            } else if !is_failed_latest_run && elapsed_grace_secs < WAKE_CATCHUP_GRACE_SECS {
+                GfsBackupDispatchDecision::DeferWakeGrace
+            } else {
+                GfsBackupDispatchDecision::AutoExecuteL2
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn evaluate_otto_steady_state(
     app: AppHandle,
@@ -3186,6 +3232,188 @@ pub async fn evaluate_otto_steady_state(
                         verification_result_json: None,
                     });
                     proposals_created.push(pid);
+                }
+            }
+        }
+
+        // 2b. Daily GFS Database Backup Watchdog (`run_gfs_backup`)
+        if let Some((backup_ledger, backup_in_flight)) = read_backup_ledger_sync_default() {
+            evaluated_checks += 1;
+            let actionable = evaluate_gfs_backup_actionable_state(&backup_ledger, backup_in_flight);
+            const BACKUP_GRACE_SETTING_KEY: &str = "otto_backup_missed_grace_since";
+            match actionable {
+                None => {
+                    let _ = guard.delete_setting(BACKUP_GRACE_SETTING_KEY);
+                }
+                Some(reason) => {
+                    let (is_failed_run, reason_key, reason_title, reason_summary) = match &reason {
+                        GfsBackupActionableReason::Failed { failed_apps } => (
+                            true,
+                            "latest_failed",
+                            "Automated GFS Database Backup Failed — Retry".to_string(),
+                            if failed_apps.is_empty() {
+                                "Latest BackupManager.ps1 run reported Failed status. Runs BackupManager.ps1 -AutomatedRun under LocalBackupIo lock.".to_string()
+                            } else {
+                                format!(
+                                    "Latest BackupManager.ps1 run failed for: {}. Runs BackupManager.ps1 -AutomatedRun under LocalBackupIo lock.",
+                                    failed_apps.join(", ")
+                                )
+                            },
+                        ),
+                        GfsBackupActionableReason::MissedToday { date } => (
+                            false,
+                            "missed_today",
+                            format!("Daily GFS Database Backup Missed ({})", date),
+                            format!(
+                                "Today's scheduled 02:00 AM GFS backup ({}) has not recorded a Success snapshot and no catch-up job completed after the 5m wake grace window.",
+                                date
+                            ),
+                        ),
+                    };
+
+                    let elapsed_grace_secs = if is_failed_run {
+                        let _ = guard.delete_setting(BACKUP_GRACE_SETTING_KEY);
+                        i64::MAX
+                    } else {
+                        let existing_since = guard
+                            .get_setting(BACKUP_GRACE_SETTING_KEY)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                            .map(|dt| dt.with_timezone(&Utc));
+                        if let Some(first_seen) = existing_since {
+                            (now - first_seen).num_seconds().max(0)
+                        } else {
+                            let _ = guard.set_setting(BACKUP_GRACE_SETTING_KEY, &now_iso);
+                            0
+                        }
+                    };
+
+                    if !is_snoozed("run_gfs_backup", "backup:gfs") {
+                        let pol = policies.iter().find(|p| p.action_id == "run_gfs_backup");
+                        let mode = pol
+                            .and_then(|p| AutonomyMode::parse(&p.mode))
+                            .unwrap_or(AutonomyMode::Shadow);
+                        let cool = is_cooldown_active(
+                            guard
+                                .last_executed_action_at("run_gfs_backup", "backup:gfs")
+                                .ok()
+                                .flatten()
+                                .as_deref(),
+                            pol.map(|p| p.cooldown_secs).unwrap_or(3600),
+                            now,
+                        );
+                        let decision = decide_gfs_backup_steady_state_action(
+                            mode,
+                            is_failed_run,
+                            elapsed_grace_secs,
+                            state.kill_switch_active,
+                            state.circuit_breaker_state == "TRIPPED",
+                            cool,
+                            hourly_l2 + l2_queue.len() as i64,
+                        );
+                        let params_str = json!({
+                            "reason": reason_key,
+                            "lastRunStatus": backup_ledger.last_run_status,
+                        })
+                        .to_string();
+
+                        match decision {
+                            GfsBackupDispatchDecision::SkipObserve => {}
+                            GfsBackupDispatchDecision::DeferWakeGrace => {
+                                let remaining = (300 - elapsed_grace_secs).max(0);
+                                let _ = guard.append_otto_trace_step(
+                                    &tid,
+                                    step_idx,
+                                    "STAGE0_GATE",
+                                    &format!(
+                                        "Deferring autonomous GFS backup ({}s remaining in 5m wake/Task-Scheduler catch-up grace window)",
+                                        remaining
+                                    ),
+                                    "DEFERRED",
+                                    0,
+                                    None,
+                                    Some(&json!({ "actionId": "run_gfs_backup", "elapsedGraceSecs": elapsed_grace_secs }).to_string()),
+                                );
+                                step_idx += 1;
+                            }
+                            GfsBackupDispatchDecision::DeferCooldownOrCap => {
+                                let _ = guard.append_otto_trace_step(
+                                    &tid,
+                                    step_idx,
+                                    "STAGE0_GATE",
+                                    "Deferring autonomous GFS backup due to cooldown or hourly L2 velocity cap (max 3/hr)",
+                                    "DEFERRED",
+                                    0,
+                                    None,
+                                    Some(&json!({ "actionId": "run_gfs_backup", "cooldown": cool }).to_string()),
+                                );
+                                step_idx += 1;
+                            }
+                            GfsBackupDispatchDecision::AutoExecuteL2 => {
+                                let existing_id =
+                                    find_open_unexecuted_proposal_id("run_gfs_backup", "backup:gfs");
+                                let _ = guard.append_otto_trace_step(
+                                    &tid,
+                                    step_idx,
+                                    "STAGE0_GATE",
+                                    &format!("Queued {} for autonomous L2 execution", reason_title),
+                                    "OK",
+                                    0,
+                                    None,
+                                    Some(&params_str),
+                                );
+                                step_idx += 1;
+                                l2_queue.push((
+                                    "run_gfs_backup".into(),
+                                    "backup:gfs".into(),
+                                    params_str,
+                                    tid.clone(),
+                                    existing_id,
+                                ));
+                            }
+                            GfsBackupDispatchDecision::QueueShadow
+                            | GfsBackupDispatchDecision::QueueL3Approval => {
+                                if !has_open_proposal("run_gfs_backup", "backup:gfs") {
+                                    let is_shadow =
+                                        decision == GfsBackupDispatchDecision::QueueShadow;
+                                    let pid = format!("prop-{}", Uuid::new_v4());
+                                    let _ = guard.insert_otto_proposal(&OttoProposalRow {
+                                        id: pid.clone(),
+                                        trace_run_id: Some(tid.clone()),
+                                        domain: "HEAL".to_string(),
+                                        classification: "RELIABILITY".to_string(),
+                                        asset_slug: "backup:gfs".to_string(),
+                                        asset_tier: AssetTier::Tier1ChildApp.as_str().to_string(),
+                                        action_id: "run_gfs_backup".to_string(),
+                                        params_json: params_str,
+                                        title: reason_title,
+                                        severity: if is_failed_run { "CRITICAL" } else { "HIGH" }
+                                            .to_string(),
+                                        confidence: 0.96,
+                                        rca_summary: reason_summary,
+                                        evidence_json: json!([format!("backup_reason={}", reason_key)])
+                                            .to_string(),
+                                        diff_preview: None,
+                                        rollback_plan_json: None,
+                                        blast_radius_flags_json: json!(["LOCAL_BACKUP_IO"]).to_string(),
+                                        status: if is_shadow {
+                                            "SHADOW_LOGGED"
+                                        } else {
+                                            "PENDING_APPROVAL"
+                                        }
+                                        .to_string(),
+                                        snoozed_until: None,
+                                        created_at: now.to_rfc3339(),
+                                        decided_at: None,
+                                        executed_at: None,
+                                        verification_result_json: None,
+                                    });
+                                    proposals_created.push(pid);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6990,6 +7218,136 @@ mod tests {
         assert_eq!(
             decide_wsh_apt_steady_state_action(AutonomyMode::Observe, 2, true, false, false, false, 0, true),
             WshAutoDispatchDecision::SkipObserve
+        );
+    }
+
+    #[test]
+    fn test_gfs_backup_steady_state_dispatch_grace_and_autonomy() {
+        // MissedToday under L2Auto within 5m wake grace (<300s) -> DeferWakeGrace
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                false,
+                120,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::DeferWakeGrace
+        );
+        // MissedToday under L2Auto after 5m wake grace (>=300s) -> AutoExecuteL2
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                false,
+                300,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::AutoExecuteL2
+        );
+        // Explicit Failed run under L2Auto bypasses wake grace -> immediate AutoExecuteL2
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                true,
+                0,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::AutoExecuteL2
+        );
+        // Kill switch / circuit breaker -> QueueL3Approval
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                true,
+                0,
+                true,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                true,
+                0,
+                false,
+                true,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::QueueL3Approval
+        );
+        // Cooldown or hourly cap -> DeferCooldownOrCap
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                false,
+                400,
+                false,
+                false,
+                true,
+                0,
+            ),
+            GfsBackupDispatchDecision::DeferCooldownOrCap
+        );
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L2Auto,
+                false,
+                400,
+                false,
+                false,
+                false,
+                3,
+            ),
+            GfsBackupDispatchDecision::DeferCooldownOrCap
+        );
+        // Shadow & L3Approval & Observe
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::Shadow,
+                false,
+                400,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::QueueShadow
+        );
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::L3Approval,
+                true,
+                0,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::QueueL3Approval
+        );
+        assert_eq!(
+            decide_gfs_backup_steady_state_action(
+                AutonomyMode::Observe,
+                true,
+                0,
+                false,
+                false,
+                false,
+                0,
+            ),
+            GfsBackupDispatchDecision::SkipObserve
         );
     }
 }

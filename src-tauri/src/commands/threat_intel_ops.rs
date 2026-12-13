@@ -2971,8 +2971,8 @@ pub fn is_wsh_access_bypass_path(raw_path: &str) -> bool {
         || norm.starts_with("/auth/api/auth/callback")
 }
 
-/// Returns true when a request on a Cloudflare Access-protected (`StrictPrivate`) host
-/// was intercepted at the Cloudflare Zero Trust Access edge (302 login redirect / 401 / 403)
+/// Returns true when a request was intercepted/terminated at the Cloudflare edge
+/// (Access 302/401/403 challenge or Always-Use-HTTPS 301/308 TLS redirect)
 /// without hitting the origin (`origin_status == 0` and no Lighttpd CF-Ray origin hit)
 /// and without targeting a public Access-bypass route.
 pub fn is_access_edge_intercepted(
@@ -2980,12 +2980,17 @@ pub fn is_access_edge_intercepted(
     profile: DomainProfile,
     ray_hit_origin: bool,
 ) -> bool {
-    profile == DomainProfile::StrictPrivate
-        && !is_edge_blocked(ev)
-        && ev.origin_status == 0
-        && !ray_hit_origin
-        && matches!(ev.edge_status, 302 | 401 | 403)
-        && !is_wsh_access_bypass_path(&ev.path)
+    if is_edge_blocked(ev) || ev.origin_status != 0 || ray_hit_origin {
+        return false;
+    }
+    match profile {
+        DomainProfile::StrictPrivate => {
+            matches!(ev.edge_status, 301 | 302 | 308 | 401 | 403)
+                && !is_wsh_access_bypass_path(&ev.path)
+        }
+        DomainProfile::ApexMonitor => matches!(ev.edge_status, 301 | 308),
+        DomainProfile::PublicWeb => false,
+    }
 }
 
 pub fn is_high_risk_intel_tag(tag: &str) -> bool {
@@ -5988,6 +5993,78 @@ pub fn compute_post_adjudication_severity(
     }
 }
 
+/// Synchronizes Stage 0 `actor_candidates` with AI finding adjudications so an actor
+/// whose only `HIGH`/`CRITICAL` findings were downgraded to `AUTO_SUPPRESSED_FP` or
+/// `DETECTION_DEFECT_SUSPECTED` (with `total_origin_200s == 0`) is downgraded in tandem.
+pub fn reconcile_actor_candidates_after_adjudication(
+    actors: &mut [ThreatActorRow],
+    findings: &[ThreatFindingRow],
+) {
+    for actor in actors.iter_mut() {
+        if actor.total_origin_200s > 0 {
+            continue;
+        }
+        let target_ip = actor
+            .ip_address
+            .as_deref()
+            .unwrap_or(&actor.id)
+            .trim()
+            .to_ascii_lowercase();
+        if target_ip.is_empty() {
+            continue;
+        }
+
+        let matching: Vec<&ThreatFindingRow> = findings
+            .iter()
+            .filter(|f| {
+                f.actor_ip
+                    .as_deref()
+                    .map(|ip| ip.trim().to_ascii_lowercase() == target_ip)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+
+        let has_active_high = matching.iter().any(|f| {
+            f.disposition.trim().eq_ignore_ascii_case("ACTIVE")
+                && matches!(
+                    f.severity.trim().to_ascii_uppercase().as_str(),
+                    "HIGH" | "CRITICAL"
+                )
+        });
+        if has_active_high {
+            continue;
+        }
+
+        let has_adjudicated = matching.iter().any(|f| {
+            matches!(
+                f.disposition.trim().to_ascii_uppercase().as_str(),
+                "AUTO_SUPPRESSED_FP" | "DETECTION_DEFECT_SUSPECTED"
+            )
+        });
+        let active_findings: Vec<&&ThreatFindingRow> = matching
+            .iter()
+            .filter(|f| f.disposition.trim().eq_ignore_ascii_case("ACTIVE"))
+            .collect();
+
+        if has_adjudicated || !matching.is_empty() {
+            let max_active_sev = if active_findings.iter().any(|f| {
+                f.severity.trim().eq_ignore_ascii_case("MEDIUM")
+            }) {
+                "MEDIUM"
+            } else {
+                "LOW"
+            };
+            actor.highest_severity = max_active_sev.to_string();
+            if has_adjudicated && active_findings.is_empty() && !actor.disposition.eq_ignore_ascii_case("ALLOWLISTED") {
+                actor.disposition = "RESOLVED".to_string();
+            }
+        }
+    }
+}
+
 pub fn should_escalate_to_tier2(
     stage0_hard_hit: bool,
     stage1_flag: bool,
@@ -7909,7 +7986,8 @@ pub async fn execute_threat_audit_pipeline(
         error_message: err_msg,
     };
 
-    // Merge Gemini actor classifications and drop BENIGN_CRAWLER rows with zero origin breaches
+    // Merge Gemini actor classifications, reconcile against AI finding adjudications,
+    // and drop BENIGN_CRAWLER rows with zero origin breaches
     let mut actors_to_upsert = stage0.actor_candidates;
     if let Some(ref brief) = brief_final {
         let assess_map: HashMap<String, &GeminiActorAssessmentDto> = brief
@@ -7928,6 +8006,7 @@ pub async fn execute_threat_audit_pipeline(
             }
         }
     }
+    reconcile_actor_candidates_after_adjudication(&mut actors_to_upsert, &stage0.findings);
     actors_to_upsert.retain(|actor| {
         let is_benign = actor
             .latest_classification
@@ -7948,6 +8027,7 @@ pub async fn execute_threat_audit_pipeline(
         for actor in &actors_to_upsert {
             let _ = guard.upsert_threat_actor(actor);
         }
+        let _ = guard.reconcile_stale_adjudicated_threat_actors(&now_iso);
         if !stage0.session_proof_cache_rows.is_empty() {
             let _ = guard.upsert_auth_session_proofs(&stage0.session_proof_cache_rows, &now_iso, 30);
         }

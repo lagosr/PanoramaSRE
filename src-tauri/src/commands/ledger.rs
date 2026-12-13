@@ -228,32 +228,87 @@ fn parse_record_utc(ts: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GfsBackupActionableReason {
+    Failed { failed_apps: Vec<String> },
+    MissedToday { date: String },
+}
+
+/// Evaluates whether the daily GFS backup requires remediation or autonomous execution.
+/// Never triggers while `BackupManager.ps1` is already running (`in_flight == true`), and
+/// never backfills historical missed days when today's snapshot is already `Success`.
+pub fn evaluate_gfs_backup_actionable_state(
+    ledger: &BackupLedgerSummary,
+    in_flight: bool,
+) -> Option<GfsBackupActionableReason> {
+    if in_flight {
+        return None;
+    }
+    if ledger
+        .last_run_status
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("failed"))
+        .unwrap_or(false)
+    {
+        let failed_apps: Vec<String> = ledger
+            .latest_app_details
+            .iter()
+            .filter(|a| a.status.trim().eq_ignore_ascii_case("failed"))
+            .map(|a| a.app_name.clone())
+            .collect();
+        return Some(GfsBackupActionableReason::Failed { failed_apps });
+    }
+    if let Some(today_pip) = ledger.daily_pips_7d.last() {
+        if !today_pip.status.trim().eq_ignore_ascii_case("success") {
+            return Some(GfsBackupActionableReason::MissedToday {
+                date: today_pip.date.clone(),
+            });
+        }
+    }
+    None
+}
+
+pub fn resolve_default_history_path() -> Option<String> {
+    let candidate_paths = [
+        "C:\\Users\\rodrigo\\Documents\\AG Projects\\PanoramaDrSuite\\tools\\backup-manager\\backup_history.json",
+        "D:\\Google\\My Drive\\HomeApplicationData\\DatabaseBackups\\backup_history.json",
+    ];
+    candidate_paths
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(|p| (*p).to_string())
+}
+
+pub fn read_backup_ledger_sync_default() -> Option<(BackupLedgerSummary, bool)> {
+    let path_str = resolve_default_history_path()?;
+    read_backup_ledger_with_in_flight_from_paths(
+        Path::new(&path_str),
+        Path::new(DEFAULT_WORKSPACE_ROOT),
+        Path::new(DEFAULT_BACKUPS_ROOT),
+        chrono::Local::now(),
+    )
+    .ok()
+}
+
 #[tauri::command]
 pub async fn read_backup_ledger(custom_path: Option<String>) -> Result<BackupLedgerSummary, String> {
     tokio::task::spawn_blocking(move || {
-        let candidate_paths = if let Some(p) = custom_path {
-            vec![p]
-        } else {
-            vec![
-                "C:\\Users\\rodrigo\\Documents\\AG Projects\\PanoramaDrSuite\\tools\\backup-manager\\backup_history.json".to_string(),
-                "D:\\Google\\My Drive\\HomeApplicationData\\DatabaseBackups\\backup_history.json".to_string(),
-            ]
-        };
-
-        let mut resolved_path: Option<String> = None;
-        for p in &candidate_paths {
-            if Path::new(p).exists() {
-                resolved_path = Some(p.clone());
-                break;
+        let resolved_path = if let Some(p) = custom_path {
+            if Path::new(&p).exists() {
+                Some(p)
+            } else {
+                None
             }
-        }
+        } else {
+            resolve_default_history_path()
+        };
 
         let path_str = match resolved_path {
             Some(p) => p,
             None => {
                 return Ok(BackupLedgerSummary {
                     history_file_exists: false,
-                    ledger_source_path: candidate_paths.first().cloned().unwrap_or_default(),
+                    ledger_source_path: "C:\\Users\\rodrigo\\Documents\\AG Projects\\PanoramaDrSuite\\tools\\backup-manager\\backup_history.json".to_string(),
                     total_runs: 0,
                     successful_runs: 0,
                     failed_runs: 0,
@@ -288,24 +343,42 @@ pub fn read_backup_ledger_from_paths(
     backups_root: &Path,
     now_local: chrono::DateTime<chrono::Local>,
 ) -> Result<BackupLedgerSummary, String> {
+    read_backup_ledger_with_in_flight_from_paths(
+        history_path,
+        workspace_root,
+        backups_root,
+        now_local,
+    )
+    .map(|(summary, _)| summary)
+}
+
+pub fn read_backup_ledger_with_in_flight_from_paths(
+    history_path: &Path,
+    workspace_root: &Path,
+    backups_root: &Path,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Result<(BackupLedgerSummary, bool), String> {
     if !history_path.exists() {
-        return Ok(BackupLedgerSummary {
-            history_file_exists: false,
-            ledger_source_path: history_path.to_string_lossy().to_string(),
-            total_runs: 0,
-            successful_runs: 0,
-            failed_runs: 0,
-            runs_7d: 0,
-            successful_runs_7d: 0,
-            failed_runs_7d: 0,
-            daily_pips_7d: vec![],
-            total_pruned_count: 0,
-            pruned_per_app: HashMap::new(),
-            last_run_timestamp: None,
-            last_run_status: None,
-            latest_app_details: vec![],
-            recent_records: vec![],
-        });
+        return Ok((
+            BackupLedgerSummary {
+                history_file_exists: false,
+                ledger_source_path: history_path.to_string_lossy().to_string(),
+                total_runs: 0,
+                successful_runs: 0,
+                failed_runs: 0,
+                runs_7d: 0,
+                successful_runs_7d: 0,
+                failed_runs_7d: 0,
+                daily_pips_7d: vec![],
+                total_pruned_count: 0,
+                pruned_per_app: HashMap::new(),
+                last_run_timestamp: None,
+                last_run_status: None,
+                latest_app_details: vec![],
+                recent_records: vec![],
+            },
+            false,
+        ));
     }
 
     let raw = fs::read_to_string(history_path)
@@ -755,23 +828,26 @@ pub fn read_backup_ledger_from_paths(
     let (runs_7d, successful_runs_7d, failed_runs_7d, daily_pips_7d) =
         compute_7d_window(&effective_records, now_local);
 
-    Ok(BackupLedgerSummary {
-        history_file_exists: true,
-        ledger_source_path: history_path.to_string_lossy().to_string(),
-        total_runs,
-        successful_runs,
-        failed_runs,
-        runs_7d,
-        successful_runs_7d,
-        failed_runs_7d,
-        daily_pips_7d,
-        total_pruned_count,
-        pruned_per_app,
-        last_run_timestamp: effective_last_run_timestamp,
-        last_run_status: effective_last_run_status,
-        latest_app_details,
-        recent_records: parsed,
-    })
+    Ok((
+        BackupLedgerSummary {
+            history_file_exists: true,
+            ledger_source_path: history_path.to_string_lossy().to_string(),
+            total_runs,
+            successful_runs,
+            failed_runs,
+            runs_7d,
+            successful_runs_7d,
+            failed_runs_7d,
+            daily_pips_7d,
+            total_pruned_count,
+            pruned_per_app,
+            last_run_timestamp: effective_last_run_timestamp,
+            last_run_status: effective_last_run_status,
+            latest_app_details,
+            recent_records: parsed,
+        },
+        in_flight_active,
+    ))
 }
 
 /// Normalize an ISO/RFC3339 timestamp string to its local `YYYY-MM-DD` date string.
@@ -909,5 +985,73 @@ mod tests {
         let thursday = pips.iter().find(|p| p.date == "2026-11-12").unwrap();
         assert_eq!(thursday.status, "NoRun");
         assert_eq!(thursday.run_count, 0);
+    }
+
+    #[test]
+    fn test_evaluate_gfs_backup_actionable_state() {
+        let healthy = BackupLedgerSummary {
+            history_file_exists: true,
+            ledger_source_path: String::new(),
+            total_runs: 1,
+            successful_runs: 1,
+            failed_runs: 0,
+            runs_7d: 7,
+            successful_runs_7d: 6,
+            failed_runs_7d: 1,
+            daily_pips_7d: vec![
+                DayBackupStatus {
+                    date: "2026-12-12".into(),
+                    day_label: "Sat".into(),
+                    status: "NoRun".into(),
+                    run_count: 0,
+                },
+                DayBackupStatus {
+                    date: "2026-12-13".into(),
+                    day_label: "Sun".into(),
+                    status: "Success".into(),
+                    run_count: 1,
+                },
+            ],
+            total_pruned_count: 0,
+            pruned_per_app: HashMap::new(),
+            last_run_timestamp: Some("2026-12-13T17:17:34Z".into()),
+            last_run_status: Some("Success".into()),
+            latest_app_details: vec![],
+            recent_records: vec![],
+        };
+
+        // Past missed day when today is Success must NOT trigger backup backfill
+        assert_eq!(evaluate_gfs_backup_actionable_state(&healthy, false), None);
+
+        // Failed latest run -> Failed immediately when not in flight
+        let mut failed = healthy.clone();
+        failed.last_run_status = Some("Failed".into());
+        failed.latest_app_details = vec![AppBackupDetail {
+            app_name: "SpendyLedger".into(),
+            status: "Failed".into(),
+            file: None,
+            size_bytes: None,
+            duration_seconds: None,
+            error: Some("timeout".into()),
+        }];
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state(&failed, false),
+            Some(GfsBackupActionableReason::Failed {
+                failed_apps: vec!["SpendyLedger".into()]
+            })
+        );
+        // Never double-trigger while BackupManager.ps1 is in-flight
+        assert_eq!(evaluate_gfs_backup_actionable_state(&failed, true), None);
+
+        // Today pip is NoRun -> MissedToday
+        let mut missed_today = healthy.clone();
+        missed_today.daily_pips_7d.last_mut().unwrap().status = "NoRun".into();
+        missed_today.daily_pips_7d.last_mut().unwrap().run_count = 0;
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state(&missed_today, false),
+            Some(GfsBackupActionableReason::MissedToday {
+                date: "2026-12-13".into()
+            })
+        );
     }
 }

@@ -687,8 +687,9 @@ impl SreDatabase {
             }
         }
 
-        // Auto-prune old Otto trace runs > 30 days
+        // Auto-prune old Otto trace runs > 30 days and retire stale resolved MCP handoffs
         self.purge_old_otto_traces(30).ok();
+        self.resolve_stale_handoff_packets().ok();
 
         Ok(())
     }
@@ -1887,10 +1888,16 @@ impl SreDatabase {
                     asset_slug.as_deref().unwrap_or("app")
                 ),
                 Some("triage_backup_grace") => "GFS Backup Wake/Schedule Grace".to_string(),
+                Some("triage_actor_reconcile") => {
+                    "Adjudicated Threat Actor Reconciliation".to_string()
+                }
                 Some("triage_collector_retry") => format!(
                     "Threat Collector Auto-Retry ({})",
                     asset_slug.as_deref().unwrap_or("collector")
                 ),
+                Some("run_gfs_backup") if category == "L2_SELF_HEAL" => {
+                    "L2 Self-Heal: Automated GFS Database Backup".to_string()
+                }
                 Some(act) if category == "L2_SELF_HEAL" => format!(
                     "L2 Self-Heal: {} ({})",
                     act,
@@ -2987,22 +2994,31 @@ impl SreDatabase {
     }
 
     /// Auto-resolves OPEN Antigravity MCP handoff packets whose linked proposal has transitioned
-    /// to a terminal/superseded state (`SUPERSEDED`, `VERIFIED`, `REJECTED`, `ROLLED_BACK`) or
-    /// whose linked Upgrade Radar item is `RESOLVED`.
+    /// to a terminal/superseded state (`SUPERSEDED`, `VERIFIED`, `REJECTED`, `ROLLED_BACK`),
+    /// whose linked Upgrade Radar item is `RESOLVED`, or whose `DETECTION_DEFECT_SUSPECTED`
+    /// defect (`SECRET_EXPLOIT_PROBE` edge-only 301/308 TLS redirect with `originStatus == 0`)
+    /// has already been fixed in compiled Stage 0 rules.
     pub fn resolve_stale_handoff_packets(&self) -> Result<usize> {
         let changed = self.conn().execute(
             "UPDATE agent_handoff_packets
              SET status = 'RESOLVED'
              WHERE status = 'OPEN'
-               AND proposal_id IS NOT NULL
                AND (
-                   proposal_id IN (
-                       SELECT id FROM agent_proposals
-                       WHERE status IN ('SUPERSEDED', 'VERIFIED', 'REJECTED', 'ROLLED_BACK')
-                   )
-                   OR proposal_id IN (
-                       SELECT id FROM agent_upgrade_radar_items
-                       WHERE status = 'RESOLVED'
+                   (proposal_id IS NOT NULL AND (
+                       proposal_id IN (
+                           SELECT id FROM agent_proposals
+                           WHERE status IN ('SUPERSEDED', 'VERIFIED', 'REJECTED', 'ROLLED_BACK')
+                       )
+                       OR proposal_id IN (
+                           SELECT id FROM agent_upgrade_radar_items
+                           WHERE status = 'RESOLVED'
+                       )
+                   ))
+                   OR (
+                       category = 'DETECTION_DEFECT_SUSPECTED'
+                       AND summary LIKE '%[SECRET_EXPLOIT_PROBE]%'
+                       AND (summary LIKE '%301%' OR diff_patch LIKE '%301%' OR summary LIKE '%308%' OR diff_patch LIKE '%308%')
+                       AND (summary LIKE '%originStatus=0%' OR summary LIKE '%originStatus == 0%' OR diff_patch LIKE '%originStatus == 0%')
                    )
                )",
             [],

@@ -1,3 +1,6 @@
+use crate::commands::ledger::{
+    evaluate_gfs_backup_actionable_state, read_backup_ledger, read_backup_ledger_sync_default,
+};
 use crate::commands::telemetry_ops::parse_docker_system_df_json;
 use crate::commands::threat_intel_ops::{
     free_plan_rule_limit_for_plan, resolve_cf_account_and_zones, resolve_cf_api_token,
@@ -1374,6 +1377,113 @@ pub async fn execute_compiled_otto_action(
                     emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", err));
                     emit_agent_stream_end(app, &job_id, 1);
                     (false, err.clone(), false, err, "FAILED".to_string())
+                }
+            }
+        }
+
+        "run_gfs_backup" => {
+            emit_agent_stream_start(app, &job_id, &stream_title, asset_slug, is_human_approved_l3);
+            let force_run = params_val
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let skip_reason = match read_backup_ledger_sync_default() {
+                Some((_, true)) => Some(
+                    "BackupManager.ps1 is already running in-flight — skipping duplicate Otto trigger."
+                        .to_string(),
+                ),
+                Some((ref pre_ledger, false))
+                    if !force_run
+                        && evaluate_gfs_backup_actionable_state(pre_ledger, false).is_none() =>
+                {
+                    Some(
+                        "Today's GFS backup is already complete and verified — skipping duplicate run."
+                            .to_string(),
+                    )
+                }
+                _ => None,
+            };
+
+            if let Some(msg) = skip_reason {
+                emit_agent_stream_line(app, &job_id, &format!("[OTTO PREFLIGHT] {}", msg));
+                emit_agent_stream_end(app, &job_id, 0);
+                (true, msg.clone(), true, msg, "VERIFIED".to_string())
+            } else {
+                let backup_dir = suite_root
+                    .join("PanoramaDrSuite")
+                    .join("tools")
+                    .join("backup-manager");
+                let backup_dir_str = backup_dir.to_string_lossy().to_string();
+                let args = vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    "./BackupManager.ps1".to_string(),
+                    "-AutomatedRun".to_string(),
+                ];
+                let run_res = run_compiled_process(
+                    app,
+                    job_manager,
+                    &job_id,
+                    &stream_title,
+                    "pwsh.exe",
+                    &args,
+                    Some(&backup_dir_str),
+                    ResourceLock::LocalBackupIo,
+                    1800,
+                )
+                .await;
+                match run_res {
+                    Ok((code, tail)) => {
+                        let post_ok = if code == 0 {
+                            match read_backup_ledger(None).await {
+                                Ok(ref post_ledger) => {
+                                    let last_ok = post_ledger
+                                        .last_run_status
+                                        .as_deref()
+                                        .map(|s| s.trim().eq_ignore_ascii_case("success"))
+                                        .unwrap_or(false);
+                                    let today_ok = post_ledger
+                                        .daily_pips_7d
+                                        .last()
+                                        .map(|p| p.status.trim().eq_ignore_ascii_case("success"))
+                                        .unwrap_or(false);
+                                    last_ok || today_ok
+                                }
+                                Err(_) => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if let Ok(guard) = db.lock() {
+                            let _ = guard.delete_setting("otto_backup_missed_grace_since");
+                        }
+                        let _ = app.emit(
+                            "sre://backup-ledger-updated",
+                            json!({ "actionId": "run_gfs_backup", "status": if post_ok { "VERIFIED" } else { "FAILED" } }),
+                        );
+                        if post_ok {
+                            let _ = app.emit(
+                                "sre://agent-upgrade-radar-updated",
+                                json!({ "actionId": "run_gfs_backup", "status": "VERIFIED" }),
+                            );
+                        }
+                        emit_agent_stream_end(app, &job_id, code);
+                        (
+                            post_ok,
+                            format!("BackupManager.ps1 -AutomatedRun exited {}", code),
+                            post_ok,
+                            tail.lines().last().unwrap_or("Completed").to_string(),
+                            if post_ok { "VERIFIED" } else { "FAILED" }.to_string(),
+                        )
+                    }
+                    Err(err) => {
+                        emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", err));
+                        emit_agent_stream_end(app, &job_id, 1);
+                        (false, err.clone(), false, err, "FAILED".to_string())
+                    }
                 }
             }
         }

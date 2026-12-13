@@ -1324,6 +1324,19 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
         shadowAgreedCount: 0,
         updatedAt: '2026-12-05T08:00:00Z',
       },
+      {
+        actionId: 'run_gfs_backup',
+        label: 'Automated GFS Database Backup',
+        domain: 'HEAL',
+        assetTier: 'TIER1_CHILD_APP',
+        mode: 'L2_AUTO',
+        maxAllowedMode: 'L2_AUTO',
+        cooldownSecs: 3600,
+        description: 'Execute BackupManager.ps1 -AutomatedRun when daily GFS backup is missed or failed.',
+        shadowRunsCount: 0,
+        shadowAgreedCount: 0,
+        updatedAt: '2026-12-13T10:30:00Z',
+      },
     ];
     const policyHtml = renderToStaticMarkup(
       <OttoAgentView
@@ -1344,6 +1357,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     );
     expect(policyHtml).toContain('WSH DietPi APT Upgrade / Reboot');
     expect(policyHtml).toContain('Cloudflare Tunnel (cloudflared) Upgrade');
+    expect(policyHtml).toContain('Automated GFS Database Backup');
     expect(policyHtml).toContain('Ceiling: L2_AUTO');
     expect(policyHtml).not.toContain('<select');
   });
