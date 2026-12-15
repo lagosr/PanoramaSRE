@@ -8047,6 +8047,7 @@ mod tests {
                 name: "Generator Monitor".into(),
                 host: "genmon.panoramadr.com".into(),
                 status: "OFFLINE".into(),
+                diagnostic: None,
             }]),
             apps: Some(vec![AppHealthObservationDto {
                 slug: "spendy".into(),
@@ -8078,6 +8079,7 @@ mod tests {
                 name: "Generator Monitor".into(),
                 host: "genmon.panoramadr.com".into(),
                 status: "ONLINE".into(),
+                diagnostic: None,
             }],
         );
         apply_app_health_reprobe_verdict(
@@ -8475,5 +8477,327 @@ mod tests {
         assert!(handoffs
             .iter()
             .any(|h| h.category == "INCIDENT_RCA" && h.status == "OPEN" && h.logs_scrubbed.contains("http_401")));
+    }
+
+    #[test]
+    fn test_phase2_slice1_npm_patch_staging_and_fleet_transitive_cve_handoff() {
+        use panorama_sre_lib::commands::otto_ops::{
+            collect_fleet_transitive_cve_groups, select_stageable_radar_candidates,
+        };
+        use panorama_sre_lib::otto_db::{OttoUpgradeRadarItemRow, OttoWorkstationGuardrails};
+
+        // 1. Default guardrails enable auto_stage_npm_patches and legacy JSON defaults to true
+        let def = OttoWorkstationGuardrails::default();
+        assert!(def.auto_stage_npm_patches);
+        let legacy: OttoWorkstationGuardrails = serde_json::from_str(
+            r#"{"pauseOnBattery":true,"minBatteryPct":25,"maxCpuPercent":80,"minFreeDiskGb":15,"maxConcurrentWorktreeBuilds":1,"maxWorktreeDiskGb":2,"maxWorktreeAgeDays":7,"traceRetentionDays":30,"maxTraceRuns":5000}"#,
+        )
+        .expect("legacy guardrails JSON must deserialize");
+        assert!(legacy.auto_stage_npm_patches);
+
+        let mk_item = |id: &str,
+                       slug: &str,
+                       cat: &str,
+                       pkg: &str,
+                       sev: &str,
+                       stageable: bool,
+                       ownership: &str| {
+            OttoUpgradeRadarItemRow {
+                id: id.to_string(),
+                asset_slug: slug.to_string(),
+                asset_name: slug.to_string(),
+                hosting_target: "wsh-docker".to_string(),
+                category: cat.to_string(),
+                package_name: pkg.to_string(),
+                current_version: Some("1.0.0".to_string()),
+                target_version: if stageable {
+                    Some("1.0.1".to_string())
+                } else {
+                    None
+                },
+                semver_change: "PATCH".to_string(),
+                severity: sev.to_string(),
+                stageable,
+                advisory_summary: format!("{} advisory", pkg),
+                evidence_json: serde_json::json!({ "ownership": ownership }).to_string(),
+                status: "OPEN".to_string(),
+                snoozed_until: None,
+                staged_proposal_id: None,
+                last_scanned_at: "2026-12-15T00:00:00Z".to_string(),
+                created_at: "2026-12-15T00:00:00Z".to_string(),
+            }
+        };
+
+        let items = vec![
+            mk_item("r1", "water", "NPM_CVE", "dompurify", "HIGH", true, "direct_prod"),
+            mk_item("r2", "energy", "NPM_PATCH", "recharts", "LOW", true, "direct_prod"),
+            mk_item("r3", "spendy", "NPM_PATCH", "eslint", "LOW", true, "direct_dev"),
+            mk_item("r4", "spendy", "NPM_MINOR_MAJOR", "next", "INFO", false, "direct_prod"),
+            mk_item("r5", "auth", "NPM_CVE", "tar", "HIGH", false, "transitive_prod"),
+            mk_item("r6", "spendy", "NPM_CVE", "tar", "HIGH", false, "transitive_prod"),
+            mk_item("r7", "water", "NPM_CVE", "tar", "HIGH", false, "transitive_prod"),
+        ];
+
+        // 2. select_stageable_radar_candidates
+        let with_patches = select_stageable_radar_candidates(&items, true);
+        assert_eq!(with_patches.len(), 3);
+        assert!(with_patches.iter().any(|i| i.id == "r1"));
+        assert!(with_patches.iter().any(|i| i.id == "r2"));
+        assert!(with_patches.iter().any(|i| i.id == "r3"));
+
+        let cve_only = select_stageable_radar_candidates(&items, false);
+        assert_eq!(cve_only.len(), 1);
+        assert_eq!(cve_only[0].id, "r1");
+
+        // 3. collect_fleet_transitive_cve_groups collapses 3 `tar` rows into 1 group
+        let groups = collect_fleet_transitive_cve_groups(&items);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].package_name, "tar");
+        assert_eq!(groups[0].highest_severity, "HIGH");
+        assert_eq!(
+            groups[0].affected_apps,
+            vec!["auth".to_string(), "spendy".to_string(), "water".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_phase2_slice2_appliance_layer_isolation_and_flap_tracking() {
+        use panorama_sre_lib::commands::monitor::{TrustedNetworkState, TrustedNetworkVerdict};
+        use panorama_sre_lib::pushover::{
+            apply_appliance_reprobe_verdict_with_context, diagnose_appliance_layer_isolation,
+            find_pending_pre_elevation_candidates, load_preferences,
+            plan_pushover_batches_from_sync, ApplianceObservationDto, SyncAlertEvaluationInput,
+        };
+
+        // 1. Layer isolation diagnostics
+        let isolated = diagnose_appliance_layer_isolation(
+            "genmon.panoramadr.com",
+            Some("TCP connect timeout"),
+            true,
+            true,
+            4,
+        );
+        assert!(isolated.contains("isolated device/Wi-Fi fault"));
+        assert!(isolated.contains("TCP connect timeout"));
+        assert!(isolated.contains("flapped 4x in 7d"));
+
+        let shared = diagnose_appliance_layer_isolation(
+            "genmon.panoramadr.com",
+            Some("DNS resolution failed"),
+            false,
+            false,
+            1,
+        );
+        assert!(shared.contains("shared LAN/DNS/workstation path"));
+        assert!(shared.contains("DNS resolution failed"));
+
+        // 2. count_recent_otto_audit_events + recurring flap handoff + Pushover enrichment
+        let db = SreDatabase::new(":memory:").expect("init memory db");
+        let prefs = load_preferences(&db);
+        let home = TrustedNetworkVerdict {
+            state: TrustedNetworkState::TrustedHomeOrVpn,
+            is_trusted: true,
+            wsh_resolved_ips: vec!["172.25.25.5".into()],
+            matched_expected_wsh_ip: true,
+            wsh_reachable: true,
+            canary_reachable: true,
+            reason: "Home LAN".into(),
+        };
+        let now = chrono::Utc::now();
+
+        // Seed 2 prior reprobe events in 7d
+        for _ in 0..2 {
+            db.append_otto_audit(
+                "PRE_ELEVATION_TRIAGE",
+                Some("triage_appliance_reprobe"),
+                Some("appliance:genmon"),
+                "SUPPRESSED_BENIGN",
+                "Prior genmon blip",
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.count_recent_otto_audit_events("triage_appliance_reprobe", "appliance:genmon", 7)
+                .unwrap(),
+            2
+        );
+
+        let mut input = SyncAlertEvaluationInput {
+            appliances: Some(vec![ApplianceObservationDto {
+                key: "genmon".into(),
+                name: "Generator Monitor".into(),
+                host: "genmon.panoramadr.com".into(),
+                status: "OFFLINE".into(),
+                diagnostic: Some("TCP connect timeout".into()),
+            }]),
+            ..Default::default()
+        };
+        // Strike 1 -> debounced via plan_pushover_batches_from_sync (no alert yet)
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &home, &input, now).is_empty());
+        // Strike 2 -> appliance:genmon enters alert threshold
+        let (cands, _) = find_pending_pre_elevation_candidates(&db, &prefs, &input);
+        assert_eq!(cands.len(), 1);
+
+        // 3rd event (remains OFFLINE on re-probe) -> attaches layer-isolation diag + emits 1 recurring-flap INCIDENT_RCA handoff
+        apply_appliance_reprobe_verdict_with_context(
+            &db,
+            &mut input,
+            &[ApplianceObservationDto {
+                key: "genmon".into(),
+                name: "Generator Monitor".into(),
+                host: "genmon.panoramadr.com".into(),
+                status: "OFFLINE".into(),
+                diagnostic: Some("TCP connect timeout".into()),
+            }],
+            true,
+            true,
+        );
+
+        let diag = input.appliances.as_ref().unwrap()[0]
+            .diagnostic
+            .as_deref()
+            .expect("diagnostic must be populated");
+        assert!(diag.contains("flapped 3x in 7d"));
+
+        let batches = plan_pushover_batches_from_sync(&db, &prefs, &home, &input, now);
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].html_message.contains("TCP connect timeout"));
+        assert!(batches[0].html_message.contains("flapped 3x in 7d"));
+
+        let handoffs = db.list_otto_handoff_packets(10).unwrap();
+        assert!(handoffs
+            .iter()
+            .any(|h| h.app_slug == "genmon" && h.category == "INCIDENT_RCA" && h.summary.contains("3x in 7d")));
+    }
+
+    #[test]
+    fn test_phase2_slice3_shadow_burn_in_tracking_and_graduation() {
+        use panorama_sre_lib::otto_db::OttoProposalRow;
+
+        let db = SreDatabase::new(":memory:").expect("init memory db");
+        let mk_prop = |id: &str, action_id: &str, status: &str| OttoProposalRow {
+            id: id.to_string(),
+            trace_run_id: None,
+            domain: "HEAL".to_string(),
+            classification: "RELIABILITY".to_string(),
+            asset_slug: "backup:gfs".to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: action_id.to_string(),
+            params_json: "{}".to_string(),
+            title: format!("Proposal {}", id),
+            severity: "HIGH".to_string(),
+            confidence: 0.95,
+            rca_summary: "Test".to_string(),
+            evidence_json: "[]".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: status.to_string(),
+            snoozed_until: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        };
+
+        // 1. PENDING_APPROVAL does NOT increment shadow_runs_count
+        db.insert_otto_proposal(&mk_prop("p-pending", "run_gfs_backup", "PENDING_APPROVAL"))
+            .unwrap();
+        let pol0 = db
+            .list_otto_policies()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.action_id == "run_gfs_backup")
+            .unwrap();
+        assert_eq!(pol0.shadow_runs_count, 0);
+        assert_eq!(pol0.shadow_agreed_count, 0);
+
+        // 2. Inserting SHADOW_LOGGED increments shadow_runs_count by 1
+        db.insert_otto_proposal(&mk_prop("p-sh-0", "run_gfs_backup", "SHADOW_LOGGED"))
+            .unwrap();
+        let pol1 = db
+            .list_otto_policies()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.action_id == "run_gfs_backup")
+            .unwrap();
+        assert_eq!(pol1.shadow_runs_count, 1);
+        assert_eq!(pol1.shadow_agreed_count, 0);
+
+        // 3. Agreeing once increments agreed to 1 WITHOUT double-counting shadow_runs_count (remains 1/1)
+        let ready1 = db.record_shadow_proposal_decision("run_gfs_backup", true).unwrap();
+        assert!(!ready1);
+        let pol2 = db
+            .list_otto_policies()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.action_id == "run_gfs_backup")
+            .unwrap();
+        assert_eq!(pol2.shadow_runs_count, 1);
+        assert_eq!(pol2.shadow_agreed_count, 1);
+
+        // 4. Add 9 more SHADOW_LOGGED proposals (total 10), disagree on 1, agree on 8 (total 9/10 = 90%) -> graduation ready!
+        for i in 1..=9 {
+            db.insert_otto_proposal(&mk_prop(
+                &format!("p-sh-{}", i),
+                "run_gfs_backup",
+                "SHADOW_LOGGED",
+            ))
+            .unwrap();
+        }
+        assert!(!db.record_shadow_proposal_decision("run_gfs_backup", false).unwrap());
+        let mut became_ready = false;
+        for _ in 0..8 {
+            if db.record_shadow_proposal_decision("run_gfs_backup", true).unwrap() {
+                became_ready = true;
+            }
+        }
+        assert!(became_ready, "9/10 agreements on SHADOW policy must trigger burn-in graduation ready");
+
+        let pol3 = db
+            .list_otto_policies()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.action_id == "run_gfs_backup")
+            .unwrap();
+        assert_eq!(pol3.shadow_runs_count, 10);
+        assert_eq!(pol3.shadow_agreed_count, 9);
+
+        // 5. Backfill sync_shadow_burn_in_counts_from_proposals() repairs a 0/0 policy from historical proposals
+        let hist_path = std::env::temp_dir().join(format!(
+            "panorama_sre_shadow_hist_{}_{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        {
+            let hdb = SreDatabase::new(&hist_path).expect("init temp hist db");
+            hdb.insert_otto_proposal(&mk_prop("h1", "renew_ssl_cert", "SHADOW_AGREED"))
+                .unwrap();
+            hdb.insert_otto_proposal(&mk_prop("h2", "renew_ssl_cert", "SHADOW_DISAGREED"))
+                .unwrap();
+            // Reset policy to 0/0 to simulate legacy DB before Phase 2
+            let raw = rusqlite::Connection::open(&hist_path).unwrap();
+            raw.execute(
+                "UPDATE agent_policies SET shadow_runs_count = 0, shadow_agreed_count = 0 WHERE action_id = 'renew_ssl_cert'",
+                [],
+            )
+            .unwrap();
+            drop(raw);
+
+            let synced = hdb.sync_shadow_burn_in_counts_from_proposals().unwrap();
+            assert_eq!(synced, 1);
+            let rpol = hdb
+                .list_otto_policies()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.action_id == "renew_ssl_cert")
+                .unwrap();
+            assert_eq!(rpol.shadow_runs_count, 2);
+            assert_eq!(rpol.shadow_agreed_count, 1);
+        }
+        let _ = std::fs::remove_file(&hist_path);
+        let _ = std::fs::remove_file(format!("{}-wal", hist_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", hist_path.display()));
     }
 }

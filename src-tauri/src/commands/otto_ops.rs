@@ -461,6 +461,89 @@ struct GatheredReadOnlyContext {
     protected_asns: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetTransitiveCveGroup {
+    pub package_name: String,
+    pub highest_severity: String,
+    pub affected_apps: Vec<String>,
+    pub version_ranges: Vec<String>,
+    pub advisory_summary: String,
+}
+
+fn radar_ownership_of(ev: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(ev)
+        .ok()
+        .and_then(|v| v.get("ownership").and_then(|o| o.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "direct_prod".to_string())
+}
+
+pub fn select_stageable_radar_candidates(
+    items: &[crate::otto_db::OttoUpgradeRadarItemRow],
+    include_npm_patches: bool,
+) -> Vec<crate::otto_db::OttoUpgradeRadarItemRow> {
+    items
+        .iter()
+        .filter(|i| {
+            i.status == "OPEN"
+                && i.stageable
+                && ((i.category == "NPM_CVE" && radar_ownership_of(&i.evidence_json) == "direct_prod")
+                    || (include_npm_patches && i.category == "NPM_PATCH"))
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn collect_fleet_transitive_cve_groups(
+    items: &[crate::otto_db::OttoUpgradeRadarItemRow],
+) -> Vec<FleetTransitiveCveGroup> {
+    let sev_rank = |s: &str| -> u8 {
+        match s {
+            "CRITICAL" => 0,
+            "HIGH" => 1,
+            "MEDIUM" => 2,
+            "LOW" => 3,
+            _ => 4,
+        }
+    };
+    let mut by_pkg: std::collections::BTreeMap<String, Vec<&crate::otto_db::OttoUpgradeRadarItemRow>> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        if item.status == "OPEN"
+            && !item.stageable
+            && item.category == "NPM_CVE"
+            && matches!(item.severity.as_str(), "HIGH" | "CRITICAL")
+        {
+            by_pkg.entry(item.package_name.clone()).or_default().push(item);
+        }
+    }
+    by_pkg
+        .into_iter()
+        .map(|(pkg, rows)| {
+            let mut apps: Vec<String> = rows.iter().map(|r| r.asset_slug.clone()).collect();
+            apps.sort();
+            apps.dedup();
+            let mut ranges: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.current_version.clone())
+                .collect();
+            ranges.sort();
+            ranges.dedup();
+            let best = rows
+                .iter()
+                .min_by_key(|r| sev_rank(&r.severity))
+                .copied()
+                .unwrap_or(rows[0]);
+            FleetTransitiveCveGroup {
+                package_name: pkg,
+                highest_severity: best.severity.clone(),
+                affected_apps: apps,
+                version_ranges: ranges,
+                advisory_summary: best.advisory_summary.clone(),
+            }
+        })
+        .collect()
+}
+
 pub fn extract_high_signal_console_lines(lines: &[String], max_lines: usize) -> Vec<String> {
     if max_lines == 0 || lines.is_empty() {
         return Vec::new();
@@ -1232,7 +1315,7 @@ pub async fn decide_otto_proposal(
     if norm_decision == "APPROVE" || norm_decision == "SHADOW_AGREE_AND_RUN" {
         if norm_decision == "SHADOW_AGREE_AND_RUN" || existing.status == "SHADOW_LOGGED" {
             if let Ok(guard) = db.lock() {
-                let _ = guard.record_shadow_feedback(&existing.action_id, true);
+                let _ = guard.record_shadow_proposal_decision(&existing.action_id, true);
             }
         }
         let default_note = if norm_decision == "SHADOW_AGREE_AND_RUN" {
@@ -1292,24 +1375,31 @@ pub async fn decide_otto_proposal(
     }
 
     let (new_status, snoozed_until, verification_json) = match norm_decision.as_str() {
-        "REJECT" => (
-            "REJECTED".to_string(),
-            None,
-            Some(
-                json!({
-                    "note": scrub_secrets(input.note.as_deref().unwrap_or("Rejected by operator")),
-                    "decidedAt": Utc::now().to_rfc3339()
-                })
-                .to_string(),
-            ),
-        ),
+        "REJECT" => {
+            if existing.status == "SHADOW_LOGGED" {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.record_shadow_proposal_decision(&existing.action_id, false);
+                }
+            }
+            (
+                "REJECTED".to_string(),
+                None,
+                Some(
+                    json!({
+                        "note": scrub_secrets(input.note.as_deref().unwrap_or("Rejected by operator")),
+                        "decidedAt": Utc::now().to_rfc3339()
+                    })
+                    .to_string(),
+                ),
+            )
+        }
         "SNOOZE_24H" => {
             let until = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
             ("SNOOZED".to_string(), Some(until), None)
         }
         "SHADOW_AGREE" => {
             if let Ok(guard) = db.lock() {
-                let _ = guard.record_shadow_feedback(&existing.action_id, true);
+                let _ = guard.record_shadow_proposal_decision(&existing.action_id, true);
             }
             (
                 "SHADOW_AGREED".to_string(),
@@ -1319,7 +1409,7 @@ pub async fn decide_otto_proposal(
         }
         "SHADOW_DISAGREE" => {
             if let Ok(guard) = db.lock() {
-                let _ = guard.record_shadow_feedback(&existing.action_id, false);
+                let _ = guard.record_shadow_proposal_decision(&existing.action_id, false);
             }
             (
                 "SHADOW_DISAGREED".to_string(),
@@ -4070,30 +4160,21 @@ pub async fn evaluate_otto_steady_state(
                 .and_then(|p| AutonomyMode::parse(&p.mode))
                 .unwrap_or(AutonomyMode::Shadow);
             let open_radar = guard.list_otto_upgrade_radar_items(200).unwrap_or_default();
-            let ownership_of = |ev: &str| -> String {
-                serde_json::from_str::<serde_json::Value>(ev)
-                    .ok()
-                    .and_then(|v| v.get("ownership").and_then(|o| o.as_str()).map(|s| s.to_string()))
-                    .unwrap_or_else(|| "direct_prod".to_string())
-            };
-            let stageable_open: Vec<_> = open_radar
-                .into_iter()
-                .filter(|i| {
-                    i.category == "NPM_CVE"
-                        && i.stageable
-                        && i.status == "OPEN"
-                        && ownership_of(&i.evidence_json) == "direct_prod"
-                })
-                .collect();
+            let ownership_of = |ev: &str| -> String { radar_ownership_of(ev) };
+            let stageable_open =
+                select_stageable_radar_candidates(&open_radar, workstation_guardrails.auto_stage_npm_patches);
+            let transitive_groups = collect_fleet_transitive_cve_groups(&open_radar);
             evaluated_checks += 1;
             let _ = guard.append_otto_trace_step(
                 &tid,
                 step_idx,
                 "STAGE0_GATE",
                 &format!(
-                    "Upgrade Radar high-impact prod CVE check: {} stageable direct prod CVE(s) (policy={:?})",
+                    "Upgrade Radar check: {} stageable direct CVE/patch candidate(s) (auto_stage_npm_patches={}, policy={:?}); {} transitive fleet CVE group(s)",
                     stageable_open.len(),
-                    stage_mode
+                    workstation_guardrails.auto_stage_npm_patches,
+                    stage_mode,
+                    transitive_groups.len()
                 ),
                 "OK",
                 0,
@@ -4101,12 +4182,43 @@ pub async fn evaluate_otto_steady_state(
                 Some(
                     &json!({
                         "stageableOpenCount": stageable_open.len(),
+                        "autoStageNpmPatches": workstation_guardrails.auto_stage_npm_patches,
+                        "transitiveFleetGroups": transitive_groups.len(),
                         "policyMode": stage_mode.as_str()
                     })
                     .to_string(),
                 ),
             );
             step_idx += 1;
+
+            for grp in &transitive_groups {
+                let _ = guard.insert_otto_handoff_packet_deduped(&OttoHandoffPacketRow {
+                    id: format!("handoff-{}", Uuid::new_v4()),
+                    proposal_id: None,
+                    trace_run_id: Some(tid.clone()),
+                    app_slug: "fleet".to_string(),
+                    category: "NPM_CVE".to_string(),
+                    summary: format!(
+                        "Transitive {} CVE in '{}' across {} app(s): {}",
+                        grp.highest_severity,
+                        grp.package_name,
+                        grp.affected_apps.len(),
+                        grp.affected_apps.join(", ")
+                    ),
+                    logs_scrubbed: json!({
+                        "packageName": grp.package_name,
+                        "severity": grp.highest_severity,
+                        "affectedApps": grp.affected_apps,
+                        "versionRanges": grp.version_ranges,
+                        "advisorySummary": grp.advisory_summary,
+                        "remediationHint": "Inspect npm ls <package> across affected repos and bump parent package or add lockfile override."
+                    })
+                    .to_string(),
+                    diff_patch: None,
+                    status: "OPEN".to_string(),
+                    created_at: now_iso.clone(),
+                });
+            }
 
             if !stageable_open.is_empty() {
                 let mut grouped: std::collections::BTreeMap<String, Vec<crate::otto_db::OttoUpgradeRadarItemRow>> =
@@ -6895,7 +7007,7 @@ pub async fn cue_otto_upgrade_radar_item(
         };
 
         if resolved_prop.status == "SHADOW_LOGGED" {
-            let _ = guard.record_shadow_feedback(&resolved_prop.action_id, true);
+            let _ = guard.record_shadow_proposal_decision(&resolved_prop.action_id, true);
         }
         resolved_prop
     };

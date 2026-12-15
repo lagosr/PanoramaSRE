@@ -326,6 +326,10 @@ fn default_wsh_maint_end_hour() -> u8 {
     4
 }
 
+fn default_auto_stage_npm_patches() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OttoWorkstationGuardrails {
@@ -346,6 +350,8 @@ pub struct OttoWorkstationGuardrails {
     pub wsh_maintenance_end_hour: u8,
     #[serde(default)]
     pub wsh_escalate_high_risk_apt: bool,
+    #[serde(default = "default_auto_stage_npm_patches")]
+    pub auto_stage_npm_patches: bool,
 }
 
 impl Default for OttoWorkstationGuardrails {
@@ -364,6 +370,7 @@ impl Default for OttoWorkstationGuardrails {
             wsh_maintenance_start_hour: 2,
             wsh_maintenance_end_hour: 4,
             wsh_escalate_high_risk_apt: false,
+            auto_stage_npm_patches: true,
         }
     }
 }
@@ -1242,6 +1249,16 @@ impl SreDatabase {
                 p.verification_result_json.as_deref().map(scrub_secrets)
             ],
         )?;
+        if p.status == "SHADOW_LOGGED" {
+            let now = Utc::now().to_rfc3339();
+            let _ = self.conn().execute(
+                "UPDATE agent_policies
+                 SET shadow_runs_count = shadow_runs_count + 1,
+                     updated_at = ?1
+                 WHERE action_id = ?2",
+                params![now, p.action_id],
+            );
+        }
         Ok(())
     }
 
@@ -1571,6 +1588,102 @@ impl SreDatabase {
         Ok(())
     }
 
+    /// Records operator agreement/disagreement on an already-logged `SHADOW_LOGGED` proposal
+    /// without double-incrementing `shadow_runs_count`. Returns `Ok(true)` when a `SHADOW`
+    /// policy hits graduation readiness (`>= 10` shadow runs and `>= 90%` agreement).
+    pub fn record_shadow_proposal_decision(&self, action_id: &str, agreed: bool) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let add_agreed = if agreed { 1i64 } else { 0i64 };
+        self.conn().execute(
+            "UPDATE agent_policies
+             SET shadow_agreed_count = shadow_agreed_count + ?1,
+                 shadow_runs_count = MAX(shadow_runs_count, shadow_agreed_count + ?1, 1),
+                 updated_at = ?2
+             WHERE action_id = ?3",
+            params![add_agreed, now, action_id],
+        )?;
+        let row: Option<(String, i64, i64)> = self
+            .conn()
+            .query_row(
+                "SELECT mode, shadow_runs_count, shadow_agreed_count
+                 FROM agent_policies
+                 WHERE action_id = ?1",
+                params![action_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((mode, runs, agr)) = row {
+            if mode == "SHADOW" && runs >= 10 && (agr * 100 / runs) >= 90 {
+                let already_logged: i64 = self
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_audit_ledger
+                         WHERE event_type = 'SHADOW_BURN_IN_READY' AND action_id = ?1",
+                        params![action_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if already_logged == 0 {
+                    let _ = self.append_otto_audit(
+                        "SHADOW_BURN_IN_READY",
+                        Some(action_id),
+                        Some("policy"),
+                        "READY_FOR_L2",
+                        &format!(
+                            "Policy '{}' reached {}/{} ({}%) shadow agreement — ready for L2_AUTO promotion.",
+                            action_id,
+                            agr,
+                            runs,
+                            agr * 100 / runs
+                        ),
+                        None,
+                    );
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Backfills `shadow_runs_count` and `shadow_agreed_count` from historical proposals for
+    /// any policy currently stuck at `0/0`.
+    pub fn sync_shadow_burn_in_counts_from_proposals(&self) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = self.conn().prepare(
+            "SELECT action_id FROM agent_policies WHERE shadow_runs_count = 0",
+        )?;
+        let action_ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut updated = 0usize;
+        for aid in action_ids {
+            let (total, agreed): (i64, i64) = self.conn().query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status = 'SHADOW_AGREED' THEN 1 ELSE 0 END), 0)
+                 FROM agent_proposals
+                 WHERE action_id = ?1
+                   AND status IN ('SHADOW_LOGGED', 'SHADOW_AGREED', 'SHADOW_DISAGREED')",
+                params![aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if total > 0 {
+                let changed = self.conn().execute(
+                    "UPDATE agent_policies
+                     SET shadow_runs_count = ?1,
+                         shadow_agreed_count = ?2,
+                         updated_at = ?3
+                     WHERE action_id = ?4 AND shadow_runs_count = 0",
+                    params![total, agreed, now, aid],
+                )?;
+                updated += changed;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn list_otto_chat_threads(&self, limit: usize) -> Result<Vec<OttoChatThreadRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT t.id, t.title, t.context_seed_json, t.origin_view, t.origin_entity_id,
@@ -1834,6 +1947,24 @@ impl SreDatabase {
         );
         let _ = self.log_action("AGENT_AUDIT", level, &msg, trace_run_id);
         Ok(())
+    }
+
+    pub fn count_recent_otto_audit_events(
+        &self,
+        action_id: &str,
+        asset_slug: &str,
+        days: i64,
+    ) -> Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days.max(1))).to_rfc3339();
+        let cnt: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM agent_audit_ledger
+             WHERE action_id = ?1
+               AND asset_slug = ?2
+               AND created_at >= ?3",
+            params![action_id, asset_slug, cutoff],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
     }
 
     pub fn get_otto_autonomous_overview(

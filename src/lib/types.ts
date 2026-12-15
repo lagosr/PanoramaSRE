@@ -2081,6 +2081,7 @@ export interface OttoWorkstationGuardrails {
   wshMaintenanceStartHour: number;
   wshMaintenanceEndHour: number;
   wshEscalateHighRiskApt: boolean;
+  autoStageNpmPatches?: boolean;
 }
 
 export interface WorkstationResourceSnapshot {

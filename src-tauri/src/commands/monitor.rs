@@ -326,6 +326,25 @@ pub struct ApplianceStatus {
     pub status: String, // "ONLINE" | "OFFLINE"
     pub http_code: Option<u16>,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+fn classify_reqwest_probe_error(err: &reqwest::Error) -> String {
+    let msg = err.to_string().to_ascii_lowercase();
+    if err.is_timeout() || msg.contains("timed out") {
+        "TCP/HTTP timeout".to_string()
+    } else if msg.contains("dns") || msg.contains("failed to lookup") || msg.contains("no such host") {
+        "DNS resolution failed".to_string()
+    } else if msg.contains("connection refused") || msg.contains("actively refused") {
+        "TCP connection refused".to_string()
+    } else if msg.contains("tls") || msg.contains("ssl") || msg.contains("certificate") || msg.contains("handshake") {
+        "TLS handshake failed".to_string()
+    } else if err.is_connect() {
+        "TCP connect error".to_string()
+    } else {
+        "Host unreachable".to_string()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -615,15 +634,21 @@ pub async fn probe_appliances(
                         status: if is_online { "ONLINE".into() } else { "OFFLINE".into() },
                         http_code: Some(code),
                         latency_ms: start.elapsed().as_millis() as u64,
+                        diagnostic: if is_online {
+                            None
+                        } else {
+                            Some(format!("HTTP {}", code))
+                        },
                     }
                 }
-                Err(_) => ApplianceStatus {
+                Err(e) => ApplianceStatus {
                     key,
                     name,
                     host,
                     status: "OFFLINE".into(),
                     http_code: None,
                     latency_ms: start.elapsed().as_millis() as u64,
+                    diagnostic: Some(classify_reqwest_probe_error(&e)),
                 },
             }
         });

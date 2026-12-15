@@ -748,6 +748,8 @@ pub struct ApplianceObservationDto {
     pub name: String,
     pub host: String,
     pub status: String, // "ONLINE" | "OFFLINE"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1196,9 +1198,18 @@ pub fn plan_pushover_batches_from_sync(
                 match evaluate_incident_key(db, &key, fail_fp, 2, |_, _| false, &now_iso) {
                     IncidentTransition::Triggered => {
                         failure_keys.push(key);
+                        let detail = match appl
+                            .diagnostic
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(diag) => format!("OFFLINE ({}) — {}", appl.host, diag),
+                            None => format!("OFFLINE ({})", appl.host),
+                        };
                         failure_items.push(FormattedBulletItem {
                             label: appl.name.clone(),
-                            detail: format!("OFFLINE ({})", appl.host),
+                            detail,
                         });
                     }
                     IncidentTransition::Recovered if prefs.categories.recovery_alerts => {
@@ -2120,6 +2131,40 @@ pub fn find_pending_pre_elevation_candidates(
     (cand_appliances, cand_apps)
 }
 
+pub fn diagnose_appliance_layer_isolation(
+    host: &str,
+    raw_diag: Option<&str>,
+    wsh_reachable: bool,
+    canary_reachable: bool,
+    flaps_7d: usize,
+) -> String {
+    let cause = raw_diag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("probe unreachable");
+    let layer = if wsh_reachable && canary_reachable {
+        format!(
+            "isolated device/Wi-Fi fault on {} (WSH & Home Canary reachable)",
+            host
+        )
+    } else if wsh_reachable || canary_reachable {
+        format!(
+            "partial LAN segment issue affecting {} while peer host stayed up",
+            host
+        )
+    } else {
+        format!(
+            "shared LAN/DNS/workstation path outage (WSH & Home Canary also unreachable for {})",
+            host
+        )
+    };
+    if flaps_7d >= 3 {
+        format!("{}; {} (flapped {}x in 7d)", cause, layer, flaps_7d)
+    } else {
+        format!("{}; {}", cause, layer)
+    }
+}
+
 /// Applies Otto's live appliance re-probe verdicts to `input` and `pushover_alert_state`,
 /// recording `PRE_ELEVATION_TRIAGE` entries in `agent_audit_ledger`.
 pub fn apply_appliance_reprobe_verdict(
@@ -2127,15 +2172,23 @@ pub fn apply_appliance_reprobe_verdict(
     input: &mut SyncAlertEvaluationInput,
     reprobed: &[ApplianceObservationDto],
 ) {
+    apply_appliance_reprobe_verdict_with_context(db, input, reprobed, true, true);
+}
+
+pub fn apply_appliance_reprobe_verdict_with_context(
+    db: &SreDatabase,
+    input: &mut SyncAlertEvaluationInput,
+    reprobed: &[ApplianceObservationDto],
+    wsh_reachable: bool,
+    canary_reachable: bool,
+) {
     let Some(ref mut appliances) = input.appliances else {
         return;
     };
     for fresh in reprobed {
         let key = format!("appliance:{}", fresh.key);
-        if let Some(existing) = appliances.iter_mut().find(|a| a.key == fresh.key) {
-            existing.status = fresh.status.clone();
-        }
-        if fresh.status.eq_ignore_ascii_case("ONLINE") {
+        let is_online = fresh.status.eq_ignore_ascii_case("ONLINE");
+        if is_online {
             let _ = db.upsert_pushover_alert_state(&key, "ok", false, 0, None);
             let _ = db.append_otto_audit(
                 "PRE_ELEVATION_TRIAGE",
@@ -2148,18 +2201,67 @@ pub fn apply_appliance_reprobe_verdict(
                 ),
                 None,
             );
-        } else {
+        }
+
+        let flaps_7d = db
+            .count_recent_otto_audit_events("triage_appliance_reprobe", &key, 7)
+            .unwrap_or(0)
+            + if is_online { 0 } else { 1 };
+        let diag = diagnose_appliance_layer_isolation(
+            &fresh.host,
+            fresh.diagnostic.as_deref(),
+            wsh_reachable,
+            canary_reachable,
+            flaps_7d,
+        );
+
+        if let Some(existing) = appliances.iter_mut().find(|a| a.key == fresh.key) {
+            existing.status = fresh.status.clone();
+            if !is_online {
+                existing.diagnostic = Some(diag.clone());
+            } else {
+                existing.diagnostic = None;
+            }
+        }
+
+        if !is_online {
             let _ = db.append_otto_audit(
                 "PRE_ELEVATION_TRIAGE",
                 Some("triage_appliance_reprobe"),
                 Some(&key),
                 "PROMOTED_CONFIRMED",
                 &format!(
-                    "Otto First-Pass Triage: {} ({}) remained OFFLINE on live 4s re-probe; confirmed alert elevation.",
-                    fresh.name, fresh.host
+                    "Otto First-Pass Triage: {} ({}) remained OFFLINE on live 4s re-probe ({}); confirmed alert elevation.",
+                    fresh.name, fresh.host, diag
                 ),
                 None,
             );
+        }
+
+        if flaps_7d >= 3 {
+            let _ = db.insert_otto_handoff_packet_deduped(&crate::otto_db::OttoHandoffPacketRow {
+                id: format!("handoff-{}", uuid::Uuid::new_v4()),
+                proposal_id: None,
+                trace_run_id: None,
+                app_slug: fresh.key.clone(),
+                category: "INCIDENT_RCA".to_string(),
+                summary: format!(
+                    "Recurring Appliance Flap: {} ({}) flapped {}x in 7d — {}",
+                    fresh.name, fresh.host, flaps_7d, diag
+                ),
+                logs_scrubbed: serde_json::json!({
+                    "applianceKey": fresh.key,
+                    "host": fresh.host,
+                    "flaps7d": flaps_7d,
+                    "wshReachable": wsh_reachable,
+                    "canaryReachable": canary_reachable,
+                    "diagnosis": diag
+                })
+                .to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
         }
     }
 }
@@ -2554,6 +2656,7 @@ pub async fn evaluate_and_notify_sync(
                     name: res.name,
                     host: res.host,
                     status: res.status,
+                    diagnostic: res.diagnostic,
                 })
                 .collect()
         } else {
@@ -2593,7 +2696,13 @@ pub async fn evaluate_and_notify_sync(
 
         let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
         if !reprobed_appliances.is_empty() {
-            apply_appliance_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_appliances);
+            apply_appliance_reprobe_verdict_with_context(
+                &guard,
+                &mut sanitized_input,
+                &reprobed_appliances,
+                verdict.wsh_reachable,
+                verdict.canary_reachable,
+            );
         }
         if !reprobed_apps.is_empty() {
             apply_app_health_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_apps);
@@ -2854,6 +2963,7 @@ mod tests {
             name: "Home Assistant".to_string(),
             host: "ha.panoramadr.com".to_string(),
             status: "OFFLINE".to_string(),
+            diagnostic: None,
         }]);
 
         // Tick 1 at home: 1st failure is debounced (requires 2 consecutive ticks)
@@ -2871,6 +2981,7 @@ mod tests {
             name: "Home Assistant".to_string(),
             host: "ha.panoramadr.com".to_string(),
             status: "ONLINE".to_string(),
+            diagnostic: None,
         }]);
         assert!(plan_pushover_batches_from_sync(&db, &prefs, &away, &ok_input, now).is_empty());
         assert!(db.get_pushover_alert_state("appliance:ha").unwrap().unwrap().is_failing);

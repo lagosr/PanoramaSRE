@@ -119,6 +119,7 @@ pub fn run() {
             let _ = guard.deduplicate_open_handoff_packets();
             let _ = guard.reap_orphaned_running_trace_runs(10);
             let _ = guard.repair_failed_deploy_telemetry_statuses();
+            let _ = guard.sync_shadow_burn_in_counts_from_proposals();
             let _ = guard.supersede_stale_worktree_shadow_proposals();
             if let Ok(otto_state) = guard.get_otto_state() {
                 let pending = guard.count_pending_otto_approvals().unwrap_or(0);
