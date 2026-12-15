@@ -1147,6 +1147,18 @@ impl SreDatabase {
         Ok(res)
     }
 
+    pub fn repair_failed_deploy_telemetry_statuses(&self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE deploy_telemetry_runs
+             SET status = 'FAILED'
+             WHERE exit_code IS NOT NULL
+               AND exit_code != 0
+               AND UPPER(status) = 'OPTIMAL'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
     pub fn get_deploy_telemetry_runs(&self, limit: usize) -> Result<Vec<DeployTelemetryRunRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT

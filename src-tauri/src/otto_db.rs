@@ -1090,6 +1090,28 @@ impl SreDatabase {
         Ok(())
     }
 
+    /// Reaps any trace runs left in `RUNNING` state longer than `stale_after_mins`
+    /// (typically orphaned by a PanoramaSRE restart/upgrade).
+    pub fn reap_orphaned_running_trace_runs(&self, stale_after_mins: i64) -> Result<usize> {
+        let now = Utc::now();
+        let cutoff_iso = (now - chrono::Duration::minutes(stale_after_mins.max(1))).to_rfc3339();
+        let now_iso = now.to_rfc3339();
+        let changed = self.conn().execute(
+            "UPDATE agent_trace_runs
+             SET final_state = 'INTERRUPTED',
+                 completed_at = ?1,
+                 error_text = COALESCE(error_text, 'Reaped orphaned RUNNING trace after PanoramaSRE restart'),
+                 outcome_summary = CASE
+                     WHEN COALESCE(outcome_summary, '') = '' THEN 'Interrupted by PanoramaSRE restart (reaped on boot)'
+                     ELSE outcome_summary
+                 END
+             WHERE final_state = 'RUNNING'
+               AND started_at < ?2",
+            params![now_iso, cutoff_iso],
+        )?;
+        Ok(changed)
+    }
+
     pub fn list_otto_trace_runs(&self, limit: usize) -> Result<Vec<OttoTraceRunRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, trigger_kind, domain, asset_slug, final_state, model_used, thinking_level,
@@ -1476,6 +1498,38 @@ impl SreDatabase {
         Ok(())
     }
 
+    /// Inserts an OPEN handoff packet only if no matching OPEN packet already exists
+    /// (matched either by `proposal_id` when present, or by `(app_slug, category, substr(summary, 1, 140))`).
+    /// Returns `Ok(true)` if inserted, or `Ok(false)` if deduplicated.
+    pub fn insert_otto_handoff_packet_deduped(&self, pkt: &OttoHandoffPacketRow) -> Result<bool> {
+        let scrubbed_summary = scrub_secrets(&pkt.summary);
+        if let Some(ref pid) = pkt.proposal_id {
+            let exists: i64 = self.conn().query_row(
+                "SELECT COUNT(*) FROM agent_handoff_packets
+                 WHERE status = 'OPEN' AND proposal_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Ok(false);
+            }
+        }
+        let prefix_exists: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM agent_handoff_packets
+             WHERE status = 'OPEN'
+               AND app_slug = ?1
+               AND category = ?2
+               AND substr(summary, 1, 140) = substr(?3, 1, 140)",
+            params![pkt.app_slug, pkt.category, scrubbed_summary],
+            |r| r.get(0),
+        )?;
+        if prefix_exists > 0 {
+            return Ok(false);
+        }
+        self.insert_otto_handoff_packet(pkt)?;
+        Ok(true)
+    }
+
     pub fn list_otto_handoff_packets(&self, limit: usize) -> Result<Vec<OttoHandoffPacketRow>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, proposal_id, trace_run_id, app_slug, category, summary, logs_scrubbed, diff_patch, status, created_at
@@ -1805,12 +1859,13 @@ impl SreDatabase {
         let mut flow_stats: std::collections::HashMap<&'static str, (usize, usize, usize)> =
             std::collections::HashMap::new();
 
-        let flow_defs: [(&'static str, &'static str); 7] = [
+        let flow_defs: [(&'static str, &'static str); 8] = [
             ("triage_unifi_ghost_mac", "UniFi Ghost-MAC Re-Poll"),
             ("triage_appliance_reprobe", "Appliance Live Re-Probe"),
             ("triage_app_health_reprobe", "App Health Re-Probe"),
             ("triage_backup_grace", "GFS Backup Grace"),
             ("triage_collector_retry", "Collector Auto-Retry"),
+            ("triage_smoke_recheck", "Smoke Failure Re-Check"),
             ("l2_self_heal", "Autonomous L2 Self-Heals"),
             ("soak_guard", "Soak & WAF Auto-Guards"),
         ];
@@ -1877,6 +1932,7 @@ impl SreDatabase {
                 Some("triage_app_health_reprobe") => "triage_app_health_reprobe",
                 Some("triage_backup_grace") => "triage_backup_grace",
                 Some("triage_collector_retry") => "triage_collector_retry",
+                Some("triage_smoke_recheck") => "triage_smoke_recheck",
                 _ if category == "L2_SELF_HEAL" => "l2_self_heal",
                 _ => "soak_guard",
             };
@@ -1910,6 +1966,7 @@ impl SreDatabase {
                     "Threat Collector Auto-Retry ({})",
                     asset_slug.as_deref().unwrap_or("collector")
                 ),
+                Some("triage_smoke_recheck") => "Smoke Failure Re-Check & RCA".to_string(),
                 Some("run_gfs_backup") if category == "L2_SELF_HEAL" => {
                     "L2 Self-Heal: Automated GFS Database Backup".to_string()
                 }
@@ -3079,10 +3136,11 @@ impl SreDatabase {
             .optional()
     }
 
-    /// Collapses duplicate OPEN handoff packets sharing the same `proposal_id` (keeping only the
-    /// newest OPEN row per proposal and marking older duplicates RESOLVED).
+    /// Collapses duplicate OPEN handoff packets sharing the same `proposal_id`
+    /// OR (when `proposal_id IS NULL`) sharing `(app_slug, category, substr(summary, 1, 140))`,
+    /// keeping only the newest OPEN row per group and marking older duplicates RESOLVED.
     pub fn deduplicate_open_handoff_packets(&self) -> Result<usize> {
-        let changed = self.conn().execute(
+        let changed_prop = self.conn().execute(
             "UPDATE agent_handoff_packets
              SET status = 'RESOLVED'
              WHERE status = 'OPEN'
@@ -3096,7 +3154,24 @@ impl SreDatabase {
                )",
             [],
         )?;
-        Ok(changed)
+        let changed_null = self.conn().execute(
+            "UPDATE agent_handoff_packets
+             SET status = 'RESOLVED'
+             WHERE status = 'OPEN'
+               AND proposal_id IS NULL
+               AND id NOT IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (
+                           PARTITION BY app_slug, category, substr(summary, 1, 140)
+                           ORDER BY created_at DESC, rowid DESC
+                       ) AS rn
+                       FROM agent_handoff_packets
+                       WHERE status = 'OPEN' AND proposal_id IS NULL
+                   ) WHERE rn = 1
+               )",
+            [],
+        )?;
+        Ok(changed_prop + changed_null)
     }
 
     /// Marks all currently OPEN Antigravity MCP handoff packets as RESOLVED.
@@ -3356,6 +3431,14 @@ pub fn build_deterministic_triage_reasoning(
                 "Retried the '{}' API collector once after a 4s backoff before firing an outage alert.",
                 target
             ),
+        ),
+        Some("triage_smoke_recheck") => (
+            "Scheduled Production Smoke Failure",
+            "Scheduled Production Smoke Suite reported failed assertion(s); Pushover hold gate engaged."
+                .to_string(),
+            "Bounded Re-Run & Root-Cause Classification",
+            "Re-ran smoke-tests.ts --json once to separate transient blips from persistent failures, classified upstream credential vs container faults, and published INCIDENT_RCA if persistent."
+                .to_string(),
         ),
         Some("triage_actor_reconcile") => (
             "Stale Threat Actor Severity Mismatch Check",

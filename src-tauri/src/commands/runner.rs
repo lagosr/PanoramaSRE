@@ -1,7 +1,9 @@
 use crate::db::SreDatabase;
 use crate::job_manager::{JobManager, JobStatus, ResourceLock};
+use crate::otto_db::OttoHandoffPacketRow;
 use crate::scrubber::scrub_secrets;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -126,14 +128,22 @@ pub async fn run_process_stream(
     // Stream stdout & stderr concurrently with real-time secret scrubbing and DB persistence
     let stdout = child.stdout.take().expect("Failed to open stdout");
     let stderr = child.stderr.take().expect("Failed to open stderr");
+    let recent_lines: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(48)));
 
     let channel_stdout = channel.clone();
     let job_id_stdout = job_id.clone();
     let db_stdout = Arc::clone(&db);
+    let recent_stdout = Arc::clone(&recent_lines);
     let stdout_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             let scrubbed = scrub_secrets(&line);
+            if let Ok(mut buf) = recent_stdout.lock() {
+                if buf.len() >= 40 {
+                    buf.pop_front();
+                }
+                buf.push_back(scrubbed.clone());
+            }
             if let Ok(guard) = db_stdout.lock() {
                 let _ = guard.log_action("STREAM", "INFO", &scrubbed, Some(&format!("job_id={}", job_id_stdout)));
             }
@@ -149,10 +159,17 @@ pub async fn run_process_stream(
     let channel_stderr = channel.clone();
     let job_id_stderr = job_id.clone();
     let db_stderr = Arc::clone(&db);
+    let recent_stderr = Arc::clone(&recent_lines);
     let stderr_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             let scrubbed = scrub_secrets(&line);
+            if let Ok(mut buf) = recent_stderr.lock() {
+                if buf.len() >= 40 {
+                    buf.pop_front();
+                }
+                buf.push_back(scrubbed.clone());
+            }
             if let Ok(guard) = db_stderr.lock() {
                 let _ = guard.log_action("STREAM", "WARN", &scrubbed, Some(&format!("job_id={}", job_id_stderr)));
             }
@@ -220,6 +237,42 @@ pub async fn run_process_stream(
             &format!("Job completed with exit code {}", exit_code),
             Some(&format!("job_id={}, code={}", job_id, exit_code)),
         );
+        if exit_code != 0 && job_id.starts_with("deploy-") {
+            let app_slug = job_id
+                .split('-')
+                .nth(1)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("fleet")
+                .to_string();
+            let tail_lines: Vec<String> = recent_lines
+                .lock()
+                .map(|b| b.iter().cloned().collect())
+                .unwrap_or_default();
+            let high_signal = crate::commands::otto_ops::extract_high_signal_console_lines(&tail_lines, 20);
+            let logs_payload = serde_json::json!({
+                "jobId": job_id,
+                "label": request.label,
+                "exitCode": exit_code,
+                "timedOut": timed_out,
+                "lines": high_signal,
+            })
+            .to_string();
+            let _ = guard.insert_otto_handoff_packet_deduped(&OttoHandoffPacketRow {
+                id: format!("handoff-{}", uuid::Uuid::new_v4()),
+                proposal_id: None,
+                trace_run_id: None,
+                app_slug: app_slug.clone(),
+                category: "INCIDENT_RCA".to_string(),
+                summary: format!(
+                    "Deploy failed (exit {}) for '{}' — {}",
+                    exit_code, app_slug, request.label
+                ),
+                logs_scrubbed: logs_payload,
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
+        }
     }
 
     channel.send(ProcessOutputChunk {

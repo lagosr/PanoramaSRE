@@ -7671,14 +7671,60 @@ pub async fn execute_threat_audit_pipeline(
             format!("Running Stage 1 Gemini triage ({}, thinking=medium)...", prefs.tier1_model),
         );
         let stage1_start = Instant::now();
-        match call_gemini_structured(
+        let mut stage1_res = call_gemini_structured(
             &gem.value,
             &prefs.tier1_model,
             "medium",
             STAGE1_SYSTEM_PROMPT,
             &stage0.dossier,
         )
-        .await
+        .await;
+        if let Err(ref first_err) = stage1_res {
+            let err_low = first_err.to_ascii_lowercase();
+            if is_transient_collector_error(first_err)
+                || err_low.contains("timed out")
+                || err_low.contains("timeout")
+            {
+                let first_err_copy = first_err.clone();
+                emit_audit_progress(
+                    app,
+                    run_id_ref,
+                    "stage1",
+                    "Stage 1 Gemini Triage",
+                    "INFO",
+                    format!(
+                        "Stage 1 Gemini transient error ({}); retrying once in 4s with thinking=low...",
+                        first_err_copy
+                    ),
+                );
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let retry_res = call_gemini_structured(
+                    &gem.value,
+                    &prefs.tier1_model,
+                    "low",
+                    STAGE1_SYSTEM_PROMPT,
+                    &stage0.dossier,
+                )
+                .await;
+                if retry_res.is_ok() {
+                    if let Ok(guard) = db.lock() {
+                        let _ = guard.append_otto_audit(
+                            "PRE_ELEVATION_TRIAGE",
+                            Some("triage_collector_retry"),
+                            Some("gemini-stage1"),
+                            "RECOVERED_ON_RETRY",
+                            &format!(
+                                "Otto First-Pass Triage: Stage 1 Gemini recovered on 4s retry (thinking=low) after transient error ({}) (audit={})",
+                                first_err_copy, run_id_ref
+                            ),
+                            None,
+                        );
+                    }
+                }
+                stage1_res = retry_res;
+            }
+        }
+        match stage1_res
         {
             Ok((stage1_brief, usage1)) => {
                 total_usage = json!({ "stage1": usage1 });

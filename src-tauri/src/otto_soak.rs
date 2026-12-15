@@ -2029,6 +2029,68 @@ pub async fn execute_compiled_otto_action(
             }
         }
 
+        "run_smoke_recheck" => {
+            let ws_root = {
+                let configured_ws = db
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get_setting("workspace_root").ok().flatten());
+                crate::commands::workspace::resolve_suite_workspace_root(configured_ws.as_deref())
+                    .to_string_lossy()
+                    .to_string()
+            };
+            emit_agent_stream_start(app, &job_id, &stream_title, asset_slug, is_human_approved_l3);
+            emit_agent_stream_line(
+                app,
+                &job_id,
+                "[OTTO SMOKE] Executing read-only Production Smoke Suite (--json, non-mutating)...",
+            );
+            match crate::commands::smoke_ops::run_smoke_tests_now(
+                ws_root,
+                None,
+                Some("otto:recheck".to_string()),
+            )
+            .await
+            {
+                Ok(run) => {
+                    let failed_checks: Vec<String> = run
+                        .results
+                        .iter()
+                        .filter(|r| !r.passed)
+                        .map(|r| scrub_secrets(&format!("[{}] {} -> {}", r.category, r.name, r.detail)))
+                        .collect();
+                    let rca = if run.failed == 0 {
+                        format!("All {}/{} production smoke checks passed.", run.passed, run.total)
+                    } else {
+                        let cls = crate::pushover::classify_smoke_failure_checks(&failed_checks);
+                        format!(
+                            "{}/{} passed, {} failed: {} | RCA: {}",
+                            run.passed,
+                            run.total,
+                            run.failed,
+                            failed_checks.join("; "),
+                            cls.rca_summary()
+                        )
+                    };
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO SMOKE] {}", rca));
+                    emit_agent_stream_end(app, &job_id, if run.failed == 0 { 0 } else { 1 });
+                    (
+                        true,
+                        format!("Executed smoke suite ({}): {}/{} passed", run.id, run.passed, run.total),
+                        run.failed == 0,
+                        rca,
+                        if run.failed == 0 { "VERIFIED".to_string() } else { "FAILED".to_string() },
+                    )
+                }
+                Err(err) => {
+                    let safe_err = scrub_secrets(&err);
+                    emit_agent_stream_line(app, &job_id, &format!("[OTTO ERROR] {}", safe_err));
+                    emit_agent_stream_end(app, &job_id, 1);
+                    (false, safe_err.clone(), false, safe_err, "FAILED".to_string())
+                }
+            }
+        }
+
         other => {
             return Err(format!("Unsupported compiled executor '{}'", other));
         }

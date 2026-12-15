@@ -117,6 +117,8 @@ pub fn run() {
         if let Ok(guard) = sre_db.lock() {
             let _ = guard.log_action("SYSTEM", "INFO", "PanoramaSRE Control Plane Initialized", None);
             let _ = guard.deduplicate_open_handoff_packets();
+            let _ = guard.reap_orphaned_running_trace_runs(10);
+            let _ = guard.repair_failed_deploy_telemetry_statuses();
             let _ = guard.supersede_stale_worktree_shadow_proposals();
             if let Ok(otto_state) = guard.get_otto_state() {
                 let pending = guard.count_pending_otto_approvals().unwrap_or(0);

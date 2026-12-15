@@ -18,6 +18,8 @@ const SETTING_PUSHOVER_TOKEN_DPAPI: &str = "pushover_api_token_dpapi";
 const SETTING_PUSHOVER_USER_DPAPI: &str = "pushover_user_key_dpapi";
 const SETTING_PUSHOVER_PREFS: &str = "pushover_preferences_v1";
 const SETTING_DISMISSED_BACKUP_KEYS: &str = "dismissed_backup_incident_keys";
+const SETTING_SMOKE_RECHECKED_ID: &str = "otto_smoke_rechecked_id";
+const SETTING_SMOKE_RECHECKED_FRESH_ID: &str = "otto_smoke_rechecked_id_fresh";
 
 /// Soft target length for mobile scannability (per Pushover UX guidelines; hard API cap is 1,024 chars).
 pub const MAX_SCANNABLE_MESSAGE_CHARS: usize = 900;
@@ -2211,6 +2213,248 @@ pub fn apply_app_health_reprobe_verdict(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmokeFailureClassification {
+    UpstreamCredentialError { provider: String },
+    SingleAppContainerFault { app_slug: String },
+    PersistentAssertionFailure,
+}
+
+impl SmokeFailureClassification {
+    pub fn rca_summary(&self) -> String {
+        match self {
+            SmokeFailureClassification::UpstreamCredentialError { provider } => format!(
+                "Upstream {} API credential/auth rejection (401/403) — verify gateway API key in PanoramaAuth .env.local.keys (external credential fault, not a container crash).",
+                provider
+            ),
+            SmokeFailureClassification::SingleAppContainerFault { app_slug } => format!(
+                "Isolated '{}' container/ingress 5xx/timeout fault while sibling suite apps remained reachable — inspect container logs or restart '{}'.",
+                app_slug, app_slug
+            ),
+            SmokeFailureClassification::PersistentAssertionFailure => {
+                "Persistent production smoke assertion failure confirmed across two consecutive runs — review failing check detail in Console & Smoke History.".to_string()
+            }
+        }
+    }
+}
+
+pub fn classify_smoke_failure_checks(failed_checks: &[String]) -> SmokeFailureClassification {
+    let joined = failed_checks.join("\n").to_ascii_lowercase();
+    if joined.contains("sendgrid")
+        && (joined.contains("401") || joined.contains("403") || joined.contains("unauth"))
+    {
+        return SmokeFailureClassification::UpstreamCredentialError {
+            provider: "SendGrid".to_string(),
+        };
+    }
+    if joined.contains("twilio")
+        && (joined.contains("401") || joined.contains("403") || joined.contains("unauth"))
+    {
+        return SmokeFailureClassification::UpstreamCredentialError {
+            provider: "Twilio".to_string(),
+        };
+    }
+
+    const APP_MARKERS: [(&str, &str); 7] = [
+        ("auth", "/auth/"),
+        ("spendy", "/spendy/"),
+        ("biomed", "/biomed/"),
+        ("water", "/water/"),
+        ("basket", "/basket/"),
+        ("energy", "/energy/"),
+        ("res", "/res/"),
+    ];
+    let mut matched_slugs: Vec<String> = Vec::new();
+    for check in failed_checks {
+        let low = check.to_ascii_lowercase();
+        let is_http_or_timeout = low.contains("502")
+            || low.contains("503")
+            || low.contains("504")
+            || low.contains("timeout")
+            || low.contains("econnrefused")
+            || low.contains("unreachable");
+        if !is_http_or_timeout {
+            continue;
+        }
+        for (slug, path_marker) in APP_MARKERS {
+            let name_marker = match slug {
+                "auth" => "panoramaauth",
+                "spendy" => "spendyledger",
+                "biomed" => "biomedmaven",
+                "water" => "wateranalyzer",
+                "basket" => "tastybasket",
+                "energy" => "energyanalyzer",
+                "res" => "panoramaresources",
+                _ => slug,
+            };
+            let host_path_marker = format!("wsh.panoramadr.com/{}/", slug);
+            let path_hit = if slug == "auth" {
+                low.contains(&host_path_marker)
+            } else {
+                low.contains(&host_path_marker) || low.contains(path_marker)
+            };
+            if (path_hit || low.contains(name_marker))
+                && !matched_slugs.iter().any(|s| s == slug)
+            {
+                matched_slugs.push(slug.to_string());
+            }
+        }
+    }
+    if matched_slugs.len() == 1 && failed_checks.len() <= 3 {
+        return SmokeFailureClassification::SingleAppContainerFault {
+            app_slug: matched_slugs.remove(0),
+        };
+    }
+    SmokeFailureClassification::PersistentAssertionFailure
+}
+
+/// Returns `Some(smoke.id)` when `latest_smoke_run` has fresh failures eligible for a single
+/// bounded pre-elevation re-check before paging Pushover.
+pub fn should_pre_elevation_recheck_smoke(
+    db: &SreDatabase,
+    prefs: &PushoverPreferences,
+    input: &SyncAlertEvaluationInput,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if !prefs.enabled || !prefs.categories.smoke_failures || input.maintenance_suppressed {
+        return None;
+    }
+    let smoke = input.latest_smoke_run.as_ref()?;
+    if smoke.failed == 0 || !is_smoke_run_recent(&smoke.timestamp, now_utc, 12 * 60) {
+        return None;
+    }
+    if smoke.triggered_by.starts_with("otto:") {
+        return None;
+    }
+    if let Ok(Some(rechecked)) = db.get_setting(SETTING_SMOKE_RECHECKED_ID) {
+        if rechecked.trim() == smoke.id.trim() {
+            return None;
+        }
+    }
+    if let Ok(Some(fresh_id)) = db.get_setting(SETTING_SMOKE_RECHECKED_FRESH_ID) {
+        if fresh_id.trim() == smoke.id.trim() {
+            return None;
+        }
+    }
+    if let Ok(Some(prev_state)) = db.get_pushover_alert_state("smoke:latest") {
+        if prev_state.is_failing && prev_state.fingerprint == smoke.id {
+            return None;
+        }
+    } else if !is_smoke_run_recent(&smoke.timestamp, now_utc, 45) {
+        return None;
+    }
+    Some(smoke.id.clone())
+}
+
+/// Applies Otto's smoke re-check verdict to `input` and `pushover_alert_state`, recording
+/// `PRE_ELEVATION_TRIAGE` entries and a deduplicated `INCIDENT_RCA` handoff if persistent.
+pub fn apply_smoke_recheck_verdict(
+    db: &SreDatabase,
+    input: &mut SyncAlertEvaluationInput,
+    original_smoke_id: &str,
+    fresh: &crate::commands::smoke_ops::SmokeTestRun,
+) {
+    let _ = db.set_setting(SETTING_SMOKE_RECHECKED_ID, original_smoke_id);
+    let _ = db.set_setting(SETTING_SMOKE_RECHECKED_FRESH_ID, &fresh.id);
+
+    if fresh.failed == 0 {
+        if let Some(ref mut smoke_obs) = input.latest_smoke_run {
+            smoke_obs.id = fresh.id.clone();
+            smoke_obs.timestamp = fresh.timestamp.clone();
+            smoke_obs.total = fresh.total;
+            smoke_obs.passed = fresh.passed;
+            smoke_obs.failed = 0;
+            smoke_obs.failed_checks.clear();
+        }
+        let _ = db.upsert_pushover_alert_state("smoke:latest", "ok", false, 0, None);
+        let _ = db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("triage_smoke_recheck"),
+            Some("smoke:latest"),
+            "SUPPRESSED_BENIGN",
+            &format!(
+                "Otto First-Pass Triage: Smoke Suite re-run ({}) passed {}/{} after initial failure ({}); suppressed Pushover alert.",
+                fresh.id, fresh.passed, fresh.total, original_smoke_id
+            ),
+            None,
+        );
+        return;
+    }
+
+    let mut failed_lines: Vec<String> = fresh
+        .results
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| {
+            crate::scrubber::scrub_secrets(&format!(
+                "[{}] {} -> {}",
+                r.category, r.name, r.detail
+            ))
+        })
+        .collect();
+    if failed_lines.is_empty() {
+        if let Some(ref obs) = input.latest_smoke_run {
+            failed_lines = obs
+                .failed_checks
+                .iter()
+                .map(|c| crate::scrubber::scrub_secrets(c))
+                .collect();
+        }
+    }
+    let classification = classify_smoke_failure_checks(&failed_lines);
+    let rca = classification.rca_summary();
+    let app_slug = match &classification {
+        SmokeFailureClassification::SingleAppContainerFault { app_slug } => app_slug.clone(),
+        SmokeFailureClassification::UpstreamCredentialError { .. } => "auth".to_string(),
+        SmokeFailureClassification::PersistentAssertionFailure => "fleet".to_string(),
+    };
+
+    if let Some(ref mut smoke_obs) = input.latest_smoke_run {
+        smoke_obs.id = fresh.id.clone();
+        smoke_obs.timestamp = fresh.timestamp.clone();
+        smoke_obs.total = fresh.total;
+        smoke_obs.passed = fresh.passed;
+        smoke_obs.failed = fresh.failed;
+        let mut enriched = failed_lines.clone();
+        enriched.push(format!("[Otto RCA] {}", rca));
+        smoke_obs.failed_checks = enriched;
+    }
+
+    let _ = db.append_otto_audit(
+        "PRE_ELEVATION_TRIAGE",
+        Some("triage_smoke_recheck"),
+        Some("smoke:latest"),
+        "PROMOTED_CONFIRMED",
+        &format!(
+            "Otto First-Pass Triage: Smoke Suite re-run ({}) confirmed persistent failure ({}/{} failed). {}",
+            fresh.id, fresh.failed, fresh.total, rca
+        ),
+        None,
+    );
+
+    let _ = db.insert_otto_handoff_packet_deduped(&crate::otto_db::OttoHandoffPacketRow {
+        id: format!("handoff-{}", uuid::Uuid::new_v4()),
+        proposal_id: None,
+        trace_run_id: None,
+        app_slug,
+        category: "INCIDENT_RCA".to_string(),
+        summary: format!(
+            "Persistent Smoke Failure ({}/{} failed) — {}",
+            fresh.failed, fresh.total, rca
+        ),
+        logs_scrubbed: serde_json::json!({
+            "originalSmokeId": original_smoke_id,
+            "recheckSmokeId": fresh.id,
+            "failedChecks": failed_lines,
+            "rca": rca
+        })
+        .to_string(),
+        diff_patch: None,
+        status: "OPEN".to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    });
+}
+
 #[tauri::command]
 pub async fn evaluate_and_notify_sync(
     db: tauri::State<'_, Arc<Mutex<SreDatabase>>>,
@@ -2267,7 +2511,7 @@ pub async fn evaluate_and_notify_sync(
     }
 
     let mut sanitized_input = input.clone();
-    let (cand_appliances, cand_apps, kill_switch_active) = {
+    let (cand_appliances, cand_apps, pending_smoke_id, configured_ws, kill_switch_active) = {
         let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
         if let Some(ref mut bk) = sanitized_input.backup {
             if let Some(ref key) = bk.incident_key {
@@ -2282,10 +2526,19 @@ pub async fn evaluate_and_notify_sync(
             .map(|s| s.kill_switch_active)
             .unwrap_or(false);
         let (ca, cp) = find_pending_pre_elevation_candidates(&guard, &prefs, &sanitized_input);
-        (ca, cp, ks)
+        let psmoke = should_pre_elevation_recheck_smoke(
+            &guard,
+            &prefs,
+            &sanitized_input,
+            chrono::Utc::now(),
+        );
+        let ws_cfg = guard.get_setting("workspace_root").ok().flatten();
+        (ca, cp, psmoke, ws_cfg, ks)
     };
 
-    if !kill_switch_active && (!cand_appliances.is_empty() || !cand_apps.is_empty()) {
+    if !kill_switch_active
+        && (!cand_appliances.is_empty() || !cand_apps.is_empty() || pending_smoke_id.is_some())
+    {
         tokio::time::sleep(Duration::from_secs(4)).await;
 
         let reprobed_appliances: Vec<ApplianceObservationDto> = if !cand_appliances.is_empty() {
@@ -2323,12 +2576,48 @@ pub async fn evaluate_and_notify_sync(
             reprobed_apps.push((app.slug.clone(), is_healthy, res.status));
         }
 
+        let smoke_recheck_res = if let Some(ref orig_id) = pending_smoke_id {
+            let ws_root = resolve_suite_workspace_root(configured_ws.as_deref())
+                .to_string_lossy()
+                .to_string();
+            let res = crate::commands::smoke_ops::run_smoke_tests_now(
+                ws_root,
+                None,
+                Some("otto:triage-recheck".to_string()),
+            )
+            .await;
+            Some((orig_id.clone(), res))
+        } else {
+            None
+        };
+
         let guard = db.lock().map_err(|e| format!("DB mutex poisoned: {}", e))?;
         if !reprobed_appliances.is_empty() {
             apply_appliance_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_appliances);
         }
         if !reprobed_apps.is_empty() {
             apply_app_health_reprobe_verdict(&guard, &mut sanitized_input, &reprobed_apps);
+        }
+        if let Some((orig_id, res)) = smoke_recheck_res {
+            match res {
+                Ok(fresh_run) => {
+                    apply_smoke_recheck_verdict(&guard, &mut sanitized_input, &orig_id, &fresh_run);
+                }
+                Err(err) => {
+                    let _ = guard.set_setting(SETTING_SMOKE_RECHECKED_ID, &orig_id);
+                    let _ = guard.append_otto_audit(
+                        "PRE_ELEVATION_TRIAGE",
+                        Some("triage_smoke_recheck"),
+                        Some("smoke:latest"),
+                        "PROMOTED_CONFIRMED",
+                        &format!(
+                            "Otto First-Pass Triage: Smoke Suite re-run failed to execute ({}); escalated Pushover alert.",
+                            err
+                        ),
+                        None,
+                    );
+                }
+            }
         }
     }
 

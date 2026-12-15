@@ -8105,4 +8105,375 @@ mod tests {
         let (_, cand_mass) = find_pending_pre_elevation_candidates(&db, &prefs, &mass_outage);
         assert!(cand_mass.is_empty(), ">=3 simultaneous app failures must alert immediately without re-probe deferral");
     }
+
+    #[test]
+    fn test_phase1_handoff_dedup_orphan_trace_reaper_and_transient_errors() {
+        use panorama_sre_lib::commands::threat_intel_ops::is_transient_collector_error;
+        use panorama_sre_lib::otto_db::OttoHandoffPacketRow;
+
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+        let summary_a = "Uncorrelated inside-perimeter US/LAN alert 'ORIGIN_BREACH_THROUGH' for 192.104.161.153 on wsh.panoramadr.com";
+        let summary_b = "Distinct alert summary for another host";
+
+        for (idx, ts) in [
+            "2026-12-01T00:00:00Z",
+            "2026-12-02T00:00:00Z",
+            "2026-12-03T00:00:00Z",
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+                id: format!("handoff-dup-{}", idx),
+                proposal_id: None,
+                trace_run_id: None,
+                app_slug: "auth".to_string(),
+                category: "DETECTION_DEFECT_SUSPECTED".to_string(),
+                summary: summary_a.to_string(),
+                logs_scrubbed: "{}".to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: (*ts).to_string(),
+            })
+            .unwrap();
+        }
+        db.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+            id: "handoff-distinct".to_string(),
+            proposal_id: None,
+            trace_run_id: None,
+            app_slug: "auth".to_string(),
+            category: "DETECTION_DEFECT_SUSPECTED".to_string(),
+            summary: summary_b.to_string(),
+            logs_scrubbed: "{}".to_string(),
+            diff_patch: None,
+            status: "OPEN".to_string(),
+            created_at: "2026-12-03T01:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        let collapsed = db.deduplicate_open_handoff_packets().unwrap();
+        assert_eq!(collapsed, 2, "Should resolve 2 older duplicate NULL-proposal rows");
+
+        let open = db
+            .list_otto_handoff_packets(20)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == "OPEN")
+            .collect::<Vec<_>>();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().any(|p| p.id == "handoff-dup-2"));
+        assert!(open.iter().any(|p| p.id == "handoff-distinct"));
+
+        let skipped = db
+            .insert_otto_handoff_packet_deduped(&OttoHandoffPacketRow {
+                id: "handoff-dup-3".to_string(),
+                proposal_id: None,
+                trace_run_id: None,
+                app_slug: "auth".to_string(),
+                category: "DETECTION_DEFECT_SUSPECTED".to_string(),
+                summary: summary_a.to_string(),
+                logs_scrubbed: "{}".to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+            })
+            .unwrap();
+        assert!(!skipped, "Duplicate OPEN packet must be skipped");
+
+        let inserted = db
+            .insert_otto_handoff_packet_deduped(&OttoHandoffPacketRow {
+                id: "handoff-novel".to_string(),
+                proposal_id: None,
+                trace_run_id: None,
+                app_slug: "basket".to_string(),
+                category: "INCIDENT_RCA".to_string(),
+                summary: "TastyBasket deploy failed with HTTP 503".to_string(),
+                logs_scrubbed: "{}".to_string(),
+                diff_patch: None,
+                status: "OPEN".to_string(),
+                created_at: "2026-12-04T01:00:00Z".to_string(),
+            })
+            .unwrap();
+        assert!(inserted, "Novel OPEN packet must be inserted");
+
+        // Orphaned RUNNING trace reaper (use temp file DB so we can backdate started_at cleanly)
+        let reaper_db_path = std::env::temp_dir().join(format!(
+            "panorama_sre_reaper_test_{}_{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        {
+            let rdb = SreDatabase::new(&reaper_db_path).expect("init temp reaper db");
+            let stale_tid = rdb
+                .create_otto_trace_run("BURST", "DEFENSE", Some("cloudflare-edge"), None, None)
+                .unwrap();
+            let fresh_tid = rdb
+                .create_otto_trace_run("BURST", "DEFENSE", Some("cloudflare-edge"), None, None)
+                .unwrap();
+            let done_tid = rdb
+                .create_otto_trace_run("SCHEDULED", "HEAL", Some("fleet"), None, None)
+                .unwrap();
+            rdb.complete_otto_trace_run(&done_tid, "COMPLETED", None, None, 0, 0, 0, 10, "ok", None)
+                .unwrap();
+
+            // Backdate stale_tid via raw SQLite connection (note: rusqlite isn't a direct dep? Wait: let's check if rusqlite is in Cargo.toml — yes, it is!)
+            let conn = rusqlite::Connection::open(&reaper_db_path).unwrap();
+            let old_started = (chrono::Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
+            conn.execute(
+                "UPDATE agent_trace_runs SET started_at = ?1 WHERE id = ?2",
+                rusqlite::params![old_started, stale_tid],
+            )
+            .unwrap();
+            drop(conn);
+
+            let reaped = rdb.reap_orphaned_running_trace_runs(10).unwrap();
+            assert_eq!(reaped, 1);
+
+            let stale_detail = rdb.get_otto_trace_detail(&stale_tid).unwrap().unwrap();
+            assert_eq!(stale_detail.run.final_state, "INTERRUPTED");
+            assert!(stale_detail.run.completed_at.is_some());
+            assert!(stale_detail.run.error_text.is_some());
+
+            let fresh_detail = rdb.get_otto_trace_detail(&fresh_tid).unwrap().unwrap();
+            assert_eq!(fresh_detail.run.final_state, "RUNNING");
+
+            let done_detail = rdb.get_otto_trace_detail(&done_tid).unwrap().unwrap();
+            assert_eq!(done_detail.run.final_state, "COMPLETED");
+        }
+        let _ = std::fs::remove_file(&reaper_db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", reaper_db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", reaper_db_path.display()));
+
+        // Transient collector errors
+        assert!(is_transient_collector_error("Cloudflare GraphQL transport error: error sending request"));
+        assert!(is_transient_collector_error("Gemini gemini-4-hydrogen timed out after 150s"));
+        assert!(!is_transient_collector_error("HTTP 401 Unauthorized"));
+        assert!(!is_transient_collector_error("HTTP 403 Permission denied"));
+    }
+
+    #[test]
+    fn test_phase1_slice2_deploy_status_and_console_extraction() {
+        use panorama_sre_lib::commands::otto_ops::extract_high_signal_console_lines;
+
+        let db = SreDatabase::new(":memory:").expect("init memory db");
+
+        // 1. Failed deploy session whose stdout emitted Status=OPTIMAL before post-swap rollback MUST record FAILED
+        let failed_deploy_sess = ConsoleSessionRecord {
+            id: "deploy-basket-1796689264804".to_string(),
+            title: "Deploy: TastyBasket".to_string(),
+            lines: vec![
+                "  [TELEMETRY] Profile=nextjs-standalone | Posture=warm | Status=OPTIMAL | Total=12.0s".to_string(),
+                "[FAIL] [sso] TastyBasket: /api/auth/manifest (1ms) -> HTTP 503".to_string(),
+                "[WARN] Executing automated emergency rollback of container, configuration, and database...".to_string(),
+                "[RUNNER] Process exited with code: 1".to_string(),
+            ],
+            is_running: false,
+            exit_code: Some(1),
+            created_at: Some("2026-12-08 00:21:04".to_string()),
+            updated_at: Some("2026-12-08 00:21:51".to_string()),
+            page_scope: Some("releases".to_string()),
+            source: Some("ui".to_string()),
+        };
+        let failed_row = parse_console_session_to_telemetry(&failed_deploy_sess)
+            .expect("parse failed deploy session");
+        assert_eq!(failed_row.status, "FAILED", "Non-zero exit_code must override Status=OPTIMAL");
+
+        // 2. Historical DB repair: simulate poisoned row (exit_code=1, status=OPTIMAL) + healthy row
+        let mut poisoned = failed_row.clone();
+        poisoned.status = "OPTIMAL".to_string();
+        db.upsert_deploy_telemetry_run(&poisoned, false).unwrap();
+
+        let mut healthy = failed_row.clone();
+        healthy.id = "deploy-spendy-ok".to_string();
+        healthy.console_session_id = None;
+        healthy.exit_code = Some(0);
+        healthy.status = "OPTIMAL".to_string();
+        db.upsert_deploy_telemetry_run(&healthy, false).unwrap();
+
+        let repaired = db.repair_failed_deploy_telemetry_statuses().unwrap();
+        assert_eq!(repaired, 1);
+        let rows = db.get_deploy_telemetry_runs(10).unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.id == "deploy-basket-1796689264804").unwrap().status,
+            "FAILED"
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.id == "deploy-spendy-ok").unwrap().status,
+            "OPTIMAL"
+        );
+
+        // 3. extract_high_signal_console_lines surfaces [FAIL] / Summary / rollback and scrubs secrets
+        let lines = vec![
+            "[PASS] [health] PanoramaAuth: /api/health (5ms)".to_string(),
+            "[PASS] [health] SpendyLedger: /api/health (4ms)".to_string(),
+            "[FAIL] [notifications] PanoramaAuth: Live Twilio/SendGrid & 24h Outbox Gate (392ms) -> SendGrid gateway check failed (configured=true, status=http_401) token=SG.secretkey1234567890".to_string(),
+            "Summary: 40/41 passed, 1 failed.".to_string(),
+        ];
+        let extracted = extract_high_signal_console_lines(&lines, 10);
+        assert!(extracted.iter().any(|l| l.contains("SendGrid gateway check failed") && l.contains("status=http_401")));
+        assert!(extracted.iter().any(|l| l.contains("Summary: 40/41 passed")));
+        assert!(!extracted.iter().any(|l| l.contains("SG.secretkey1234567890")));
+    }
+
+    #[test]
+    fn test_phase1_slice3_smoke_triage_and_run_smoke_recheck_catalog() {
+        use panorama_sre_lib::commands::monitor::{TrustedNetworkState, TrustedNetworkVerdict};
+        use panorama_sre_lib::commands::smoke_ops::{SmokeCheckResult, SmokeTestRun};
+        use panorama_sre_lib::otto_policy::{compiled_action_catalog, AutonomyMode};
+        use panorama_sre_lib::pushover::{
+            apply_smoke_recheck_verdict, classify_smoke_failure_checks, load_preferences,
+            plan_pushover_batches_from_sync, should_pre_elevation_recheck_smoke,
+            SmokeFailureClassification, SmokeRunObservationDto, SyncAlertEvaluationInput,
+        };
+
+        // 1. Catalog includes run_smoke_recheck in L2Auto
+        let recheck_spec = compiled_action_catalog()
+            .into_iter()
+            .find(|s| s.action_id == "run_smoke_recheck")
+            .expect("run_smoke_recheck must exist in compiled_action_catalog");
+        assert_eq!(recheck_spec.default_mode, AutonomyMode::L2Auto);
+        assert_eq!(recheck_spec.max_allowed_mode, AutonomyMode::L2Auto);
+
+        // 2. Smoke failure classification
+        let sg_class = classify_smoke_failure_checks(&[
+            "[notifications] PanoramaAuth: Live Twilio/SendGrid & 24h Outbox Gate -> SendGrid gateway check failed (configured=true, status=http_401)".to_string(),
+        ]);
+        assert!(matches!(sg_class, SmokeFailureClassification::UpstreamCredentialError { .. }));
+        assert!(!sg_class.rca_summary().to_ascii_lowercase().contains("restart"));
+
+        let basket_class = classify_smoke_failure_checks(&[
+            "[sso] TastyBasket: /api/auth/manifest -> HTTP 503 from https://wsh.panoramadr.com/basket/api/auth/manifest".to_string(),
+        ]);
+        assert_eq!(
+            basket_class,
+            SmokeFailureClassification::SingleAppContainerFault {
+                app_slug: "basket".to_string()
+            }
+        );
+
+        let generic_class = classify_smoke_failure_checks(&[
+            "[a] Check 1 -> timeout".to_string(),
+            "[b] Check 2 -> mismatch".to_string(),
+        ]);
+        assert_eq!(
+            generic_class,
+            SmokeFailureClassification::PersistentAssertionFailure
+        );
+
+        // 3. should_pre_elevation_recheck_smoke + apply_smoke_recheck_verdict
+        let db = SreDatabase::new(":memory:").expect("init memory db");
+        let prefs = load_preferences(&db);
+        let now_utc = chrono::Utc::now();
+        let failing_obs = SmokeRunObservationDto {
+            id: "smoke-fail-1".to_string(),
+            timestamp: now_utc.to_rfc3339(),
+            triggered_by: "scheduled".to_string(),
+            total: 41,
+            passed: 40,
+            failed: 1,
+            failed_checks: vec![
+                "[notifications] PanoramaAuth: Live Twilio/SendGrid & 24h Outbox Gate -> SendGrid gateway check failed (configured=true, status=http_401)".to_string(),
+            ],
+        };
+        let mut input = SyncAlertEvaluationInput {
+            latest_smoke_run: Some(failing_obs),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            should_pre_elevation_recheck_smoke(&db, &prefs, &input, now_utc).as_deref(),
+            Some("smoke-fail-1")
+        );
+
+        // 3a. Passing re-run suppresses Pushover alert cleanly
+        let passing_run = SmokeTestRun {
+            id: "smoke-recheck-pass".to_string(),
+            timestamp: now_utc.to_rfc3339(),
+            target_url: "https://wsh.panoramadr.com".to_string(),
+            triggered_by: "otto:triage-recheck".to_string(),
+            env_only: false,
+            total: 41,
+            passed: 41,
+            failed: 0,
+            results: vec![],
+        };
+        apply_smoke_recheck_verdict(&db, &mut input, "smoke-fail-1", &passing_run);
+        assert_eq!(
+            should_pre_elevation_recheck_smoke(&db, &prefs, &input, now_utc),
+            None,
+            "Rechecked/passing smoke run must not re-trigger"
+        );
+        let verdict = TrustedNetworkVerdict {
+            state: TrustedNetworkState::TrustedHomeOrVpn,
+            is_trusted: true,
+            wsh_resolved_ips: vec!["172.25.25.5".to_string()],
+            matched_expected_wsh_ip: true,
+            wsh_reachable: true,
+            canary_reachable: true,
+            reason: "Home LAN verified".to_string(),
+        };
+        let batches_pass = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now_utc);
+        assert!(batches_pass.is_empty(), "Passing re-run must emit 0 alerts");
+
+        // 3b. Persistent failing re-run enriches RCA, logs PROMOTED_CONFIRMED, and queues deduped INCIDENT_RCA handoff
+        let db2 = SreDatabase::new(":memory:").expect("init memory db 2");
+        let mut input2 = SyncAlertEvaluationInput {
+            latest_smoke_run: Some(SmokeRunObservationDto {
+                id: "smoke-fail-2".to_string(),
+                timestamp: now_utc.to_rfc3339(),
+                triggered_by: "scheduled".to_string(),
+                total: 41,
+                passed: 40,
+                failed: 1,
+                failed_checks: vec!["SendGrid gateway check failed (configured=true, status=http_401)".to_string()],
+            }),
+            ..Default::default()
+        };
+        let persistent_fail_run = SmokeTestRun {
+            id: "smoke-recheck-fail".to_string(),
+            timestamp: now_utc.to_rfc3339(),
+            target_url: "https://wsh.panoramadr.com".to_string(),
+            triggered_by: "otto:triage-recheck".to_string(),
+            env_only: false,
+            total: 41,
+            passed: 40,
+            failed: 1,
+            results: vec![SmokeCheckResult {
+                name: "PanoramaAuth: Live Twilio/SendGrid & 24h Outbox Gate".to_string(),
+                category: "notifications".to_string(),
+                passed: false,
+                duration_ms: 350,
+                detail: "SendGrid gateway check failed (configured=true, status=http_401)".to_string(),
+            }],
+        };
+        apply_smoke_recheck_verdict(&db2, &mut input2, "smoke-fail-2", &persistent_fail_run);
+        assert_eq!(
+            should_pre_elevation_recheck_smoke(&db2, &prefs, &input2, now_utc),
+            None,
+            "Original failed smoke ID must not re-trigger an infinite recheck loop"
+        );
+        assert!(
+            input2
+                .latest_smoke_run
+                .as_ref()
+                .unwrap()
+                .failed_checks
+                .iter()
+                .any(|c| c.contains("[Otto RCA]")),
+            "Persistent failure must enrich failed_checks with [Otto RCA]"
+        );
+        let auto = db2.get_otto_autonomous_overview(20, None).unwrap();
+        assert!(auto
+            .items
+            .iter()
+            .any(|i| i.action_id.as_deref() == Some("triage_smoke_recheck") && i.decision == "PROMOTED_CONFIRMED"));
+        assert!(auto
+            .by_flow_counts
+            .iter()
+            .any(|f| f.flow_id == "triage_smoke_recheck" && f.escalated_count == 1));
+        let handoffs = db2.list_otto_handoff_packets(10).unwrap();
+        assert!(handoffs
+            .iter()
+            .any(|h| h.category == "INCIDENT_RCA" && h.status == "OPEN" && h.logs_scrubbed.contains("http_401")));
+    }
 }

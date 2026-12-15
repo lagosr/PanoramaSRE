@@ -42,6 +42,7 @@ const PRE_ELEVATION_FLOW_IDS = new Set([
   'triage_app_health_reprobe',
   'triage_backup_grace',
   'triage_collector_retry',
+  'triage_smoke_recheck',
 ]);
 
 const CATEGORY_OPTIONS = [
@@ -505,10 +506,11 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
               Active on Pushover &amp; 360° Threat Audit
             </span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5">
             {triageFlows.map((flow) => (
               <div
                 key={flow.flowId}
+                data-testid={`triage-flow-${flow.flowId}`}
                 className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 flex flex-col justify-between gap-1"
               >
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">

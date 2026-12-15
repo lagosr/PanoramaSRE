@@ -379,7 +379,9 @@ pub fn parse_console_session_to_telemetry(session: &ConsoleSessionRecord) -> Opt
         "legacy".to_string()
     };
 
-    let status = if let Some(st) = telemetry_status {
+    let status = if session.exit_code.is_some_and(|c| c != 0) {
+        "FAILED".to_string()
+    } else if let Some(st) = telemetry_status {
         st
     } else if session.exit_code == Some(0) {
         "OPTIMAL".to_string()
@@ -472,7 +474,11 @@ pub fn ingest_deploy_history_jsonl(workspace_root: &str, db: &SreDatabase) -> us
             engine_version: rec.engine_version,
             release_id: rec.release_id,
             cache_posture: rec.cache_posture.unwrap_or_else(|| "warm".to_string()),
-            status: rec.status.unwrap_or_else(|| "OPTIMAL".to_string()),
+            status: if rec.exit_code.is_some_and(|c| c != 0) {
+                "FAILED".to_string()
+            } else {
+                rec.status.unwrap_or_else(|| "OPTIMAL".to_string())
+            },
             host_typecheck_sec: rec.host_typecheck_sec,
             semver_bump_sec: rec.semver_bump_sec,
             build_total_sec: rec.build_total_sec,

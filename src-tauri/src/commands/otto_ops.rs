@@ -461,6 +461,46 @@ struct GatheredReadOnlyContext {
     protected_asns: Vec<String>,
 }
 
+pub fn extract_high_signal_console_lines(lines: &[String], max_lines: usize) -> Vec<String> {
+    if max_lines == 0 || lines.is_empty() {
+        return Vec::new();
+    }
+    let mut picked: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in lines {
+        let low = line.to_ascii_lowercase();
+        let is_signal = low.contains("[fail]")
+            || low.contains("[err]")
+            || low.contains("error")
+            || low.contains("failed")
+            || low.contains("summary:")
+            || low.contains("rollback")
+            || low.contains("exit code")
+            || low.contains("exited with code")
+            || low.contains("http 5")
+            || low.contains("http_401")
+            || low.contains("http_403");
+        if is_signal {
+            let clean = scrub_secrets(line.trim());
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                picked.push(clean);
+            }
+        }
+    }
+    let tail_start = lines.len().saturating_sub(4);
+    for line in &lines[tail_start..] {
+        let clean = scrub_secrets(line.trim());
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            picked.push(clean);
+        }
+    }
+    if picked.len() > max_lines {
+        let start = picked.len() - max_lines;
+        picked.drain(0..start);
+    }
+    picked
+}
+
 fn gather_otto_readonly_context(
     db: &SreDatabase,
     runtime: &OttoRuntimeController,
@@ -584,6 +624,7 @@ fn gather_otto_readonly_context(
             json!({
                 "appSlug": d.app_slug,
                 "status": d.status,
+                "exitCode": d.exit_code,
                 "releaseId": d.release_id,
                 "wallSec": d.wall_duration_sec,
                 "startedAt": d.started_at,
@@ -674,6 +715,40 @@ fn gather_otto_readonly_context(
         duration_ms: t4.elapsed().as_millis() as i64,
     });
 
+    // 6. Recent Console Sessions (Smoke runs, Deploy runs, and any exitCode != 0 failures)
+    let t5 = Instant::now();
+    let all_consoles = db.get_saved_console_sessions().unwrap_or_default();
+    let consoles_compact: Vec<Value> = all_consoles
+        .iter()
+        .filter(|s| {
+            let tl = s.title.to_ascii_lowercase();
+            s.exit_code.is_some_and(|c| c != 0)
+                || s.page_scope.as_deref() == Some("smoke")
+                || tl.contains("smoke")
+                || tl.contains("deploy")
+        })
+        .take(8)
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "title": s.title,
+                "pageScope": s.page_scope,
+                "source": s.source,
+                "exitCode": s.exit_code,
+                "isRunning": s.is_running,
+                "createdAt": s.created_at,
+                "updatedAt": s.updated_at,
+                "highSignalLines": extract_high_signal_console_lines(&s.lines, 15)
+            })
+        })
+        .collect();
+    tools_used.push(OttoToolUsePill {
+        tool: "inspect_console_sessions".to_string(),
+        summary: format!("{} recent smoke/deploy/failed console sessions", consoles_compact.len()),
+        items_count: consoles_compact.len(),
+        duration_ms: t5.elapsed().as_millis() as i64,
+    });
+
     let seed_value: Value = context_seed_json
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or(Value::Null);
@@ -699,6 +774,7 @@ fn gather_otto_readonly_context(
             "allowedEmailsCount": allowlist.iter().filter(|a| a.entry_type.eq_ignore_ascii_case("EMAIL")).count()
         },
         "recentDeploys": deploys_compact,
+        "recentConsoleSessions": consoles_compact,
         "recentSystemLogs": logs_compact,
         "upgradeRadar": {
             "openAndStagedItems": open_radar,
@@ -765,8 +841,9 @@ Whenever analyzing Threat SOC findings, internal perimeter alerts, or external a
 2. **Hard Safety Boundaries (Compiled Rust Policy Kernel):**
    - You NEVER emit raw shell commands for autonomous execution.
    - You NEVER propose mutating production SQLite DBs, flushing iptables, touching `.ssh/`, `.env.local.keys`, bumping Major/Minor SemVer versions, or blocking Protected Allowlist/LAN/Cloudflare/health/JWKS targets.
-3. **Optional Structured Proposal Block:**
-   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `run_gfs_backup`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `wsh_reboot_host`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
+3. **Optional Structured Proposal Block & Live Console Telemetry:**
+   - Your context snapshot includes `recentConsoleSessions` (with `highSignalLines` from recent smoke runs, deploy runs, and any `exitCode != 0` failures) in addition to `recentDeploys`, `recentSystemLogs`, Threat SOC, and Upgrade Radar. Always inspect `recentConsoleSessions` before guessing about smoke or deploy failures!
+   - Only if the operator asks for a concrete remediation/handoff OR you identify a crisp, policy-valid action from the compiled catalog (`restart_container`, `restart_tier0_hard_down`, `rollback_n3_db_safe`, `renew_ssl_cert`, `run_gfs_backup`, `run_smoke_recheck`, `prune_buildkit_cache`, `apply_cf_temp_challenge`, `apply_cf_permanent_waf`, `stage_worktree_patch`, `deploy_verified_patch`, `wsh_apt_dist_upgrade`, `wsh_reboot_host`, `upgrade_cloudflared_tunnel`, `create_bug_handoff`), you MAY append ONE fenced block at the very end of your response:
 ```otto-proposal
 {
   "actionId": "create_bug_handoff",
@@ -5189,18 +5266,48 @@ pub async fn run_otto_fast_edge_sweep(
         0
     };
 
-    // 2. Pull short-window Cloudflare telemetry (100% Zero-SSH HTTPS!)
+    // 2. Pull short-window Cloudflare telemetry (100% Zero-SSH HTTPS, with 1x transient retry)
     let until = Utc::now();
     let since = until - chrono::Duration::minutes(win_mins as i64);
-    let cf_snap = match collect_cloudflare_snapshot(
+    let mut cf_res = collect_cloudflare_snapshot(
         db.inner(),
         &cf_token,
         configured_acct.as_deref(),
         since,
         until,
     )
-    .await
-    {
+    .await;
+    if let Err(ref first_err) = cf_res {
+        if crate::commands::threat_intel_ops::is_transient_collector_error(first_err) {
+            let first_err_copy = first_err.clone();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let retry_res = collect_cloudflare_snapshot(
+                db.inner(),
+                &cf_token,
+                configured_acct.as_deref(),
+                since,
+                until,
+            )
+            .await;
+            if retry_res.is_ok() {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.append_otto_audit(
+                        "PRE_ELEVATION_TRIAGE",
+                        Some("triage_collector_retry"),
+                        Some("cloudflare-edge"),
+                        "RECOVERED_ON_RETRY",
+                        &format!(
+                            "Otto First-Pass Triage: Fast edge sweep Cloudflare collector recovered on 3s retry after transient error ({})",
+                            first_err_copy
+                        ),
+                        Some(&trace_run_id),
+                    );
+                }
+            }
+            cf_res = retry_res;
+        }
+    }
+    let cf_snap = match cf_res {
         Ok(s) => s,
         Err(err) => {
             if let Ok(guard) = db.lock() {
@@ -5435,7 +5542,10 @@ pub async fn run_otto_fast_edge_sweep(
                 is_us_residential_or_lan: true,
                 access_gate_verified_intact: access_gate_intact,
                 access_policy_sync_stale_or_failed: !cf_snap.access_policies_sync_ok,
-                matched_allowlisted_family_email: false,
+                matched_allowlisted_family_email: session_auth
+                    .lookup(&actor.actor_ip)
+                    .map(|p| p.is_allowlisted_email)
+                    .unwrap_or(false),
                 rotated_mobile_ipv6_prefix_64: actor.actor_ip.contains(':'),
                 cross_host_public_404_bleed: false,
                 static_asset_only_200s: actor
@@ -5466,7 +5576,7 @@ pub async fn run_otto_fast_edge_sweep(
                                 status: "OPEN".to_string(),
                                 created_at: now_iso.clone(),
                             };
-                            let _ = guard.insert_otto_handoff_packet(&pkt);
+                            let _ = guard.insert_otto_handoff_packet_deduped(&pkt);
                         }
                     }
                 }

@@ -329,4 +329,39 @@ describe('Otto Autonomous Self-Heals & Pre-Elevation Triage Dashboard', () => {
     expect(html).toContain('bg-slate-50 dark:bg-[#050b14]');
     expect(html).not.toContain('<select');
   });
+
+  it('includes triage_smoke_recheck in Pre-Elevation gates and renders smoke recheck entries', () => {
+    const overview = makeAutonomousOverview();
+    overview.byFlowCounts.push({
+      flowId: 'triage_smoke_recheck',
+      label: 'Smoke Failure Re-Check',
+      totalCount: 1,
+      preventedCount: 0,
+      escalatedCount: 1,
+    });
+    overview.items.push({
+      id: 'audit-smoke-1',
+      eventType: 'PRE_ELEVATION_TRIAGE',
+      category: 'PRE_ELEVATION_TRIAGE',
+      actionId: 'triage_smoke_recheck',
+      assetSlug: 'smoke:latest',
+      title: 'Smoke Failure Re-Check & RCA',
+      decision: 'PROMOTED_CONFIRMED',
+      reason: 'Otto First-Pass Triage: Smoke Suite re-run confirmed persistent failure (1/41 failed). SendGrid http_401.',
+      preventedAlert: false,
+      traceRunId: null,
+      createdAt: '2026-12-15T00:01:00Z',
+    });
+
+    const html = renderToStaticMarkup(
+      <OttoSelfHealsPanel
+        overview={overview}
+        initialExpandedIds={['audit-smoke-1']}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onInspectTrace={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-testid="triage-flow-triage_smoke_recheck"');
+    expect(html).toContain('data-testid="selfheal-reasoning-audit-smoke-1"');
+  });
 });

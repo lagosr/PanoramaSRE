@@ -339,6 +339,16 @@ pub fn compiled_action_catalog() -> Vec<ActionCatalogSpec> {
             max_allowed_mode: AutonomyMode::L2Auto,
             cooldown_secs: 60,
         },
+        ActionCatalogSpec {
+            action_id: "run_smoke_recheck",
+            domain: "HEAL",
+            label: "Production Smoke Suite Re-Check",
+            description: "Execute read-only Production Smoke Suite (smoke-tests.ts --json, zero SMS mutation) to verify transient vs persistent failures and capture failing assertions.",
+            asset_tier: AssetTier::Tier1ChildApp,
+            default_mode: AutonomyMode::L2Auto,
+            max_allowed_mode: AutonomyMode::L2Auto,
+            cooldown_secs: 180,
+        },
     ]
 }
 
