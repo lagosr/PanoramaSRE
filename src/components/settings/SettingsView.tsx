@@ -117,7 +117,7 @@ interface SettingsViewProps {
   lastHourlyCheckTime?: string | null;
   onRunHourlyChecksNow?: () => void;
   isCheckingHourly?: boolean;
-  onOpenInBottomConsole?: (tabId?: string) => void;
+  onOpenInBottomConsole?: (tabId?: string, options?: { forceAllScope?: boolean }) => void;
   onAbortJob?: (tabId: string) => void;
   onClearTab?: (tabId: string) => void;
   onEmitSettingsStream?: (title: string, lines: string[], exitCode?: number) => void;
@@ -150,6 +150,7 @@ export type SettingsTab = 'general' | 'security' | 'notifications' | 'sync' | 'l
 export const SettingsView: React.FC<SettingsViewProps> = ({
   initialTab,
   initialTabNonce,
+  terminalTabs = [],
   onWorkspaceChanged,
   pollInterval: propPollInterval,
   onPollIntervalChanged,
@@ -158,6 +159,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   lastHourlyCheckTime = null,
   onRunHourlyChecksNow,
   isCheckingHourly = false,
+  onOpenInBottomConsole,
   onEmitSettingsStream,
   onThreatSettingsChanged,
   wshSnapshot = null,
@@ -2644,6 +2646,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     ]}
                   />
                 </div>
+
+                {onOpenInBottomConsole && (
+                  <button
+                    type="button"
+                    data-testid="settings-open-cli-logs-btn"
+                    onClick={() => {
+                      const latestFailedOrFirst =
+                        terminalTabs.find(
+                          (t) => !t.isRunning && t.exitCode !== undefined && t.exitCode !== 0 && t.exitCode !== 130
+                        ) ?? terminalTabs[0];
+                      onOpenInBottomConsole(latestFailedOrFirst?.id, { forceAllScope: true });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors whitespace-nowrap flex-shrink-0 cursor-pointer"
+                    title="Open saved CLI, deploy, backup, and smoke test stream logs in All Suite view"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-[var(--color-brand-text)]" />
+                    <span>CLI &amp; Deploy Logs</span>
+                    {terminalTabs.length > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 tabular-nums">
+                        {terminalTabs.length}
+                      </span>
+                    )}
+                  </button>
+                )}
 
                 <button
                   type="button"

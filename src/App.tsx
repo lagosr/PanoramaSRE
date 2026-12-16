@@ -106,6 +106,7 @@ import {
   shouldAutoOpenOnJobStart,
   shouldAutoOpenOnJobFinish,
   shouldAutoCollapseDockOnNavigate,
+  shouldSwitchToAllScopeForTab,
   resolveResponsiveDockLayout,
 } from './lib/console-dock-policy';
 import { buildSyncAlertEvaluationInput } from './lib/pushover-payload';
@@ -271,6 +272,8 @@ export const App: React.FC = () => {
   autoOpenModeRef.current = autoOpenMode;
   const scopeModeRef = useRef<ConsoleScopeMode>('page');
   scopeModeRef.current = scopeMode;
+  const activeTabRef = useRef<NavSectionId>('hud');
+  activeTabRef.current = activeTab;
   const activeTerminalTabIdRef = useRef<string>('');
   activeTerminalTabIdRef.current = activeTerminalTabId;
   const terminalTabsRef = useRef<TerminalTab[]>([]);
@@ -496,13 +499,27 @@ export const App: React.FC = () => {
     []
   );
 
-  const handleOpenInBottomConsole = useCallback((tabId?: string) => {
-    if (tabId) {
-      setActiveTerminalTabId(tabId);
-    }
-    setUnreadFailureTabId(null);
-    setIsDrawerOpen(true);
-  }, []);
+  const handleOpenInBottomConsole = useCallback(
+    (tabId?: string, options?: { forceAllScope?: boolean }) => {
+      if (
+        options?.forceAllScope ||
+        shouldSwitchToAllScopeForTab({
+          tabId,
+          tabs: terminalTabsRef.current,
+          activePageScope: activeTabRef.current,
+          scopeMode: scopeModeRef.current,
+        })
+      ) {
+        setScopeMode('all');
+      }
+      if (tabId) {
+        setActiveTerminalTabId(tabId);
+      }
+      setUnreadFailureTabId(null);
+      setIsDrawerOpen(true);
+    },
+    []
+  );
 
   const handleCloseDrawer = useCallback(() => {
     // Remember Manual-Dismiss across active running jobs, unread failures, and batch groups
@@ -5960,6 +5977,16 @@ export const App: React.FC = () => {
             onSelectTab={(id) => {
               if (id === unreadFailureTabId) {
                 setUnreadFailureTabId(null);
+              }
+              if (
+                shouldSwitchToAllScopeForTab({
+                  tabId: id,
+                  tabs: terminalTabsRef.current,
+                  activePageScope: activeTabRef.current,
+                  scopeMode: scopeModeRef.current,
+                })
+              ) {
+                setScopeMode('all');
               }
               setActiveTerminalTabId(id);
             }}

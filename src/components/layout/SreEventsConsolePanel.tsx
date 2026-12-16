@@ -39,6 +39,7 @@ import {
 } from '../../lib/stream-utils';
 import {
   computeVisibleDockTabs,
+  computePickerConsoleTabs,
   getLastMeaningfulLine,
 } from '../../lib/console-dock-policy';
 import { formatRelativeTime } from '../../lib/formatters';
@@ -416,30 +417,17 @@ export const SreEventsConsolePanel: React.FC<SreEventsConsolePanelProps> = ({
     return Array.from(set);
   }, [tabs]);
 
-  const sortedAllTabs = useMemo(() => {
-    return [...tabs].sort((a, b) => {
-      if (a.isRunning && !b.isRunning) return -1;
-      if (!a.isRunning && b.isRunning) return 1;
-      const timeA = getTabFinishedDetails(a).timestampMs;
-      const timeB = getTabFinishedDetails(b).timestampMs;
-      return timeB - timeA;
-    });
-  }, [tabs]);
-
-  const filteredPickerTabs = useMemo(() => {
-    const pool = scopeMode === 'page' ? visibleTabs : sortedAllTabs;
-    return pool.filter((t) => {
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        if (!t.title.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) return false;
-      }
-      if (statusFilter === 'running' && !t.isRunning) return false;
-      if (statusFilter === 'failed' && (t.isRunning || t.exitCode === 0)) return false;
-      if (statusFilter === 'success' && (t.isRunning || t.exitCode !== 0)) return false;
-      if (categoryFilter !== 'all' && getTabCategory(t.title) !== categoryFilter) return false;
-      return true;
-    });
-  }, [scopeMode, visibleTabs, sortedAllTabs, searchQuery, statusFilter, categoryFilter]);
+  const filteredPickerTabs = useMemo(
+    () =>
+      computePickerConsoleTabs({
+        tabs,
+        searchQuery,
+        statusFilter,
+        categoryFilter,
+        getCategory: getTabCategory,
+      }),
+    [tabs, searchQuery, statusFilter, categoryFilter]
+  );
 
   const filteredLines = useMemo(() => {
     const rawLines = activeTab?.lines || [];
@@ -840,7 +828,7 @@ export const SreEventsConsolePanel: React.FC<SreEventsConsolePanelProps> = ({
                   <div className="max-h-64 overflow-y-auto space-y-1 custom-scrollbar pr-1">
                     {filteredPickerTabs.length === 0 ? (
                       <div className="p-4 text-center text-xs text-slate-500 italic">
-                        No matching streams in current scope.
+                        No matching streams found.
                       </div>
                     ) : (
                       filteredPickerTabs.map((tab) => {

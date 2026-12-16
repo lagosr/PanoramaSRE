@@ -4,6 +4,8 @@ import {
   shouldAutoOpenOnJobFinish,
   shouldAutoCollapseDockOnNavigate,
   computeVisibleDockTabs,
+  computePickerConsoleTabs,
+  shouldSwitchToAllScopeForTab,
   resolveResponsiveDockLayout,
   getLastMeaningfulLine,
 } from '../console-dock-policy';
@@ -324,6 +326,92 @@ describe('console-dock-policy', () => {
 
     it('returns empty string when all lines are whitespace', () => {
       expect(getLastMeaningfulLine(['', '   '])).toBe('');
+    });
+  });
+
+  describe('shouldSwitchToAllScopeForTab', () => {
+    it('returns true in page scope when opening an explicit tab from another page (e.g. deploy log from telemetry or settings)', () => {
+      const tabs = [
+        makeTab({ id: 'deploy-auth-1', title: 'Deploy: PanoramaAuth', pageScope: 'releases', exitCode: 2 }),
+        makeTab({ id: 'tel-refresh-1', title: 'Telemetry Sync', pageScope: 'telemetry', exitCode: 0 }),
+      ];
+
+      expect(
+        shouldSwitchToAllScopeForTab({
+          tabId: 'deploy-auth-1',
+          tabs,
+          activePageScope: 'telemetry',
+          scopeMode: 'page',
+        })
+      ).toBe(true);
+
+      expect(
+        shouldSwitchToAllScopeForTab({
+          tabId: 'deploy-auth-1',
+          tabs,
+          activePageScope: 'settings',
+          scopeMode: 'page',
+        })
+      ).toBe(true);
+    });
+
+    it('returns false when tab matches activePageScope, scopeMode is already all, or tabId is absent', () => {
+      const tabs = [makeTab({ id: 'deploy-auth-1', pageScope: 'releases', exitCode: 2 })];
+
+      expect(
+        shouldSwitchToAllScopeForTab({
+          tabId: 'deploy-auth-1',
+          tabs,
+          activePageScope: 'releases',
+          scopeMode: 'page',
+        })
+      ).toBe(false);
+
+      expect(
+        shouldSwitchToAllScopeForTab({
+          tabId: 'deploy-auth-1',
+          tabs,
+          activePageScope: 'telemetry',
+          scopeMode: 'all',
+        })
+      ).toBe(false);
+
+      expect(
+        shouldSwitchToAllScopeForTab({
+          tabId: undefined,
+          tabs,
+          activePageScope: 'telemetry',
+          scopeMode: 'page',
+        })
+      ).toBe(false);
+    });
+  });
+
+  describe('computePickerConsoleTabs', () => {
+    it('includes failed deploy sessions from other pages regardless of active page scope', () => {
+      const tabs = [
+        makeTab({ id: 'deploy-auth-fail', title: 'Deploy: PanoramaAuth', pageScope: 'releases', exitCode: 2 }),
+        makeTab({ id: 'smoke-ok', title: 'Smoke Tests', pageScope: 'smoke', exitCode: 0 }),
+        makeTab({ id: 'backup-run', title: 'GFS Backup', pageScope: 'backups', isRunning: true }),
+      ];
+
+      const failed = computePickerConsoleTabs({
+        tabs,
+        searchQuery: 'PanoramaAuth',
+        statusFilter: 'failed',
+        categoryFilter: 'all',
+        getCategory: () => 'Deploys',
+      });
+      expect(failed.map((t) => t.id)).toEqual(['deploy-auth-fail']);
+
+      const all = computePickerConsoleTabs({
+        tabs,
+        searchQuery: '',
+        statusFilter: 'all',
+        categoryFilter: 'all',
+        getCategory: () => 'Deploys',
+      });
+      expect(all).toHaveLength(3);
     });
   });
 });

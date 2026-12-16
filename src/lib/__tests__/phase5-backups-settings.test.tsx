@@ -123,12 +123,29 @@ describe('Phase 5: Backups, 2-Column Settings Overhaul & Cohesion', () => {
 
     const logsHtml = renderToStaticMarkup(
       <ThemeProvider initialTheme="dark">
-        <SettingsView initialTab="logs" />
+        <SettingsView
+          initialTab="logs"
+          terminalTabs={[
+            {
+              id: 'deploy-auth-1',
+              title: 'Deploy: PanoramaAuth',
+              lines: ['[ERR] dirty tree'],
+              isRunning: false,
+              exitCode: 2,
+              createdAt: '2026-12-16T03:45:01Z',
+              pageScope: 'releases',
+              source: 'ui',
+            },
+          ]}
+          onOpenInBottomConsole={vi.fn()}
+        />
       </ThemeProvider>
     );
     expect(logsHtml).toContain('All Categories');
     expect(logsHtml).toContain('Copy Logs');
     expect(logsHtml).toContain('Pinned');
+    expect(logsHtml).toContain('settings-open-cli-logs-btn');
+    expect(logsHtml).toContain('CLI &amp; Deploy Logs');
 
     const aboutHtml = renderToStaticMarkup(
       <ThemeProvider initialTheme="dark">

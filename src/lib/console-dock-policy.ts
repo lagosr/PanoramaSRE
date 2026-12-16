@@ -72,6 +72,54 @@ export function computeVisibleDockTabs(params: {
 }
 
 /**
+ * Determine whether explicitly opening or selecting `tabId` requires switching
+ * the Console Dock from `'page'` scope to `'all'` scope so the target stream is
+ * not hidden behind the active page's tabs.
+ */
+export function shouldSwitchToAllScopeForTab(params: {
+  tabId?: string;
+  tabs: TerminalTab[];
+  activePageScope: NavSectionId;
+  scopeMode: ConsoleScopeMode;
+}): boolean {
+  const { tabId, tabs, activePageScope, scopeMode } = params;
+  if (scopeMode !== 'page' || !tabId) return false;
+  const target = tabs.find((t) => t.id === tabId);
+  if (!target) return false;
+  return inferPageScopeFromJob(target.id, target.pageScope, target.title) !== activePageScope;
+}
+
+/**
+ * Compute searchable Session Picker entries across ALL suite console sessions
+ * (running first, then newest) so failed deploys and historical streams from
+ * other views remain discoverable even when the dock tab bar is in `This Page` mode.
+ */
+export function computePickerConsoleTabs(params: {
+  tabs: TerminalTab[];
+  searchQuery: string;
+  statusFilter: 'all' | 'running' | 'success' | 'failed';
+  categoryFilter: string;
+  getCategory: (title: string) => string;
+}): TerminalTab[] {
+  const { tabs, searchQuery, statusFilter, categoryFilter, getCategory } = params;
+  const sorted = sortStreamTabs(tabs);
+  const q = searchQuery.trim().toLowerCase();
+
+  return sorted.filter((t) => {
+    if (q) {
+      if (!t.title.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    if (statusFilter === 'running' && !t.isRunning) return false;
+    if (statusFilter === 'failed' && (t.isRunning || t.exitCode === 0)) return false;
+    if (statusFilter === 'success' && (t.isRunning || t.exitCode !== 0)) return false;
+    if (categoryFilter !== 'all' && getCategory(t.title) !== categoryFilter) return false;
+    return true;
+  });
+}
+
+/**
  * Determine whether switching views (or deep-linking into an investigation view such
  * as Ask Otto) should auto-collapse an open Console Dock so a finished job from the
  * previous page never silently swaps into an unrelated historical log from the target page.
