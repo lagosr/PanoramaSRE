@@ -305,6 +305,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
     wshMaintenanceStartHour: 2,
     wshMaintenanceEndHour: 4,
     wshEscalateHighRiskApt: false,
+    autoStageNpmPatches: false,
   });
   const [isSavingWshGuardrail, setIsSavingWshGuardrail] = useState(false);
 
@@ -331,11 +332,14 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
       if (saved?.guardrails) {
         setWshGuardrails(saved.guardrails);
       }
+      if ('autoStageNpmPatches' in patch) {
+        void onRefreshOtto();
+      }
       setProbeFeedback({
         ok: true,
         text: next.wshMaintenanceWindowEnabled
-          ? `Saved WSH Autonomous Guardrails (window ${String(next.wshMaintenanceStartHour).padStart(2, '0')}:00–${String(next.wshMaintenanceEndHour).padStart(2, '0')}:00, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}).`
-          : `Saved WSH Autonomous Guardrails (24/7 All-Hours enabled, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}).`,
+          ? `Saved WSH Autonomous Guardrails (window ${String(next.wshMaintenanceStartHour).padStart(2, '0')}:00–${String(next.wshMaintenanceEndHour).padStart(2, '0')}:00, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}, auto-stage npm patches=${next.autoStageNpmPatches ? 'ON' : 'OFF'}).`
+          : `Saved WSH Autonomous Guardrails (24/7 All-Hours enabled, high-risk escalate=${next.wshEscalateHighRiskApt ? 'ON' : 'OFF'}, auto-stage npm patches=${next.autoStageNpmPatches ? 'ON' : 'OFF'}).`,
       });
     } catch (err) {
       setPolicyError(String(err));
@@ -2112,6 +2116,28 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                           void handleSaveWshGuardrailPatch({ wshEscalateHighRiskApt: checked })
                         }
                         aria-label="Escalate High-Risk WSH APT Packages to L3"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Auto-Stage Routine NPM Patches
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        When OFF (default), Otto only proposes/stages security CVEs (<code className="font-mono">NPM_CVE</code>) and leaves routine <code className="font-mono">NPM_PATCH</code> bumps passive for build-time handling.
+                      </div>
+                    </div>
+                    <div data-testid="policy-auto-stage-npm-patches-toggle">
+                      <ToggleSwitch
+                        className="items-center! py-0! shrink-0"
+                        disabled={isSavingWshGuardrail}
+                        checked={Boolean(wshGuardrails.autoStageNpmPatches)}
+                        onChange={(checked) =>
+                          void handleSaveWshGuardrailPatch({ autoStageNpmPatches: checked })
+                        }
+                        aria-label="Auto-Stage Routine NPM Patches"
                       />
                     </div>
                   </div>

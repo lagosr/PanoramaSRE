@@ -8486,14 +8486,14 @@ mod tests {
         };
         use panorama_sre_lib::otto_db::{OttoUpgradeRadarItemRow, OttoWorkstationGuardrails};
 
-        // 1. Default guardrails enable auto_stage_npm_patches and legacy JSON defaults to true
+        // 1. Default guardrails disable auto_stage_npm_patches (CVE-only) and legacy JSON defaults to false
         let def = OttoWorkstationGuardrails::default();
-        assert!(def.auto_stage_npm_patches);
+        assert!(!def.auto_stage_npm_patches);
         let legacy: OttoWorkstationGuardrails = serde_json::from_str(
             r#"{"pauseOnBattery":true,"minBatteryPct":25,"maxCpuPercent":80,"minFreeDiskGb":15,"maxConcurrentWorktreeBuilds":1,"maxWorktreeDiskGb":2,"maxWorktreeAgeDays":7,"traceRetentionDays":30,"maxTraceRuns":5000}"#,
         )
         .expect("legacy guardrails JSON must deserialize");
-        assert!(legacy.auto_stage_npm_patches);
+        assert!(!legacy.auto_stage_npm_patches);
 
         let mk_item = |id: &str,
                        slug: &str,
@@ -8558,6 +8558,95 @@ mod tests {
             groups[0].affected_apps,
             vec!["auth".to_string(), "spendy".to_string(), "water".to_string()]
         );
+
+        // 4. supersede_stale_worktree_shadow_proposals cleans up non-CVE PENDING_APPROVAL proposals
+        //    when auto_stage_npm_patches is false, while preserving them when enabled.
+        {
+            use panorama_sre_lib::db::SreDatabase;
+            use panorama_sre_lib::otto_db::OttoProposalRow;
+            let db = SreDatabase::new(":memory:").expect("init in-memory db");
+            db.reconcile_otto_upgrade_radar_items(
+                &[
+                    mk_item(
+                        "r_cve",
+                        "water",
+                        "NPM_CVE",
+                        "dompurify",
+                        "HIGH",
+                        true,
+                        "direct_prod",
+                    ),
+                    mk_item(
+                        "r_patch",
+                        "spendy",
+                        "NPM_PATCH",
+                        "eslint",
+                        "LOW",
+                        true,
+                        "direct_dev",
+                    ),
+                ],
+                "2026-12-15T00:00:00Z",
+            )
+            .unwrap();
+
+            let mk_prop = |id: &str, slug: &str, radar_id: &str| OttoProposalRow {
+                id: id.to_string(),
+                trace_run_id: None,
+                domain: "UPGRADE".to_string(),
+                classification: "UPGRADE".to_string(),
+                asset_slug: slug.to_string(),
+                asset_tier: "TIER1_CHILD_APP".to_string(),
+                action_id: "stage_worktree_patch".to_string(),
+                params_json: serde_json::json!({ "appSlug": slug, "radarItemId": radar_id }).to_string(),
+                title: format!("Stage {}", radar_id),
+                severity: "LOW".to_string(),
+                confidence: 0.9,
+                rca_summary: "Test proposal".to_string(),
+                evidence_json: "{}".to_string(),
+                diff_preview: None,
+                rollback_plan_json: None,
+                blast_radius_flags_json: "[]".to_string(),
+                status: "PENDING_APPROVAL".to_string(),
+                snoozed_until: None,
+                created_at: "2026-12-15T00:00:00Z".to_string(),
+                decided_at: None,
+                executed_at: None,
+                verification_result_json: None,
+            };
+
+            db.insert_otto_proposal(&mk_prop("prop-cve", "water", "r_cve"))
+                .unwrap();
+            db.insert_otto_proposal(&mk_prop("prop-patch", "spendy", "r_patch"))
+                .unwrap();
+
+            let superseded = db.supersede_stale_worktree_shadow_proposals().unwrap();
+            assert_eq!(superseded, 1);
+            assert_eq!(
+                db.get_otto_proposal_by_id("prop-patch").unwrap().unwrap().status,
+                "SUPERSEDED"
+            );
+            assert_eq!(
+                db.get_otto_proposal_by_id("prop-cve").unwrap().unwrap().status,
+                "PENDING_APPROVAL"
+            );
+
+            let mut enabled = db.get_otto_workstation_guardrails();
+            enabled.auto_stage_npm_patches = true;
+            db.save_otto_workstation_guardrails(enabled).unwrap();
+            db.insert_otto_proposal(&mk_prop("prop-patch-2", "spendy", "r_patch"))
+                .unwrap();
+
+            let superseded_after = db.supersede_stale_worktree_shadow_proposals().unwrap();
+            assert_eq!(superseded_after, 0);
+            assert_eq!(
+                db.get_otto_proposal_by_id("prop-patch-2")
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "PENDING_APPROVAL"
+            );
+        }
     }
 
     #[test]

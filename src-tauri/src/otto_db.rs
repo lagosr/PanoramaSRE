@@ -326,10 +326,6 @@ fn default_wsh_maint_end_hour() -> u8 {
     4
 }
 
-fn default_auto_stage_npm_patches() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OttoWorkstationGuardrails {
@@ -350,7 +346,7 @@ pub struct OttoWorkstationGuardrails {
     pub wsh_maintenance_end_hour: u8,
     #[serde(default)]
     pub wsh_escalate_high_risk_apt: bool,
-    #[serde(default = "default_auto_stage_npm_patches")]
+    #[serde(default)]
     pub auto_stage_npm_patches: bool,
 }
 
@@ -370,7 +366,7 @@ impl Default for OttoWorkstationGuardrails {
             wsh_maintenance_start_hour: 2,
             wsh_maintenance_end_hour: 4,
             wsh_escalate_high_risk_apt: false,
-            auto_stage_npm_patches: true,
+            auto_stage_npm_patches: false,
         }
     }
 }
@@ -3347,10 +3343,10 @@ impl SreDatabase {
         Ok(changed)
     }
 
-    /// Marks stale `SHADOW_LOGGED` `stage_worktree_patch` proposals as `SUPERSEDED` when their
-    /// underlying Upgrade Radar item is no longer OPEN + stageable (for example after filtering
-    /// out non-direct / dev-only transitive CVE ripple noise). Also retires legacy pre-v1.10.26
-    /// dev-inclusive transitive `npm audit --json` rows automatically on upgrade.
+    /// Marks stale `SHADOW_LOGGED` or `PENDING_APPROVAL` `stage_worktree_patch` proposals as
+    /// `SUPERSEDED` when their underlying Upgrade Radar item is no longer OPEN + stageable
+    /// (e.g., non-direct/dev transitive CVE ripple noise, or `NPM_PATCH` when `auto_stage_npm_patches`
+    /// is disabled). Also retires legacy pre-v1.10.26 dev-inclusive transitive `npm audit --json` rows.
     pub fn supersede_stale_worktree_shadow_proposals(&self) -> Result<usize> {
         let _ = self.conn().execute(
             "UPDATE agent_upgrade_radar_items
@@ -3362,15 +3358,25 @@ impl SreDatabase {
             [],
         );
 
+        let include_npm_patches = self.get_otto_workstation_guardrails().auto_stage_npm_patches;
+        let active_sql = if include_npm_patches {
+            "SELECT id FROM agent_upgrade_radar_items
+             WHERE status = 'OPEN'
+               AND category IN ('NPM_CVE', 'NPM_PATCH')
+               AND stageable = 1
+               AND COALESCE(evidence_json, '') NOT LIKE '%\"transitive_upstream\"%'
+               AND COALESCE(evidence_json, '') NOT LIKE '%\"isDirect\":false%'"
+        } else {
+            "SELECT id FROM agent_upgrade_radar_items
+             WHERE status = 'OPEN'
+               AND category = 'NPM_CVE'
+               AND stageable = 1
+               AND COALESCE(evidence_json, '') NOT LIKE '%\"transitive_upstream\"%'
+               AND COALESCE(evidence_json, '') NOT LIKE '%\"isDirect\":false%'"
+        };
+
         let active_stageable_ids: std::collections::HashSet<String> = {
-            let mut stmt = self.conn().prepare(
-                "SELECT id FROM agent_upgrade_radar_items
-                 WHERE status = 'OPEN'
-                   AND category = 'NPM_CVE'
-                   AND stageable = 1
-                   AND COALESCE(evidence_json, '') NOT LIKE '%\"transitive_upstream\"%'
-                   AND COALESCE(evidence_json, '') NOT LIKE '%\"isDirect\":false%'",
-            )?;
+            let mut stmt = self.conn().prepare(active_sql)?;
             let ids = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
                 .filter_map(|r| r.ok())
@@ -3381,7 +3387,8 @@ impl SreDatabase {
         let candidates: Vec<(String, String)> = {
             let mut stmt = self.conn().prepare(
                 "SELECT id, params_json FROM agent_proposals
-                 WHERE status = 'SHADOW_LOGGED' AND action_id = 'stage_worktree_patch'",
+                 WHERE status IN ('SHADOW_LOGGED', 'PENDING_APPROVAL')
+                   AND action_id = 'stage_worktree_patch'",
             )?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?

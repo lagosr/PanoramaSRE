@@ -1281,6 +1281,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(html).toContain('policy-wsh-guardrails-card');
     expect(html).toContain('policy-wsh-maint-window-toggle');
     expect(html).toContain('policy-wsh-high-risk-escalate-toggle');
+    expect(html).toContain('policy-auto-stage-npm-patches-toggle');
     expect(html).not.toContain('<select');
   });
 
@@ -1293,6 +1294,7 @@ describe('Otto AI SRE Phase 4 — Upgrade Radar, Verified Patch Badges & Read-On
     expect(settingsHtml).toContain('WSH Autonomous Maintenance Window');
     expect(settingsHtml).toContain('wsh-maint-window-toggle');
     expect(settingsHtml).toContain('wsh-escalate-high-risk-toggle');
+    expect(settingsHtml).toContain('auto-stage-npm-patches-toggle');
     expect(settingsHtml).toContain('02:00');
     expect(settingsHtml).toContain('04:00');
     expect(settingsHtml).not.toContain('<select');

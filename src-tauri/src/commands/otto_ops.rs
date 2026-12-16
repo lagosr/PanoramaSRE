@@ -6172,14 +6172,15 @@ pub fn save_otto_workstation_guardrails(
         let s = guard
             .save_otto_workstation_guardrails(guardrails)
             .map_err(|e| format!("Failed to save workstation guardrails: {}", e))?;
+        let _ = guard.supersede_stale_worktree_shadow_proposals();
         let _ = guard.append_otto_audit(
             "GUARDRAILS_UPDATED",
             None,
             Some("workstation"),
             "OK",
             &format!(
-                "Updated Workstation Resource Guardrails (pauseOnBattery={}, maxCpu={}%, minDisk={}GB, traceRetention={}d)",
-                s.pause_on_battery, s.max_cpu_percent, s.min_free_disk_gb, s.trace_retention_days
+                "Updated Workstation Resource Guardrails (pauseOnBattery={}, maxCpu={}%, minDisk={}GB, traceRetention={}d, autoStageNpmPatches={})",
+                s.pause_on_battery, s.max_cpu_percent, s.min_free_disk_gb, s.trace_retention_days, s.auto_stage_npm_patches
             ),
             None,
         );

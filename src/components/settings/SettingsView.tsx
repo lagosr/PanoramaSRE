@@ -334,6 +334,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     wshMaintenanceStartHour: 2,
     wshMaintenanceEndHour: 4,
     wshEscalateHighRiskApt: false,
+    autoStageNpmPatches: false,
   });
   const [isSavingGuardrails, setIsSavingGuardrails] = useState(false);
   const [isPruningWorktrees, setIsPruningWorktrees] = useState(false);
@@ -2442,6 +2443,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }))
                     }
                     aria-label="Escalate High-Risk WSH APT Packages to L3"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Auto-Stage Routine NPM Patches
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    When OFF (default), Otto only queues worktree patch staging for security CVEs (<code className="font-mono">NPM_CVE</code>); routine <code className="font-mono">NPM_PATCH</code> updates remain passive in Upgrade Radar &rarr; Safe Patches for build-time handling. Turn ON to let Otto auto-stage safe direct npm patch updates.
+                  </div>
+                </div>
+                <div data-testid="auto-stage-npm-patches-toggle">
+                  <ToggleSwitch
+                    className="items-center! py-0! shrink-0"
+                    checked={Boolean(guardrailsForm.autoStageNpmPatches)}
+                    onChange={(checked) =>
+                      setGuardrailsForm((prev) => ({
+                        ...prev,
+                        autoStageNpmPatches: checked,
+                      }))
+                    }
+                    aria-label="Auto-Stage Routine NPM Patches"
                   />
                 </div>
               </div>
