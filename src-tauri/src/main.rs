@@ -9271,4 +9271,151 @@ mod tests {
             DeferredTracePersistence::CompleteNormal
         );
     }
+
+    #[test]
+    fn suppressed_otto_owned_records_full_4_step_trace_and_evidence_kvs() {
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, PushoverPreferences, SyncAlertEvaluationInput,
+            TunnelVersionObservationDto,
+        };
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("upgrade_cloudflared_tunnel", "L2_AUTO")
+            .unwrap();
+        let prefs = PushoverPreferences::default();
+        let verdict = trusted_home_verdict_for_otto_tests();
+        let now = chrono::Utc::now();
+
+        let mut input = SyncAlertEvaluationInput::default();
+        input.tunnel_version = Some(TunnelVersionObservationDto {
+            running_version: Some("2026.12.0".to_string()),
+            latest_version: Some("2026.12.1".to_string()),
+            update_available: true,
+            release_url: Some("https://github.com/cloudflare/cloudflared/releases/tag/2026.12.1".to_string()),
+        });
+
+        let batches = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert!(batches.is_empty());
+
+        let ov = db.get_otto_autonomous_overview(50, None).unwrap();
+        let item = ov
+            .items
+            .iter()
+            .find(|i| {
+                i.decision == "SUPPRESSED_OTTO_OWNED"
+                    && i.asset_slug.as_deref() == Some("update:cloudflared")
+            })
+            .expect("SUPPRESSED_OTTO_OWNED item present");
+
+        assert!(
+            item.trace_run_id.is_some(),
+            "expected real trace_run_id on SUPPRESSED_OTTO_OWNED item"
+        );
+        assert!(
+            item.title.contains("Cloudflare Tunnel"),
+            "expected friendly title, got: {}",
+            item.title
+        );
+        assert!(
+            item.reasoning_steps.len() >= 4,
+            "expected >=4 reasoning steps, got {}",
+            item.reasoning_steps.len()
+        );
+        let step_types: Vec<&str> = item
+            .reasoning_steps
+            .iter()
+            .map(|s| s.step_type.as_str())
+            .collect();
+        assert_eq!(step_types, vec!["SENSE", "POLICY_CHECK", "STAGE0_GATE", "VERDICT"]);
+
+        let all_kv: Vec<(&str, &str)> = item
+            .reasoning_steps
+            .iter()
+            .flat_map(|s| s.evidence.iter().map(|kv| (kv.label.as_str(), kv.value.as_str())))
+            .collect();
+        assert!(all_kv.iter().any(|(k, v)| *k == "Policy Mode" && *v == "L2_AUTO"));
+        assert!(all_kv.iter().any(|(k, v)| *k == "Running Version" && *v == "2026.12.0"));
+        assert!(all_kv.iter().any(|(k, v)| *k == "Latest Version" && *v == "2026.12.1"));
+        assert!(all_kv.iter().any(|(k, v)| *k == "Maintenance Window" && v.contains("02:00")));
+        assert!(item.reasoning_steps.iter().all(|s| s.payload_json.is_some()));
+
+        let detail = db
+            .get_otto_trace_detail(item.trace_run_id.as_deref().unwrap())
+            .unwrap()
+            .expect("trace detail persisted");
+        assert_eq!(detail.steps.len(), 4);
+    }
+
+    #[test]
+    fn historical_suppressed_otto_owned_without_trace_hydrates_rich_evidence_from_db() {
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("upgrade_cloudflared_tunnel", "L2_AUTO")
+            .unwrap();
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("upgrade_cloudflared_tunnel"),
+            Some("update:cloudflared"),
+            "SUPPRESSED_OTTO_OWNED",
+            "Otto owns cloudflared tunnel upgrade (v2026.12.0 -> v2026.12.1) — Pushover alert suppressed.",
+            None,
+        )
+        .unwrap();
+
+        let ov = db.get_otto_autonomous_overview(50, None).unwrap();
+        let item = ov
+            .items
+            .iter()
+            .find(|i| i.decision == "SUPPRESSED_OTTO_OWNED")
+            .expect("historical SUPPRESSED_OTTO_OWNED item");
+        assert_eq!(item.reasoning_steps.len(), 4);
+        assert!(
+            !item.reasoning_steps[0]
+                .title
+                .contains("Autonomous Trigger Condition Met"),
+            "should not use generic fallback title"
+        );
+        let all_kv: Vec<(&str, &str)> = item
+            .reasoning_steps
+            .iter()
+            .flat_map(|s| s.evidence.iter().map(|kv| (kv.label.as_str(), kv.value.as_str())))
+            .collect();
+        assert!(all_kv.iter().any(|(k, v)| *k == "Policy Mode" && *v == "L2_AUTO"));
+        assert!(all_kv.iter().any(|(k, _)| *k == "Kill-Switch"));
+        assert!(all_kv.iter().any(|(k, _)| *k == "Circuit Breaker"));
+        assert!(all_kv.iter().any(|(k, _)| *k == "Maintenance Window"));
+        assert!(item.reasoning_steps.iter().all(|s| s.payload_json.is_some()));
+    }
+
+    #[test]
+    fn extract_evidence_kvs_from_json_formats_known_fields_and_preserves_values() {
+        use panorama_sre_lib::otto_db::extract_evidence_kvs_from_json;
+
+        let raw = serde_json::json!({
+            "policyMode": "L2_AUTO",
+            "killSwitchActive": false,
+            "circuitBreakerState": "CLOSED",
+            "cooldownActive": false,
+            "hourlyL2Count": 1,
+            "hourlyL2Cap": 3,
+            "maintenanceWindow": "02:00–04:00",
+            "runningVersion": "2026.12.0",
+            "latestVersion": "2026.12.1",
+            "exitCode": 0,
+            "verified": true,
+            "rebootRequired": false
+        })
+        .to_string();
+        let kvs = extract_evidence_kvs_from_json(&raw);
+        let find = |label: &str| kvs.iter().find(|kv| kv.label == label).map(|kv| kv.value.as_str());
+        assert_eq!(find("Policy Mode"), Some("L2_AUTO"));
+        assert_eq!(find("Kill-Switch"), Some("Off"));
+        assert_eq!(find("Circuit Breaker"), Some("CLOSED"));
+        assert_eq!(find("Cooldown"), Some("Clear"));
+        assert_eq!(find("Maintenance Window"), Some("02:00–04:00"));
+        assert_eq!(find("Running Version"), Some("2026.12.0"));
+        assert_eq!(find("Latest Version"), Some("2026.12.1"));
+        assert_eq!(find("Exit Code"), Some("0"));
+        assert_eq!(find("Verified"), Some("Yes"));
+        assert_eq!(find("Reboot Required"), Some("No"));
+    }
 }

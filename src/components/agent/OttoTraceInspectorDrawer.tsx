@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { StatusBadge } from '@lagosr/panorama-ui-kit';
+import { SegmentedControl, StatusBadge } from '@lagosr/panorama-ui-kit';
 import {
   BrainCircuit,
   Check,
@@ -15,9 +15,149 @@ import {
   X,
 } from 'lucide-react';
 import { formatLocalDateTime } from '../../lib/formatters';
-import type { OttoTraceDebugBundleDto, OttoTraceDetailDto } from '../../lib/types';
+import type {
+  OttoReasoningEvidenceKv,
+  OttoTraceDebugBundleDto,
+  OttoTraceDetailDto,
+} from '../../lib/types';
 import { OttoIcon } from './OttoAvatar';
 import { OttoMarkdownRenderer } from './OttoMarkdownRenderer';
+
+export function parseTraceStepEvidence(rawJson?: string | null): OttoReasoningEvidenceKv[] {
+  const trimmed = (rawJson || '').trim();
+  if (!trimmed.startsWith('{')) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  const obj = parsed as Record<string, unknown>;
+  const out: OttoReasoningEvidenceKv[] = [];
+  const handled = new Set<string>();
+
+  const pushKv = (label: string, value: string, tone: OttoReasoningEvidenceKv['tone'] = 'muted') => {
+    if (value.trim() && out.length < 12) {
+      out.push({ label, value, tone });
+    }
+  };
+  const strOf = (k: string): string | null => {
+    const v = obj[k];
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  };
+  const boolOf = (k: string): boolean | null => (typeof obj[k] === 'boolean' ? (obj[k] as boolean) : null);
+  const numOf = (k: string): number | null => (typeof obj[k] === 'number' ? (obj[k] as number) : null);
+
+  const policyMode = strOf('policyMode');
+  if (policyMode) {
+    handled.add('policyMode');
+    pushKv('Policy Mode', policyMode, policyMode === 'L2_AUTO' ? 'ok' : 'info');
+  }
+  const actionId = strOf('actionId');
+  if (actionId) {
+    handled.add('actionId');
+    pushKv('Action', actionId, 'info');
+  }
+  const alertKey = strOf('alertKey');
+  if (alertKey) {
+    handled.add('alertKey');
+    pushKv('Alert Key', alertKey, 'muted');
+  }
+  const runningVersion = strOf('runningVersion');
+  if (runningVersion) {
+    handled.add('runningVersion');
+    pushKv('Running Version', runningVersion, 'muted');
+  }
+  const latestVersion = strOf('latestVersion');
+  if (latestVersion) {
+    handled.add('latestVersion');
+    pushKv('Latest Version', latestVersion, 'info');
+  }
+  const maintenanceWindow = strOf('maintenanceWindow');
+  if (maintenanceWindow) {
+    handled.add('maintenanceWindow');
+    pushKv('Maintenance Window', maintenanceWindow, 'info');
+  }
+  const inMaint = boolOf('inMaintenanceWindow');
+  if (inMaint !== null) {
+    handled.add('inMaintenanceWindow');
+    pushKv('Window Active', inMaint ? 'Inside Window' : 'Deferred Until Window', inMaint ? 'ok' : 'warn');
+  }
+  const killSwitch = boolOf('killSwitchActive');
+  if (killSwitch !== null) {
+    handled.add('killSwitchActive');
+    pushKv('Kill-Switch', killSwitch ? 'ENGAGED' : 'Off', killSwitch ? 'danger' : 'ok');
+  }
+  const breaker = strOf('circuitBreakerState');
+  if (breaker) {
+    handled.add('circuitBreakerState');
+    pushKv('Circuit Breaker', breaker, breaker === 'TRIPPED' ? 'danger' : 'ok');
+  }
+  const cooldownActive = boolOf('cooldownActive');
+  if (cooldownActive !== null) {
+    handled.add('cooldownActive');
+    pushKv('Cooldown', cooldownActive ? 'Active' : 'Clear', cooldownActive ? 'warn' : 'ok');
+  }
+  const hourlyL2 = numOf('hourlyL2Count');
+  if (hourlyL2 !== null) {
+    handled.add('hourlyL2Count');
+    const cap = numOf('hourlyL2Cap') ?? 3;
+    handled.add('hourlyL2Cap');
+    pushKv('Hourly L2 Budget', `${hourlyL2}/${cap}`, hourlyL2 >= cap ? 'warn' : 'ok');
+  }
+  const exitCode = numOf('exitCode');
+  if (exitCode !== null) {
+    handled.add('exitCode');
+    pushKv('Exit Code', String(exitCode), exitCode === 0 ? 'ok' : 'danger');
+  }
+  const verified = boolOf('verified');
+  if (verified !== null) {
+    handled.add('verified');
+    pushKv('Verified', verified ? 'Yes' : 'No', verified ? 'ok' : 'danger');
+  }
+  const rebootReq = boolOf('rebootRequired');
+  if (rebootReq !== null) {
+    handled.add('rebootRequired');
+    pushKv('Reboot Required', rebootReq ? 'Yes' : 'No', rebootReq ? 'warn' : 'ok');
+  }
+  const reason = strOf('reason');
+  if (reason) {
+    handled.add('reason');
+    pushKv('Reason', reason, 'muted');
+  }
+
+  for (const k of Object.keys(obj).sort()) {
+    if (handled.has(k) || k === 'outputTail' || out.length >= 12) continue;
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) {
+      pushKv(k, v.trim().slice(0, 64), 'muted');
+    } else if (typeof v === 'number') {
+      pushKv(k, String(v), 'muted');
+    } else if (typeof v === 'boolean') {
+      pushKv(k, v ? 'Yes' : 'No', 'muted');
+    } else if (Array.isArray(v)) {
+      pushKv(k, `${v.length} item(s)`, 'muted');
+    }
+  }
+
+  return out;
+}
+
+export function evidenceToneClass(tone?: string | null): string {
+  switch (tone) {
+    case 'ok':
+      return 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25';
+    case 'warn':
+      return 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/25';
+    case 'danger':
+      return 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25';
+    case 'info':
+      return 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/25';
+    default:
+      return 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+  }
+}
 
 interface OttoTraceInspectorDrawerProps {
   traceRunId: string | null;
@@ -58,6 +198,7 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
   const [copiedMode, setCopiedMode] = useState<'md' | 'json' | null>(null);
   const [handoffSent, setHandoffSent] = useState(false);
   const [sendingHandoff, setSendingHandoff] = useState(false);
+  const [verbosity, setVerbosity] = useState<'detailed' | 'verbose'>('detailed');
 
   useEffect(() => {
     if (!isOpen || !traceRunId) return;
@@ -279,66 +420,95 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
 
               {/* Chronological Step Timeline */}
               <div className="space-y-3">
-                <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                  Execution Timeline ({detail.steps.length} steps)
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                    Execution Timeline ({detail.steps.length} steps)
+                  </h3>
+                  <SegmentedControl<'detailed' | 'verbose'>
+                    activeVariant="brand"
+                    size="sm"
+                    value={verbosity}
+                    onChange={setVerbosity}
+                    options={[
+                      { value: 'detailed', label: 'Detailed' },
+                      { value: 'verbose', label: 'Verbose JSON' },
+                    ]}
+                  />
+                </div>
 
-                {detail.steps.map((step) => (
-                  <div
-                    key={step.id}
-                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3 shadow-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-6 h-6 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-mono font-bold flex items-center justify-center tabular-nums text-slate-700 dark:text-slate-300 shrink-0">
-                          {step.stepIndex + 1}
-                        </span>
-                        {stepIcon(step.stepType)}
-                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100 break-words">
-                          {step.title}
-                        </span>
+                {detail.steps.map((step) => {
+                  const stepEvidence = parseTraceStepEvidence(step.structuredPayloadJson);
+                  return (
+                    <div
+                      key={step.id}
+                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3 shadow-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-6 h-6 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-mono font-bold flex items-center justify-center tabular-nums text-slate-700 dark:text-slate-300 shrink-0">
+                            {step.stepIndex + 1}
+                          </span>
+                          {stepIcon(step.stepType)}
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 break-words">
+                            {step.title}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            {step.stepType} · {step.durationMs}ms
+                          </span>
+                          <StatusBadge label={step.status} variant={stepBadgeVariant(step.status)} />
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0 tabular-nums">
-                        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          {step.stepType} · {step.durationMs}ms
-                        </span>
-                        <StatusBadge label={step.status} variant={stepBadgeVariant(step.status)} />
-                      </div>
+
+                      {stepEvidence.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {stepEvidence.map((kv, kvIdx) => (
+                            <span
+                              key={`${step.id}-kv-${kvIdx}`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono tabular-nums ${evidenceToneClass(kv.tone)}`}
+                            >
+                              <span className="opacity-75">{kv.label}:</span>
+                              <span className="font-semibold">{kv.value}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {step.thinkingSummaryMd && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-mono font-semibold text-[var(--color-accent-text)] flex items-center gap-1.5">
+                            <BrainCircuit className="w-3.5 h-3.5" />
+                            <span>Native Gemini Deep-Thinking Rundown (Scrubbed)</span>
+                          </div>
+                          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono max-h-80 overflow-y-auto">
+                            <OttoMarkdownRenderer
+                              markdown={step.thinkingSummaryMd}
+                              variant="thinking"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {step.structuredPayloadJson && (
+                        <details className="group" open={verbosity === 'verbose'}>
+                          <summary className="text-[11px] font-mono text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer select-none">
+                            Inspect Structured Step Payload (JSON)
+                          </summary>
+                          <pre className="mt-2 p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto">
+                            {(() => {
+                              try {
+                                return JSON.stringify(JSON.parse(step.structuredPayloadJson), null, 2);
+                              } catch {
+                                return step.structuredPayloadJson;
+                              }
+                            })()}
+                          </pre>
+                        </details>
+                      )}
                     </div>
-
-                    {step.thinkingSummaryMd && (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-mono font-semibold text-[var(--color-accent-text)] flex items-center gap-1.5">
-                          <BrainCircuit className="w-3.5 h-3.5" />
-                          <span>Native Gemini Deep-Thinking Rundown (Scrubbed)</span>
-                        </div>
-                        <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono max-h-80 overflow-y-auto">
-                          <OttoMarkdownRenderer
-                            markdown={step.thinkingSummaryMd}
-                            variant="thinking"
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {step.structuredPayloadJson && (
-                      <details className="group">
-                        <summary className="text-[11px] font-mono text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer select-none">
-                          Inspect Structured Step Payload (JSON)
-                        </summary>
-                        <pre className="mt-2 p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto">
-                          {(() => {
-                            try {
-                              return JSON.stringify(JSON.parse(step.structuredPayloadJson), null, 2);
-                            } catch {
-                              return step.structuredPayloadJson;
-                            }
-                          })()}
-                        </pre>
-                      </details>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           ) : null}

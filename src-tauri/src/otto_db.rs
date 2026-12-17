@@ -1,7 +1,7 @@
 use crate::db::SreDatabase;
 use crate::otto_policy::{compiled_action_catalog, AutonomyMode};
 use crate::scrubber::scrub_secrets;
-use chrono::Utc;
+use chrono::{Timelike, Utc};
 use rusqlite::{params, OptionalExtension, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -275,6 +275,15 @@ pub struct OttoAutonomousSummary {
     pub promoted_confirmed_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OttoReasoningEvidenceKv {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>, // "ok" | "warn" | "danger" | "info" | "muted"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OttoAutonomousReasoningStep {
@@ -282,6 +291,14 @@ pub struct OttoAutonomousReasoningStep {
     pub title: String,
     pub detail: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub evidence: Vec<OttoReasoningEvidenceKv>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1971,7 +1988,7 @@ impl SreDatabase {
         let mut stmt = self.conn().prepare(
             "SELECT id, event_type, action_id, asset_slug, decision, reason, trace_run_id, created_at
              FROM agent_audit_ledger
-             WHERE event_type = 'PRE_ELEVATION_TRIAGE'
+             WHERE event_type IN ('PRE_ELEVATION_TRIAGE', 'MAINTENANCE_DEFERRED')
                 OR (event_type = 'ACTION_EXECUTION' AND decision IN ('EXECUTED_L2', 'ROLLED_BACK', 'VERIFIED', 'FAILED'))
                 OR event_type IN ('SOAK_VERIFIED', 'SOAK_ROLLBACK', 'WAF_TTL_RECONCILE', 'WAF_LEASE_AUTO_REVERTED')
              ORDER BY created_at DESC
@@ -1986,13 +2003,14 @@ impl SreDatabase {
         let mut flow_stats: std::collections::HashMap<&'static str, (usize, usize, usize)> =
             std::collections::HashMap::new();
 
-        let flow_defs: [(&'static str, &'static str); 8] = [
+        let flow_defs: [(&'static str, &'static str); 9] = [
             ("triage_unifi_ghost_mac", "UniFi Ghost-MAC Re-Poll"),
             ("triage_appliance_reprobe", "Appliance Live Re-Probe"),
             ("triage_app_health_reprobe", "App Health Re-Probe"),
             ("triage_backup_grace", "GFS Backup Grace"),
             ("triage_collector_retry", "Collector Auto-Retry"),
             ("triage_smoke_recheck", "Smoke Failure Re-Check"),
+            ("triage_otto_owned", "Otto L2 Ownership Gate"),
             ("l2_self_heal", "Autonomous L2 Self-Heals"),
             ("soak_guard", "Soak & WAF Auto-Guards"),
         ];
@@ -2017,7 +2035,7 @@ impl SreDatabase {
 
             let category = match event_type.as_str() {
                 "PRE_ELEVATION_TRIAGE" => "PRE_ELEVATION_TRIAGE",
-                "ACTION_EXECUTION" => "L2_SELF_HEAL",
+                "ACTION_EXECUTION" | "MAINTENANCE_DEFERRED" => "L2_SELF_HEAL",
                 "SOAK_VERIFIED" | "SOAK_ROLLBACK" => "SOAK_GUARD",
                 "WAF_TTL_RECONCILE" | "WAF_LEASE_AUTO_REVERTED" => "WAF_AUTO_DEFENSE",
                 _ => "L2_SELF_HEAL",
@@ -2047,22 +2065,26 @@ impl SreDatabase {
             if is_promoted {
                 summary.promoted_confirmed_count += 1;
             }
-            if category == "L2_SELF_HEAL" && decision != "FAILED" {
+            if category == "L2_SELF_HEAL" && decision != "FAILED" && decision != "DEFERRED" {
                 summary.l2_self_heals_count += 1;
             }
             if event_type == "SOAK_VERIFIED" {
                 summary.soaks_verified_count += 1;
             }
 
-            let flow_key: &'static str = match action_id.as_deref() {
-                Some("triage_unifi_ghost_mac") => "triage_unifi_ghost_mac",
-                Some("triage_appliance_reprobe") => "triage_appliance_reprobe",
-                Some("triage_app_health_reprobe") => "triage_app_health_reprobe",
-                Some("triage_backup_grace") => "triage_backup_grace",
-                Some("triage_collector_retry") => "triage_collector_retry",
-                Some("triage_smoke_recheck") => "triage_smoke_recheck",
-                _ if category == "L2_SELF_HEAL" => "l2_self_heal",
-                _ => "soak_guard",
+            let flow_key: &'static str = if decision == "SUPPRESSED_OTTO_OWNED" {
+                "triage_otto_owned"
+            } else {
+                match action_id.as_deref() {
+                    Some("triage_unifi_ghost_mac") => "triage_unifi_ghost_mac",
+                    Some("triage_appliance_reprobe") => "triage_appliance_reprobe",
+                    Some("triage_app_health_reprobe") => "triage_app_health_reprobe",
+                    Some("triage_backup_grace") => "triage_backup_grace",
+                    Some("triage_collector_retry") => "triage_collector_retry",
+                    Some("triage_smoke_recheck") => "triage_smoke_recheck",
+                    _ if category == "L2_SELF_HEAL" => "l2_self_heal",
+                    _ => "soak_guard",
+                }
             };
             let entry = flow_stats.entry(flow_key).or_insert((0, 0, 0));
             entry.0 += 1;
@@ -2073,53 +2095,87 @@ impl SreDatabase {
                 entry.2 += 1;
             }
 
-            let title = match action_id.as_deref() {
-                Some("triage_unifi_ghost_mac") => format!(
-                    "UniFi Ghost-MAC Triage ({})",
-                    asset_slug.as_deref().unwrap_or("LAN")
-                ),
-                Some("triage_appliance_reprobe") => format!(
-                    "Appliance Live Re-Probe ({})",
-                    asset_slug.as_deref().unwrap_or("appliance")
-                ),
-                Some("triage_app_health_reprobe") => format!(
-                    "App Health Re-Probe ({})",
-                    asset_slug.as_deref().unwrap_or("app")
-                ),
-                Some("triage_backup_grace") => "GFS Backup Wake/Schedule Grace".to_string(),
-                Some("triage_actor_reconcile") => {
-                    "Adjudicated Threat Actor Reconciliation".to_string()
+            let title = if decision == "SUPPRESSED_OTTO_OWNED" {
+                match action_id.as_deref() {
+                    Some("upgrade_cloudflared_tunnel") => {
+                        "Otto-Owned Alert Suppressed: Cloudflare Tunnel".to_string()
+                    }
+                    Some("wsh_apt_dist_upgrade") => {
+                        "Otto-Owned Alert Suppressed: WSH DietPi / APT".to_string()
+                    }
+                    Some("wsh_reboot_host") => {
+                        "Otto-Owned Alert Suppressed: WSH Graceful Reboot".to_string()
+                    }
+                    Some("restart_container") | Some("restart_tier0_hard_down") => format!(
+                        "Otto-Owned Alert Suppressed: Container ({})",
+                        asset_slug.as_deref().unwrap_or("app")
+                    ),
+                    Some("run_gfs_backup") => {
+                        "Otto-Owned Alert Suppressed: GFS Database Backup".to_string()
+                    }
+                    Some("renew_ssl_cert") => format!(
+                        "Otto-Owned Alert Suppressed: TLS Renewal ({})",
+                        asset_slug.as_deref().unwrap_or("pki")
+                    ),
+                    _ => format!(
+                        "Otto-Owned Alert Suppressed: {}",
+                        action_id.as_deref().unwrap_or(&event_type)
+                    ),
                 }
-                Some("triage_collector_retry") => format!(
-                    "Threat Collector Auto-Retry ({})",
-                    asset_slug.as_deref().unwrap_or("collector")
-                ),
-                Some("triage_smoke_recheck") => "Smoke Failure Re-Check & RCA".to_string(),
-                Some("run_gfs_backup") if category == "L2_SELF_HEAL" => {
-                    "L2 Self-Heal: Automated GFS Database Backup".to_string()
+            } else if event_type == "MAINTENANCE_DEFERRED" {
+                format!(
+                    "Maintenance Window Deferral ({})",
+                    asset_slug.as_deref().unwrap_or("wsh")
+                )
+            } else {
+                match action_id.as_deref() {
+                    Some("triage_unifi_ghost_mac") => format!(
+                        "UniFi Ghost-MAC Triage ({})",
+                        asset_slug.as_deref().unwrap_or("LAN")
+                    ),
+                    Some("triage_appliance_reprobe") => format!(
+                        "Appliance Live Re-Probe ({})",
+                        asset_slug.as_deref().unwrap_or("appliance")
+                    ),
+                    Some("triage_app_health_reprobe") => format!(
+                        "App Health Re-Probe ({})",
+                        asset_slug.as_deref().unwrap_or("app")
+                    ),
+                    Some("triage_backup_grace") => "GFS Backup Wake/Schedule Grace".to_string(),
+                    Some("triage_actor_reconcile") => {
+                        "Adjudicated Threat Actor Reconciliation".to_string()
+                    }
+                    Some("triage_collector_retry") => format!(
+                        "Threat Collector Auto-Retry ({})",
+                        asset_slug.as_deref().unwrap_or("collector")
+                    ),
+                    Some("triage_smoke_recheck") => "Smoke Failure Re-Check & RCA".to_string(),
+                    Some("run_gfs_backup") if category == "L2_SELF_HEAL" => {
+                        "L2 Self-Heal: Automated GFS Database Backup".to_string()
+                    }
+                    Some(act) if category == "L2_SELF_HEAL" => format!(
+                        "L2 Self-Heal: {} ({})",
+                        act,
+                        asset_slug.as_deref().unwrap_or("suite")
+                    ),
+                    _ if event_type == "SOAK_VERIFIED" => format!(
+                        "Post-Deploy Soak Verified ({})",
+                        asset_slug.as_deref().unwrap_or("app")
+                    ),
+                    _ if event_type == "SOAK_ROLLBACK" => format!(
+                        "Auto-Rollback Triggered ({})",
+                        asset_slug.as_deref().unwrap_or("app")
+                    ),
+                    _ if category == "WAF_AUTO_DEFENSE" => format!(
+                        "WAF TTL Lease Auto-Reconciled ({})",
+                        asset_slug.as_deref().unwrap_or("zone")
+                    ),
+                    _ => format!(
+                        "{} ({})",
+                        action_id.as_deref().unwrap_or(&event_type),
+                        asset_slug.as_deref().unwrap_or("system")
+                    ),
                 }
-                Some(act) if category == "L2_SELF_HEAL" => format!(
-                    "L2 Self-Heal: {} ({})",
-                    act,
-                    asset_slug.as_deref().unwrap_or("suite")
-                ),
-                _ if event_type == "SOAK_VERIFIED" => format!(
-                    "Post-Deploy Soak Verified ({})",
-                    asset_slug.as_deref().unwrap_or("app")
-                ),
-                _ if event_type == "SOAK_ROLLBACK" => format!(
-                    "Auto-Rollback Triggered ({})",
-                    asset_slug.as_deref().unwrap_or("app")
-                ),
-                _ if category == "WAF_AUTO_DEFENSE" => format!(
-                    "WAF TTL Lease Auto-Reconciled ({})",
-                    asset_slug.as_deref().unwrap_or("zone")
-                ),
-                _ => format!(
-                    "{} ({})",
-                    action_id.as_deref().unwrap_or(&event_type),
-                    asset_slug.as_deref().unwrap_or("system")
-                ),
             };
 
             all_items.push(OttoAutonomousActionItem {
@@ -2159,7 +2215,7 @@ impl SreDatabase {
         // Hydrate each item with either real agent_trace_steps (+ Deep-Thinking) or
         // deterministic gate reasoning steps so the UI can expand every entry inline.
         let mut step_stmt = self.conn().prepare(
-            "SELECT step_type, title, status, thinking_summary_md, structured_payload_json
+            "SELECT step_type, title, status, thinking_summary_md, structured_payload_json, duration_ms, created_at
              FROM agent_trace_steps
              WHERE trace_run_id = ?1
              ORDER BY step_index ASC",
@@ -2178,11 +2234,13 @@ impl SreDatabase {
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
                     ))
                 })?;
 
                 for sr in step_rows {
-                    let (step_type, title, status, thinking_opt, payload_opt) = sr?;
+                    let (step_type, title, status, thinking_opt, payload_opt, duration_ms, created_at) = sr?;
                     if step_type.eq_ignore_ascii_case("LLM_THINKING")
                         || thinking_opt
                             .as_deref()
@@ -2210,11 +2268,19 @@ impl SreDatabase {
                                 .map(|s| summarize_trace_payload(s))
                         })
                         .unwrap_or_else(|| title.clone());
+                    let evidence = payload_opt
+                        .as_deref()
+                        .map(extract_evidence_kvs_from_json)
+                        .unwrap_or_default();
                     hydrated_steps.push(OttoAutonomousReasoningStep {
                         step_type,
                         title,
                         detail,
                         status,
+                        duration_ms: Some(duration_ms),
+                        evidence,
+                        payload_json: payload_opt,
+                        created_at: Some(created_at),
                     });
                 }
             }
@@ -2234,6 +2300,7 @@ impl SreDatabase {
             } else {
                 item.evaluation_mode = if item.trace_run_id.is_some()
                     || item.event_type == "ACTION_EXECUTION"
+                    || item.event_type == "MAINTENANCE_DEFERRED"
                     || item.event_type.starts_with("SOAK_")
                     || item.event_type.starts_with("WAF_")
                 {
@@ -2241,13 +2308,7 @@ impl SreDatabase {
                 } else {
                     "DETERMINISTIC_GATE".to_string()
                 };
-                item.reasoning_steps = build_deterministic_triage_reasoning(
-                    &item.event_type,
-                    item.action_id.as_deref(),
-                    item.asset_slug.as_deref(),
-                    &item.decision,
-                    &item.reason,
-                );
+                item.reasoning_steps = self.build_deterministic_triage_reasoning_enriched(item);
             }
         }
         drop(step_stmt);
@@ -3442,6 +3503,232 @@ impl SreDatabase {
     }
 }
 
+pub fn extract_evidence_kvs_from_json(raw: &str) -> Vec<OttoReasoningEvidenceKv> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<OttoReasoningEvidenceKv> = Vec::new();
+    let mut handled = std::collections::HashSet::<&str>::new();
+
+    let push_kv = |out: &mut Vec<OttoReasoningEvidenceKv>,
+                   label: &str,
+                   value: String,
+                   tone: Option<&str>| {
+        if !value.trim().is_empty() && out.len() < 12 {
+            out.push(OttoReasoningEvidenceKv {
+                label: label.to_string(),
+                value,
+                tone: tone.map(|t| t.to_string()),
+            });
+        }
+    };
+
+    let str_of = |key: &str| -> Option<String> {
+        map.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    let bool_of = |key: &str| -> Option<bool> { map.get(key).and_then(|v| v.as_bool()) };
+
+    if let Some(v) = str_of("policyMode") {
+        handled.insert("policyMode");
+        let tone = if v == "L2_AUTO" { "ok" } else { "info" };
+        push_kv(&mut out, "Policy Mode", v, Some(tone));
+    }
+    if let Some(v) = str_of("actionId") {
+        handled.insert("actionId");
+        push_kv(&mut out, "Action", v, Some("info"));
+    }
+    if let Some(v) = str_of("alertKey") {
+        handled.insert("alertKey");
+        push_kv(&mut out, "Alert Key", v, Some("muted"));
+    }
+    if let Some(v) = str_of("runningVersion") {
+        handled.insert("runningVersion");
+        push_kv(&mut out, "Running Version", v, Some("muted"));
+    }
+    if let Some(v) = str_of("latestVersion") {
+        handled.insert("latestVersion");
+        push_kv(&mut out, "Latest Version", v, Some("info"));
+    }
+    if let Some(v) = str_of("maintenanceWindow") {
+        handled.insert("maintenanceWindow");
+        push_kv(&mut out, "Maintenance Window", v, Some("info"));
+    }
+    if let Some(b) = bool_of("inMaintenanceWindow") {
+        handled.insert("inMaintenanceWindow");
+        push_kv(
+            &mut out,
+            "Window Active",
+            if b { "Inside Window".to_string() } else { "Deferred Until Window".to_string() },
+            Some(if b { "ok" } else { "warn" }),
+        );
+    }
+    if let Some(b) = bool_of("killSwitchActive") {
+        handled.insert("killSwitchActive");
+        push_kv(
+            &mut out,
+            "Kill-Switch",
+            if b { "ENGAGED".to_string() } else { "Off".to_string() },
+            Some(if b { "danger" } else { "ok" }),
+        );
+    }
+    if let Some(v) = str_of("circuitBreakerState") {
+        handled.insert("circuitBreakerState");
+        let tone = if v == "TRIPPED" { "danger" } else { "ok" };
+        push_kv(&mut out, "Circuit Breaker", v, Some(tone));
+    }
+    if let Some(n) = map.get("consecutiveFailures").and_then(|v| v.as_i64()) {
+        handled.insert("consecutiveFailures");
+        push_kv(
+            &mut out,
+            "Failures",
+            n.to_string(),
+            Some(if n > 0 { "warn" } else { "ok" }),
+        );
+    }
+    if let Some(b) = bool_of("cooldownActive") {
+        handled.insert("cooldownActive");
+        push_kv(
+            &mut out,
+            "Cooldown",
+            if b { "Active".to_string() } else { "Clear".to_string() },
+            Some(if b { "warn" } else { "ok" }),
+        );
+    }
+    if let Some(n) = map.get("cooldownSecs").and_then(|v| v.as_i64()) {
+        handled.insert("cooldownSecs");
+        push_kv(&mut out, "Cooldown Window", format!("{}s", n), Some("muted"));
+    }
+    if let Some(v) = str_of("lastExecutedAt") {
+        handled.insert("lastExecutedAt");
+        push_kv(&mut out, "Last Executed", v, Some("muted"));
+    }
+    if let Some(n) = map.get("hourlyL2Count").and_then(|v| v.as_i64()) {
+        handled.insert("hourlyL2Count");
+        let cap = map.get("hourlyL2Cap").and_then(|v| v.as_i64()).unwrap_or(3);
+        handled.insert("hourlyL2Cap");
+        push_kv(
+            &mut out,
+            "Hourly L2 Budget",
+            format!("{}/{}", n, cap),
+            Some(if n >= cap { "warn" } else { "ok" }),
+        );
+    }
+    if let Some(n) = map.get("aptCount").and_then(|v| v.as_i64()) {
+        handled.insert("aptCount");
+        push_kv(&mut out, "APT Packages", n.to_string(), Some("info"));
+    }
+    if let Some(arr) = map.get("highRiskPackages").and_then(|v| v.as_array()) {
+        handled.insert("highRiskPackages");
+        push_kv(
+            &mut out,
+            "High-Risk APT",
+            if arr.is_empty() {
+                "0".to_string()
+            } else {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            Some(if arr.is_empty() { "ok" } else { "warn" }),
+        );
+    }
+    if let Some(n) = map.get("daysRemaining").and_then(|v| v.as_i64()) {
+        handled.insert("daysRemaining");
+        push_kv(
+            &mut out,
+            "TLS Days Left",
+            format!("{}d", n),
+            Some(if n < 7 { "danger" } else if n < 21 { "warn" } else { "ok" }),
+        );
+    }
+    if let Some(n) = map.get("exitCode").and_then(|v| v.as_i64()) {
+        handled.insert("exitCode");
+        push_kv(
+            &mut out,
+            "Exit Code",
+            n.to_string(),
+            Some(if n == 0 { "ok" } else { "danger" }),
+        );
+    }
+    if let Some(b) = bool_of("verified") {
+        handled.insert("verified");
+        push_kv(
+            &mut out,
+            "Verified",
+            if b { "Yes".to_string() } else { "No".to_string() },
+            Some(if b { "ok" } else { "danger" }),
+        );
+    }
+    if let Some(b) = bool_of("rebootRequired") {
+        handled.insert("rebootRequired");
+        push_kv(
+            &mut out,
+            "Reboot Required",
+            if b { "Yes".to_string() } else { "No".to_string() },
+            Some(if b { "warn" } else { "ok" }),
+        );
+    }
+    if let Some(n) = map.get("appsScanned").and_then(|v| v.as_i64()) {
+        handled.insert("appsScanned");
+        push_kv(&mut out, "Apps Scanned", n.to_string(), Some("info"));
+    }
+    if let Some(v) = str_of("escalationFallback") {
+        handled.insert("escalationFallback");
+        push_kv(&mut out, "Escalates If", v, Some("muted"));
+    }
+    if let Some(b) = bool_of("pushoverAlertStateUntouched") {
+        handled.insert("pushoverAlertStateUntouched");
+        push_kv(
+            &mut out,
+            "Alert Key State",
+            if b {
+                "Unmarked (instant fallback ready)".to_string()
+            } else {
+                "Marked".to_string()
+            },
+            Some("ok"),
+        );
+    }
+    if let Some(v) = str_of("reason") {
+        handled.insert("reason");
+        push_kv(&mut out, "Reason", v, Some("muted"));
+    }
+
+    // Include remaining primitive keys so custom trace payloads remain inspectable
+    let mut extra_keys: Vec<&String> = map
+        .keys()
+        .filter(|k| !handled.contains(k.as_str()) && *k != "outputTail")
+        .collect();
+    extra_keys.sort();
+    for k in extra_keys {
+        if out.len() >= 12 {
+            break;
+        }
+        let val = &map[k];
+        let rendered = match val {
+            serde_json::Value::String(s) if !s.trim().is_empty() => s.trim().chars().take(64).collect(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => (if *b { "Yes" } else { "No" }).to_string(),
+            serde_json::Value::Array(arr) => format!("{} item(s)", arr.len()),
+            _ => continue,
+        };
+        push_kv(&mut out, k, rendered, Some("muted"));
+    }
+
+    out
+}
+
 fn summarize_trace_payload(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
@@ -3619,26 +3906,223 @@ pub fn build_deterministic_triage_reasoning(
         ),
     };
 
-    vec![
+    let steps = vec![
         OttoAutonomousReasoningStep {
             step_type: "TRIGGER".to_string(),
             title: trigger_title.to_string(),
             detail: trigger_detail,
             status: "OK".to_string(),
+            duration_ms: None,
+            evidence: Vec::new(),
+            payload_json: None,
+            created_at: None,
         },
         OttoAutonomousReasoningStep {
             step_type: "CHECK".to_string(),
             title: check_title.to_string(),
             detail: check_detail,
             status: "OK".to_string(),
+            duration_ms: None,
+            evidence: Vec::new(),
+            payload_json: None,
+            created_at: None,
         },
         OttoAutonomousReasoningStep {
             step_type: "VERDICT".to_string(),
             title: format!("Decision: {}", decision),
             detail: reason.trim().to_string(),
             status: verdict_status,
+            duration_ms: None,
+            evidence: Vec::new(),
+            payload_json: None,
+            created_at: None,
         },
-    ]
+    ];
+    steps
+}
+
+impl SreDatabase {
+    fn build_deterministic_triage_reasoning_enriched(
+        &self,
+        item: &OttoAutonomousActionItem,
+    ) -> Vec<OttoAutonomousReasoningStep> {
+        let target = item.asset_slug.as_deref().unwrap_or("system");
+        if item.decision == "SUPPRESSED_OTTO_OWNED" {
+            let action_id = item.action_id.as_deref().unwrap_or("unknown");
+            let state = self.get_otto_state().ok();
+            let policies = self.list_otto_policies().unwrap_or_default();
+            let policy = policies.iter().find(|p| p.action_id == action_id);
+            let policy_mode = policy
+                .map(|p| p.mode.clone())
+                .unwrap_or_else(|| "L2_AUTO".to_string());
+            let cooldown_secs = policy.map(|p| p.cooldown_secs).unwrap_or(3600);
+            let guardrails = self.get_otto_workstation_guardrails();
+            let maint_window = crate::otto_upgrade::format_wsh_maintenance_window(&guardrails);
+            let in_window = crate::otto_upgrade::is_within_wsh_maintenance_window(
+                &guardrails,
+                chrono::Local::now().hour() as u8,
+            );
+            let kill_switch = state.as_ref().map(|s| s.kill_switch_active).unwrap_or(false);
+            let breaker = state
+                .as_ref()
+                .map(|s| s.circuit_breaker_state.clone())
+                .unwrap_or_else(|| "CLOSED".to_string());
+            let hourly_l2 = self.count_recent_l2_executions(3600).unwrap_or(0);
+            let exec_slug = match action_id {
+                "upgrade_cloudflared_tunnel" | "wsh_apt_dist_upgrade" | "wsh_reboot_host" => "wsh",
+                "renew_ssl_cert" => "pki",
+                "run_gfs_backup" => "backup:gfs",
+                _ => target,
+            };
+            let last_exec = self
+                .last_executed_action_at(action_id, exec_slug)
+                .ok()
+                .flatten();
+
+            let p1 = serde_json::json!({
+                "actionId": action_id,
+                "alertKey": target,
+                "signalSummary": item.reason,
+            })
+            .to_string();
+            let p2 = serde_json::json!({
+                "actionId": action_id,
+                "policyMode": policy_mode,
+                "killSwitchActive": kill_switch,
+                "circuitBreakerState": breaker,
+                "cooldownActive": false,
+                "cooldownSecs": cooldown_secs,
+                "lastExecutedAt": last_exec,
+                "hourlyL2Count": hourly_l2,
+                "hourlyL2Cap": 3,
+            })
+            .to_string();
+            let p3 = serde_json::json!({
+                "maintenanceWindow": maint_window,
+                "inMaintenanceWindow": in_window,
+                "wshMaintenanceWindowEnabled": guardrails.wsh_maintenance_window_enabled,
+                "wshEscalateHighRiskApt": guardrails.wsh_escalate_high_risk_apt,
+            })
+            .to_string();
+            let p4 = serde_json::json!({
+                "decision": "SUPPRESSED_OTTO_OWNED",
+                "pushoverAlertStateUntouched": true,
+                "escalationFallback": "Alerts immediately if policy != L2_AUTO, Kill-Switch engages, Circuit Breaker trips, or cooldown/failure triggers",
+                "reason": item.reason,
+            })
+            .to_string();
+
+            return vec![
+                OttoAutonomousReasoningStep {
+                    step_type: "SENSE".to_string(),
+                    title: format!("Observed Alert Candidate ({})", target),
+                    detail: item.reason.clone(),
+                    status: "OK".to_string(),
+                    duration_ms: Some(0),
+                    evidence: extract_evidence_kvs_from_json(&p1),
+                    payload_json: Some(p1),
+                    created_at: Some(item.created_at.clone()),
+                },
+                OttoAutonomousReasoningStep {
+                    step_type: "POLICY_CHECK".to_string(),
+                    title: format!("Policy Kernel Ownership Check ({})", action_id),
+                    detail: format!(
+                        "Verified policy mode {}, Kill-Switch={}, Circuit Breaker={}, hourly L2 budget {}/3.",
+                        policy_mode,
+                        if kill_switch { "ENGAGED" } else { "Off" },
+                        breaker,
+                        hourly_l2
+                    ),
+                    status: "OK".to_string(),
+                    duration_ms: Some(0),
+                    evidence: extract_evidence_kvs_from_json(&p2),
+                    payload_json: Some(p2),
+                    created_at: Some(item.created_at.clone()),
+                },
+                OttoAutonomousReasoningStep {
+                    step_type: "STAGE0_GATE".to_string(),
+                    title: if in_window || !guardrails.wsh_maintenance_window_enabled {
+                        "Execution Window Ready (Next Sweep)".to_string()
+                    } else {
+                        format!("Deferred Until {} Maintenance Window", maint_window)
+                    },
+                    detail: if in_window || !guardrails.wsh_maintenance_window_enabled {
+                        "Maintenance window active; Otto will execute on the next steady-state sweep.".to_string()
+                    } else {
+                        format!(
+                            "Currently outside the {} local WSH maintenance window; Otto queued autonomous execution for {} while suppressing Pushover.",
+                            maint_window, maint_window
+                        )
+                    },
+                    status: "OK".to_string(),
+                    duration_ms: Some(0),
+                    evidence: extract_evidence_kvs_from_json(&p3),
+                    payload_json: Some(p3),
+                    created_at: Some(item.created_at.clone()),
+                },
+                OttoAutonomousReasoningStep {
+                    step_type: "VERDICT".to_string(),
+                    title: "Decision: SUPPRESSED_OTTO_OWNED (Pushover Suppressed)".to_string(),
+                    detail: item.reason.clone(),
+                    status: "OK".to_string(),
+                    duration_ms: Some(0),
+                    evidence: extract_evidence_kvs_from_json(&p4),
+                    payload_json: Some(p4),
+                    created_at: Some(item.created_at.clone()),
+                },
+            ];
+        }
+
+        let mut base = build_deterministic_triage_reasoning(
+            &item.event_type,
+            item.action_id.as_deref(),
+            item.asset_slug.as_deref(),
+            &item.decision,
+            &item.reason,
+        );
+        let reason_trimmed = item.reason.trim();
+        let parsed_reason_kvs = if reason_trimmed.starts_with('{') {
+            extract_evidence_kvs_from_json(reason_trimmed)
+        } else {
+            Vec::new()
+        };
+        let step_payload = serde_json::json!({
+            "auditId": item.id,
+            "eventType": item.event_type,
+            "actionId": item.action_id,
+            "assetSlug": item.asset_slug,
+            "decision": item.decision,
+            "preventedAlert": item.prevented_alert,
+            "reason": reason_trimmed,
+        })
+        .to_string();
+
+        for (idx, step) in base.iter_mut().enumerate() {
+            step.created_at = Some(item.created_at.clone());
+            step.duration_ms = Some(0);
+            if idx == 0 {
+                let p = serde_json::json!({
+                    "eventType": item.event_type,
+                    "actionId": item.action_id,
+                    "assetSlug": target,
+                })
+                .to_string();
+                step.evidence = extract_evidence_kvs_from_json(&p);
+                step.payload_json = Some(p);
+            } else if idx == 2 {
+                if !parsed_reason_kvs.is_empty() {
+                    step.evidence = parsed_reason_kvs.clone();
+                    step.payload_json = Some(reason_trimmed.to_string());
+                } else {
+                    step.evidence = extract_evidence_kvs_from_json(&step_payload);
+                    step.payload_json = Some(step_payload.clone());
+                }
+            } else {
+                step.payload_json = Some(step_payload.clone());
+            }
+        }
+        base
+    }
 }
 
 #[cfg(test)]

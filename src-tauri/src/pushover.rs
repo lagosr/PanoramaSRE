@@ -1069,6 +1069,8 @@ fn is_smoke_run_recent(timestamp_str: &str, now_utc: chrono::DateTime<chrono::Ut
 struct OttoAutoOwnershipContext {
     kill_switch_active: bool,
     circuit_breaker_tripped: bool,
+    circuit_breaker_state: String,
+    consecutive_failures: i64,
     policies: Vec<crate::otto_db::OttoPolicyRow>,
     guardrails: crate::otto_db::OttoWorkstationGuardrails,
     hourly_l2: i64,
@@ -1079,10 +1081,12 @@ impl OttoAutoOwnershipContext {
     fn load(db: &SreDatabase) -> Self {
         let state = db.get_otto_state().ok();
         let kill_switch_active = state.as_ref().map(|s| s.kill_switch_active).unwrap_or(false);
-        let circuit_breaker_tripped = state
+        let circuit_breaker_state = state
             .as_ref()
-            .map(|s| s.circuit_breaker_state == "TRIPPED")
-            .unwrap_or(false);
+            .map(|s| s.circuit_breaker_state.clone())
+            .unwrap_or_else(|| "CLOSED".to_string());
+        let circuit_breaker_tripped = circuit_breaker_state == "TRIPPED";
+        let consecutive_failures = state.as_ref().map(|s| s.consecutive_failures).unwrap_or(0);
         let policies = db.list_otto_policies().unwrap_or_default();
         let guardrails = db.get_otto_workstation_guardrails();
         let hourly_l2 = db.count_recent_l2_executions(3600).unwrap_or(0);
@@ -1090,6 +1094,8 @@ impl OttoAutoOwnershipContext {
         Self {
             kill_switch_active,
             circuit_breaker_tripped,
+            circuit_breaker_state,
+            consecutive_failures,
             policies,
             guardrails,
             hourly_l2,
@@ -1159,32 +1165,227 @@ impl OttoAutoOwnershipContext {
         }
         true
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_suppression_evidence(
+        &self,
+        db: &SreDatabase,
+        action_id: &str,
+        exec_slug: &str,
+        alert_key: &str,
+        fingerprint: &str,
+        uses_maintenance_window: bool,
+        signal_summary: String,
+        signal_payload: serde_json::Value,
+    ) -> OttoSuppressionEvidence {
+        use chrono::Timelike;
+        let policy = self.policies.iter().find(|p| p.action_id == action_id);
+        let policy_mode = policy
+            .map(|p| p.mode.clone())
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        let cooldown_secs = policy.map(|p| p.cooldown_secs).unwrap_or(3600);
+        let last_executed_at = db
+            .last_executed_action_at(action_id, exec_slug)
+            .ok()
+            .flatten();
+        let cooldown_active = crate::otto_soak::is_cooldown_active(
+            last_executed_at.as_deref(),
+            cooldown_secs,
+            chrono::Utc::now(),
+        );
+        let maintenance_window =
+            crate::otto_upgrade::format_wsh_maintenance_window(&self.guardrails);
+        let in_maintenance_window = crate::otto_upgrade::is_within_wsh_maintenance_window(
+            &self.guardrails,
+            chrono::Local::now().hour() as u8,
+        );
+        OttoSuppressionEvidence {
+            action_id: action_id.to_string(),
+            target_slug: exec_slug.to_string(),
+            alert_key: alert_key.to_string(),
+            fingerprint: fingerprint.to_string(),
+            policy_mode,
+            kill_switch_active: self.kill_switch_active,
+            circuit_breaker_state: self.circuit_breaker_state.clone(),
+            consecutive_failures: self.consecutive_failures,
+            cooldown_secs,
+            last_executed_at,
+            cooldown_active,
+            hourly_l2_count: self.hourly_l2,
+            hourly_l2_cap: 3,
+            maintenance_window,
+            in_maintenance_window,
+            uses_maintenance_window,
+            signal_summary,
+            signal_payload,
+        }
+    }
+}
+
+struct OttoSuppressionEvidence {
+    action_id: String,
+    target_slug: String,
+    alert_key: String,
+    fingerprint: String,
+    policy_mode: String,
+    kill_switch_active: bool,
+    circuit_breaker_state: String,
+    consecutive_failures: i64,
+    cooldown_secs: i64,
+    last_executed_at: Option<String>,
+    cooldown_active: bool,
+    hourly_l2_count: i64,
+    hourly_l2_cap: i64,
+    maintenance_window: String,
+    in_maintenance_window: bool,
+    uses_maintenance_window: bool,
+    signal_summary: String,
+    signal_payload: serde_json::Value,
 }
 
 fn record_otto_owned_suppression(
     db: &SreDatabase,
-    key: &str,
-    fp: &str,
-    action_id: &str,
+    ev: &OttoSuppressionEvidence,
     detail: &str,
     now_iso: &str,
 ) {
-    let dedup_key = format!("otto_suppressed:{}", key);
+    let dedup_key = format!("otto_suppressed:{}", ev.alert_key);
     let already_logged = db
         .get_pushover_alert_state(&dedup_key)
         .ok()
         .flatten()
-        .map(|r| r.is_failing && r.fingerprint == fp)
+        .map(|r| r.is_failing && r.fingerprint == ev.fingerprint)
         .unwrap_or(false);
     if !already_logged {
-        let _ = db.upsert_pushover_alert_state(&dedup_key, fp, true, 1, Some(now_iso));
+        let _ = db.upsert_pushover_alert_state(
+            &dedup_key,
+            &ev.fingerprint,
+            true,
+            1,
+            Some(now_iso),
+        );
+        let domain = if ev.action_id.starts_with("upgrade_") || ev.action_id.starts_with("wsh_") {
+            "UPGRADE"
+        } else {
+            "HEAL"
+        };
+        let trace_id = db
+            .create_otto_trace_run("TRIAGE", domain, Some(&ev.target_slug), None, None)
+            .ok();
+        if let Some(ref tid) = trace_id {
+            let step0 = ev.signal_payload.to_string();
+            let step1 = serde_json::json!({
+                "actionId": ev.action_id,
+                "policyMode": ev.policy_mode,
+                "killSwitchActive": ev.kill_switch_active,
+                "circuitBreakerState": ev.circuit_breaker_state,
+                "consecutiveFailures": ev.consecutive_failures,
+                "cooldownActive": ev.cooldown_active,
+                "cooldownSecs": ev.cooldown_secs,
+                "lastExecutedAt": ev.last_executed_at,
+                "hourlyL2Count": ev.hourly_l2_count,
+                "hourlyL2Cap": ev.hourly_l2_cap,
+            })
+            .to_string();
+            let step2 = if ev.uses_maintenance_window {
+                serde_json::json!({
+                    "maintenanceWindow": ev.maintenance_window,
+                    "inMaintenanceWindow": ev.in_maintenance_window,
+                    "reason": if ev.in_maintenance_window {
+                        "inside_maintenance_window"
+                    } else {
+                        "deferred_until_maintenance_window"
+                    },
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "executionTrigger": "next_steady_state_sweep",
+                    "cooldownActive": ev.cooldown_active,
+                    "hourlyL2Count": ev.hourly_l2_count,
+                    "hourlyL2Cap": ev.hourly_l2_cap,
+                })
+                .to_string()
+            };
+            let step3 = serde_json::json!({
+                "decision": "SUPPRESSED_OTTO_OWNED",
+                "alertKey": ev.alert_key,
+                "pushoverAlertStateUntouched": true,
+                "escalationFallback": "Alerts immediately if policy != L2_AUTO, Kill-Switch engages, Circuit Breaker trips, or cooldown/failure triggers",
+                "reason": detail,
+            })
+            .to_string();
+
+            let _ = db.append_otto_trace_step(
+                tid,
+                0,
+                "SENSE",
+                &ev.signal_summary,
+                "OK",
+                0,
+                None,
+                Some(&step0),
+            );
+            let _ = db.append_otto_trace_step(
+                tid,
+                1,
+                "POLICY_CHECK",
+                &format!(
+                    "Policy Kernel Ownership Check ({} = {})",
+                    ev.action_id, ev.policy_mode
+                ),
+                "OK",
+                0,
+                None,
+                Some(&step1),
+            );
+            let gate_title = if ev.uses_maintenance_window && !ev.in_maintenance_window {
+                format!("Deferred Until {} WSH Maintenance Window", ev.maintenance_window)
+            } else if ev.uses_maintenance_window {
+                "Inside WSH Maintenance Window (Queued Next Sweep)".to_string()
+            } else {
+                "Eligible for Immediate Steady-State Remediation".to_string()
+            };
+            let _ = db.append_otto_trace_step(
+                tid,
+                2,
+                "STAGE0_GATE",
+                &gate_title,
+                "OK",
+                0,
+                None,
+                Some(&step2),
+            );
+            let _ = db.append_otto_trace_step(
+                tid,
+                3,
+                "VERDICT",
+                "Decision: SUPPRESSED_OTTO_OWNED (Pushover Suppressed)",
+                "OK",
+                0,
+                None,
+                Some(&step3),
+            );
+            let _ = db.complete_otto_trace_run(
+                tid,
+                "COMPLETED",
+                None,
+                None,
+                0,
+                0,
+                0,
+                0,
+                detail,
+                None,
+            );
+        }
         let _ = db.append_otto_audit(
             "PRE_ELEVATION_TRIAGE",
-            Some(action_id),
-            Some(key),
+            Some(&ev.action_id),
+            Some(&ev.alert_key),
             "SUPPRESSED_OTTO_OWNED",
             detail,
-            None,
+            trace_id.as_deref(),
         );
     }
 }
@@ -1292,11 +1493,25 @@ pub fn plan_pushover_batches_from_sync(
                             "restart_container"
                         };
                         if otto_ctx.can_auto_handle(db, action_id, &app.slug, now_utc, true, true) {
-                            record_otto_owned_suppression(
+                            let ev = otto_ctx.build_suppression_evidence(
                                 db,
+                                action_id,
+                                &app.slug,
                                 &key,
                                 fp_val,
-                                action_id,
+                                false,
+                                format!("Detected single-app health fault on '{}' ({})", app.display_name, app.status),
+                                serde_json::json!({
+                                    "alertKey": key,
+                                    "appSlug": app.slug,
+                                    "status": app.status,
+                                    "detail": app.detail,
+                                    "simultaneousFailures": simultaneous_failures,
+                                }),
+                            );
+                            record_otto_owned_suppression(
+                                db,
+                                &ev,
                                 &format!(
                                     "Otto owns single-container L2 remediation ({}) for '{}' — Pushover alert suppressed unless cooldown/cascade triggers.",
                                     action_id, app.display_name
@@ -1503,11 +1718,24 @@ pub fn plan_pushover_batches_from_sync(
                     ))
                     || wsh_l3_open);
             if dietpi_suppressed {
-                record_otto_owned_suppression(
+                let ev = otto_ctx.build_suppression_evidence(
                     db,
+                    "wsh_apt_dist_upgrade",
+                    "wsh",
                     "update:dietpi",
                     dp_avail,
-                    "wsh_apt_dist_upgrade",
+                    true,
+                    format!("Detected DietPi OS update ({} -> {})", wsh.dietpi_version.trim(), dp_avail),
+                    serde_json::json!({
+                        "alertKey": "update:dietpi",
+                        "runningVersion": wsh.dietpi_version.trim(),
+                        "latestVersion": dp_avail,
+                        "openL3Proposal": wsh_l3_open,
+                    }),
+                );
+                record_otto_owned_suppression(
+                    db,
+                    &ev,
                     &format!(
                         "Otto owns DietPi OS update ({} -> {}) — suppressed duplicate System Updates Pushover.",
                         wsh.dietpi_version.trim(),
@@ -1532,15 +1760,16 @@ pub fn plan_pushover_batches_from_sync(
             }
 
             let (apt_count, apt_pkgs, apt_hash) = summarize_apt_upgradable(&wsh.apt_upgradable_raw);
+            let mut high_risk_apt: Vec<String> = Vec::new();
             let apt_l2_eligible = if apt_count > 0 {
                 let parsed_items = crate::otto_upgrade::parse_apt_upgradable_lines(
                     &wsh.apt_upgradable_raw,
                     &now_iso,
                 );
-                let high_risk = crate::otto_upgrade::extract_high_risk_apt_packages(&parsed_items);
+                high_risk_apt = crate::otto_upgrade::extract_high_risk_apt_packages(&parsed_items);
                 let params_val = serde_json::json!({
                     "aptCount": parsed_items.len(),
-                    "highRiskPackages": high_risk,
+                    "highRiskPackages": high_risk_apt,
                     "rebootRequired": wsh.reboot_required,
                     "packages": parsed_items.iter().take(40).map(|i| i.package_name.as_str()).collect::<Vec<_>>(),
                 });
@@ -1564,11 +1793,26 @@ pub fn plan_pushover_batches_from_sync(
                     ))
                     || wsh_l3_open);
             if apt_suppressed {
-                record_otto_owned_suppression(
+                let ev = otto_ctx.build_suppression_evidence(
                     db,
+                    "wsh_apt_dist_upgrade",
+                    "wsh",
                     "update:apt",
                     &apt_hash,
-                    "wsh_apt_dist_upgrade",
+                    true,
+                    format!("Detected {} upgradable Debian APT package(s) on WSH", apt_count),
+                    serde_json::json!({
+                        "alertKey": "update:apt",
+                        "aptCount": apt_count,
+                        "highRiskPackages": high_risk_apt,
+                        "rebootRequired": wsh.reboot_required,
+                        "l2Eligible": apt_l2_eligible,
+                        "openL3Proposal": wsh_l3_open,
+                    }),
+                );
+                record_otto_owned_suppression(
+                    db,
+                    &ev,
                     &format!(
                         "Otto owns WSH APT update ({} pkg(s)) — suppressed duplicate System Updates Pushover.",
                         apt_count
@@ -1611,11 +1855,23 @@ pub fn plan_pushover_batches_from_sync(
                     || (prefs.categories.otto_l3_approvals
                         && otto_ctx.has_open_l3_approval("wsh_reboot_host", "wsh")));
             if let Some(r_fp) = reboot_fp.as_ref().filter(|_| reboot_suppressed) {
-                record_otto_owned_suppression(
+                let ev = otto_ctx.build_suppression_evidence(
                     db,
+                    "wsh_reboot_host",
+                    "wsh",
                     "wsh:reboot_required",
                     r_fp,
-                    "wsh_reboot_host",
+                    true,
+                    format!("Detected /var/run/reboot-required on WSH (kernel {})", wsh.kernel.trim()),
+                    serde_json::json!({
+                        "alertKey": "wsh:reboot_required",
+                        "kernel": wsh.kernel.trim(),
+                        "rebootRequired": true,
+                    }),
+                );
+                record_otto_owned_suppression(
+                    db,
+                    &ev,
                     "Otto owns WSH graceful reboot (L2_AUTO or open L3 approval) — suppressed System Updates Pushover.",
                     &now_iso,
                 );
@@ -1653,14 +1909,28 @@ pub fn plan_pushover_batches_from_sync(
                 ) || (prefs.categories.otto_l3_approvals
                     && otto_ctx.has_open_l3_approval("upgrade_cloudflared_tunnel", "wsh")));
             if let Some(fp_val) = cf_fp.filter(|_| cf_suppressed) {
-                record_otto_owned_suppression(
+                let running_v = cf.running_version.as_deref().unwrap_or("current");
+                let ev = otto_ctx.build_suppression_evidence(
                     db,
+                    "upgrade_cloudflared_tunnel",
+                    "wsh",
                     "update:cloudflared",
                     fp_val,
-                    "upgrade_cloudflared_tunnel",
+                    true,
+                    format!("Detected upstream Cloudflare Tunnel release (v{} -> v{})", running_v, fp_val),
+                    serde_json::json!({
+                        "alertKey": "update:cloudflared",
+                        "runningVersion": running_v,
+                        "latestVersion": fp_val,
+                        "releaseUrl": cf.release_url,
+                    }),
+                );
+                record_otto_owned_suppression(
+                    db,
+                    &ev,
                     &format!(
                         "Otto owns cloudflared tunnel upgrade (v{} -> v{}) — Pushover alert suppressed.",
-                        cf.running_version.as_deref().unwrap_or("current"),
+                        running_v,
                         fp_val
                     ),
                     &now_iso,
@@ -1708,11 +1978,25 @@ pub fn plan_pushover_batches_from_sync(
                     if is_routine_expiring
                         && otto_ctx.can_auto_handle(db, "renew_ssl_cert", "pki", now_utc, true, true)
                     {
-                        record_otto_owned_suppression(
+                        let ev = otto_ctx.build_suppression_evidence(
                             db,
+                            "renew_ssl_cert",
+                            "pki",
                             &key,
                             fp_val,
-                            "renew_ssl_cert",
+                            false,
+                            format!("Detected non-critical TLS expiry on '{}' ({}d remaining)", d.domain, d.days_remaining),
+                            serde_json::json!({
+                                "alertKey": key,
+                                "domain": d.domain,
+                                "daysRemaining": d.days_remaining,
+                                "status": d.status,
+                                "driftStatus": d.drift_status,
+                            }),
+                        );
+                        record_otto_owned_suppression(
+                            db,
+                            &ev,
                             &format!(
                                 "Otto owns non-critical TLS renewal for '{}' ({}d remaining) — Pushover alert suppressed.",
                                 d.domain, d.days_remaining
@@ -1796,11 +2080,25 @@ pub fn plan_pushover_batches_from_sync(
             let backup_suppressed = fp.is_some()
                 && otto_ctx.can_auto_handle(db, "run_gfs_backup", "backup:gfs", now_utc, true, true);
             if let Some(fp_val) = fp.filter(|_| backup_suppressed) {
-                record_otto_owned_suppression(
+                let ev = otto_ctx.build_suppression_evidence(
                     db,
+                    "run_gfs_backup",
+                    "backup:gfs",
                     "backup:gfs",
                     fp_val,
-                    "run_gfs_backup",
+                    false,
+                    format!("Detected GFS backup anomaly ({})", fp_val),
+                    serde_json::json!({
+                        "alertKey": "backup:gfs",
+                        "incidentKey": fp_val,
+                        "lastRunStatus": bk.last_run_status,
+                        "failedRuns7d": bk.failed_runs_7d,
+                        "failedApps": bk.failed_apps,
+                    }),
+                );
+                record_otto_owned_suppression(
+                    db,
+                    &ev,
                     "Otto owns GFS database backup auto-retry (run_gfs_backup L2_AUTO) — Pushover alert suppressed unless cooldown/failure escalates.",
                     &now_iso,
                 );

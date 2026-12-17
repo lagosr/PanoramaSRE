@@ -1,36 +1,48 @@
 import React, { useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
+import { SegmentedControl, StatusBadge, ToggleSwitch } from '@lagosr/panorama-ui-kit';
 import {
   Activity,
   BrainCircuit,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Copy,
   Eye,
+  FileCode2,
   Filter,
+  Layers,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Wrench,
+  X,
 } from 'lucide-react';
 import { CustomSelect } from '../ui/CustomSelect';
 import { OttoMarkdownRenderer } from './OttoMarkdownRenderer';
+import { evidenceToneClass, parseTraceStepEvidence } from './OttoTraceInspectorDrawer';
 import { formatLocalDateTime, formatRelativeTime } from '../../lib/formatters';
 import type {
   OttoAutonomousActionItem,
   OttoAutonomousOverviewDto,
   OttoAutonomousReasoningStep,
   OttoContextSeed,
+  OttoReasoningEvidenceKv,
   OttoTraceDetailDto,
 } from '../../lib/types';
+
+export type ReasoningVerbosity = 'compact' | 'detailed' | 'verbose';
 
 interface OttoSelfHealsPanelProps {
   overview: OttoAutonomousOverviewDto | null;
   isLoading?: boolean;
   initialExpandedIds?: string[];
+  initialVerbosity?: ReasoningVerbosity;
+  initialDeepDiveItemId?: string | null;
   onRefresh: () => Promise<void>;
   onInspectTrace: (traceRunId: string) => void;
   onAskOtto?: (seed: OttoContextSeed) => void;
@@ -43,6 +55,7 @@ const PRE_ELEVATION_FLOW_IDS = new Set([
   'triage_backup_grace',
   'triage_collector_retry',
   'triage_smoke_recheck',
+  'triage_otto_owned',
 ]);
 
 const CATEGORY_OPTIONS = [
@@ -148,7 +161,7 @@ function decisionBadgeVariant(
   if (item.decision === 'FAILED' || item.decision === 'ROLLED_BACK') {
     return 'danger';
   }
-  if (item.decision === 'EXPIRED_REVERTED') {
+  if (item.decision === 'EXPIRED_REVERTED' || item.decision === 'DEFERRED') {
     return 'info';
   }
   return 'neutral';
@@ -158,12 +171,16 @@ function decisionBadgeLabel(item: OttoAutonomousActionItem): string {
   switch (item.decision) {
     case 'SUPPRESSED_BENIGN':
       return 'Prevented Alert';
+    case 'SUPPRESSED_OTTO_OWNED':
+      return 'Otto-Owned (Suppressed)';
     case 'RECOVERED_ON_RETRY':
       return 'Recovered on Retry';
     case 'PROMOTED_CONFIRMED':
       return 'Confirmed Escalation';
     case 'EXECUTED_L2':
       return 'L2 Auto Executed';
+    case 'DEFERRED':
+      return 'Deferred to Window';
     case 'HEALTHY_VERIFIED':
       return 'Soak Verified';
     case 'EXPIRED_REVERTED':
@@ -274,9 +291,19 @@ export function buildAutonomousReasoningModel(
             summarizePayloadText(s.structuredPayloadJson) ||
             s.title,
           status: s.status,
+          durationMs: s.durationMs,
+          evidence: parseTraceStepEvidence(s.structuredPayloadJson),
+          payloadJson: s.structuredPayloadJson ?? null,
+          createdAt: s.createdAt,
         }))
       : item.reasoningSteps && item.reasoningSteps.length > 0
-      ? item.reasoningSteps
+      ? item.reasoningSteps.map((s) => ({
+          ...s,
+          evidence:
+            s.evidence && s.evidence.length > 0
+              ? s.evidence
+              : parseTraceStepEvidence(s.payloadJson),
+        }))
       : buildFallbackReasoningSteps(item, formatted.summary);
 
   const hasLlmThinking =
@@ -326,10 +353,37 @@ function stepStatusVariant(status: string): 'success' | 'danger' | 'warning' | '
   return 'neutral';
 }
 
+function formatJsonPretty(raw?: string | null): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return trimmed;
+  }
+}
+
+function aggregateStepEvidence(steps: OttoAutonomousReasoningStep[]): OttoReasoningEvidenceKv[] {
+  const seen = new Set<string>();
+  const out: OttoReasoningEvidenceKv[] = [];
+  for (const step of steps) {
+    for (const kv of step.evidence ?? []) {
+      const key = `${kv.label}:${kv.value}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(kv);
+      }
+    }
+  }
+  return out;
+}
+
 export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
   overview,
   isLoading = false,
   initialExpandedIds = [],
+  initialVerbosity = 'detailed',
+  initialDeepDiveItemId = null,
   onRefresh,
   onInspectTrace,
   onAskOtto,
@@ -337,6 +391,7 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [onlyPrevented, setOnlyPrevented] = useState<boolean>(false);
+  const [verbosity, setVerbosity] = useState<ReasoningVerbosity>(initialVerbosity);
   const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     for (const id of initialExpandedIds) {
@@ -344,6 +399,9 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
     }
     return initial;
   });
+  const [expandedStepKeys, setExpandedStepKeys] = useState<Record<string, boolean>>({});
+  const [deepDiveItemId, setDeepDiveItemId] = useState<string | null>(initialDeepDiveItemId);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [traceDetailsById, setTraceDetailsById] = useState<Record<string, OttoTraceDetailDto | null>>({});
   const [loadingTraceIds, setLoadingTraceIds] = useState<Record<string, boolean>>({});
 
@@ -394,6 +452,32 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
       ensureTraceLoaded(item.traceRunId);
     }
   };
+
+  const toggleStepDrillDown = (stepKey: string) => {
+    setExpandedStepKeys((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }));
+  };
+
+  const openDeepDive = (item: OttoAutonomousActionItem) => {
+    setDeepDiveItemId(item.id);
+    if (item.traceRunId) {
+      ensureTraceLoaded(item.traceRunId);
+    }
+  };
+
+  const copyPayloadText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId((curr) => (curr === key ? null : curr)), 2000);
+    } catch {
+      // ignore clipboard errors in non-browser test envs
+    }
+  };
+
+  const deepDiveItem = useMemo(
+    () => (deepDiveItemId ? (overview?.items ?? []).find((i) => i.id === deepDiveItemId) ?? null : null),
+    [deepDiveItemId, overview?.items]
+  );
 
   const areAllFilteredExpanded =
     filteredItems.length > 0 && filteredItems.every((item) => Boolean(expandedDetailIds[item.id]));
@@ -558,6 +642,22 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <div data-testid="reasoning-verbosity-control" className="flex items-center gap-1.5">
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                Verbosity:
+              </span>
+              <SegmentedControl<ReasoningVerbosity>
+                activeVariant="brand"
+                size="sm"
+                value={verbosity}
+                onChange={setVerbosity}
+                options={[
+                  { value: 'compact', label: 'Compact' },
+                  { value: 'detailed', label: 'Detailed' },
+                  { value: 'verbose', label: 'Verbose' },
+                ]}
+              />
+            </div>
             {filteredItems.length > 0 && (
               <button
                 type="button"
@@ -658,7 +758,7 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                           <BrainCircuit className="w-3.5 h-3.5" />
                           <span>Reasoning</span>
                         </button>
-                        {item.traceRunId && (
+                        {item.traceRunId ? (
                           <button
                             type="button"
                             onClick={() => onInspectTrace(item.traceRunId!)}
@@ -666,6 +766,16 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                           >
                             <Eye className="w-3.5 h-3.5" />
                             <span>Inspect Trace</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`selfheal-deepdive-${item.id}`}
+                            onClick={() => openDeepDive(item)}
+                            className="btn-secondary text-xs px-2.5 py-1.5 min-h-[36px] flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            <span>Deep Dive</span>
                           </button>
                         )}
                         {onAskOtto && (
@@ -723,12 +833,22 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                             variant={reasoning.modeBadgeVariant}
                           />
                         </div>
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                          {loadedTrace?.run?.modelUsed
-                            ? `${loadedTrace.run.modelUsed} · ${loadedTrace.run.durationMs}ms`
-                            : item.traceRunId
-                            ? `Trace ${item.traceRunId}`
-                            : `Audit ${item.id}`}
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>
+                            {loadedTrace?.run?.modelUsed
+                              ? `${loadedTrace.run.modelUsed} · ${loadedTrace.run.durationMs}ms`
+                              : item.traceRunId
+                              ? `Trace ${item.traceRunId}`
+                              : `Audit ${item.id}`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openDeepDive(item)}
+                            className="btn-ghost text-[11px] px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                          >
+                            <Layers className="w-3 h-3" />
+                            <span>Forensic Drawer</span>
+                          </button>
                         </div>
                       </div>
 
@@ -738,7 +858,7 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                         </div>
                       )}
 
-                      {reasoning.thinkingSummaryMd && (
+                      {reasoning.thinkingSummaryMd && verbosity !== 'compact' && (
                         <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
                           <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-accent-text)]">
                             Deep-Thinking Summary
@@ -751,38 +871,138 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                       )}
 
                       <div className="space-y-2">
-                        {reasoning.steps.map((step, idx) => (
-                          <div
-                            key={`${item.id}-step-${idx}`}
-                            className="flex items-start gap-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5"
-                          >
-                            <span className="w-5 h-5 rounded-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-mono font-bold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
-                              {idx + 1}
-                            </span>
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300">
-                                    {step.stepType}
-                                  </span>
-                                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                                    {step.title}
-                                  </span>
+                        {reasoning.steps.map((step, idx) => {
+                          const stepKey = `${item.id}-step-${idx}`;
+                          const isStepOpen = verbosity === 'verbose' || Boolean(expandedStepKeys[stepKey]);
+                          const stepEvidence = step.evidence ?? [];
+                          const prettyPayload = formatJsonPretty(step.payloadJson);
+                          const hasDrilldown = stepEvidence.length > 0 || Boolean(prettyPayload);
+
+                          return (
+                            <div
+                              key={stepKey}
+                              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 overflow-hidden"
+                            >
+                              <button
+                                type="button"
+                                data-testid={`reasoning-step-${item.id}-${idx}`}
+                                aria-expanded={isStepOpen}
+                                onClick={() => hasDrilldown && toggleStepDrillDown(stepKey)}
+                                className={`w-full text-left flex items-start gap-2.5 p-2.5 transition-colors ${
+                                  hasDrilldown
+                                    ? 'hover:bg-slate-100/80 dark:hover:bg-slate-900/80 cursor-pointer'
+                                    : 'cursor-default'
+                                }`}
+                              >
+                                <span className="w-5 h-5 rounded-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-mono font-bold text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                                  {idx + 1}
+                                </span>
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300">
+                                        {step.stepType}
+                                      </span>
+                                      <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                        {step.title}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                                      {typeof step.durationMs === 'number' && (
+                                        <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                          {step.durationMs}ms
+                                        </span>
+                                      )}
+                                      <StatusBadge
+                                        label={step.status}
+                                        variant={stepStatusVariant(step.status)}
+                                      />
+                                      {hasDrilldown && (
+                                        isStepOpen ? (
+                                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                                        ) : (
+                                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                                        )
+                                      )}
+                                    </div>
+                                  </div>
+                                  <p
+                                    className={`text-xs text-slate-600 dark:text-slate-300 break-words ${
+                                      verbosity === 'compact' ? 'line-clamp-1' : ''
+                                    }`}
+                                  >
+                                    {step.detail}
+                                  </p>
+                                  {verbosity !== 'compact' && stepEvidence.length > 0 && (
+                                    <div
+                                      data-testid={`step-evidence-${item.id}-${idx}`}
+                                      className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                                    >
+                                      {stepEvidence.map((kv, kvIdx) => (
+                                        <span
+                                          key={`${stepKey}-kv-${kvIdx}`}
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono tabular-nums ${evidenceToneClass(kv.tone)}`}
+                                        >
+                                          <span className="opacity-75">{kv.label}:</span>
+                                          <span className="font-semibold">{kv.value}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
-                                <StatusBadge
-                                  label={step.status}
-                                  variant={stepStatusVariant(step.status)}
-                                />
-                              </div>
-                              <p className="text-xs text-slate-600 dark:text-slate-300 break-words">
-                                {step.detail}
-                              </p>
+                              </button>
+
+                              {isStepOpen && hasDrilldown && (
+                                <div className="px-3 pb-3 pt-2 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                                  {stepEvidence.length > 0 && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 text-[11px] font-mono tabular-nums">
+                                      {stepEvidence.map((kv, kvIdx) => (
+                                        <div
+                                          key={`${stepKey}-tbl-${kvIdx}`}
+                                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
+                                        >
+                                          <span className="text-slate-500 dark:text-slate-400 truncate">
+                                            {kv.label}
+                                          </span>
+                                          <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                            {kv.value}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {prettyPayload && (
+                                    <div className="space-y-1">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                          Step Telemetry Payload (JSON)
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => void copyPayloadText(stepKey, prettyPayload)}
+                                          className="btn-ghost text-[11px] px-2 py-0.5 inline-flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                                        >
+                                          {copiedId === stepKey ? (
+                                            <Check className="w-3 h-3 text-emerald-500" />
+                                          ) : (
+                                            <Copy className="w-3 h-3" />
+                                          )}
+                                          <span>{copiedId === stepKey ? 'Copied' : 'Copy JSON'}</span>
+                                        </button>
+                                      </div>
+                                      <pre className="p-3 rounded-lg bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap">
+                                        {prettyPayload}
+                                      </pre>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
 
-                      {reasoning.rawDetails && (
+                      {reasoning.rawDetails && verbosity !== 'compact' && (
                         <div className="space-y-1">
                           <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
                             Raw Execution / Telemetry Output
@@ -800,6 +1020,253 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Solid M3 Forensic Deep-Dive Slide-Over Drawer */}
+      {deepDiveItem && (() => {
+        const ddFormatted = formatAutonomousReason(deepDiveItem.reason);
+        const ddTrace = deepDiveItem.traceRunId ? traceDetailsById[deepDiveItem.traceRunId] : undefined;
+        const ddModel = buildAutonomousReasoningModel(deepDiveItem, ddTrace);
+        const ddEvidence = aggregateStepEvidence(ddModel.steps);
+        const ddBundleJson = JSON.stringify(
+          {
+            auditItem: deepDiveItem,
+            reasoningMode: ddModel.modeLabel,
+            traceRun: ddTrace?.run ?? null,
+            steps: ddModel.steps,
+          },
+          null,
+          2
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-[85] bg-slate-900/80 backdrop-blur-sm flex justify-end"
+            onClick={() => setDeepDiveItemId(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Otto Forensic Reasoning Inspector"
+            data-testid="otto-reasoning-deepdive-drawer"
+          >
+            <div
+              className="w-full max-w-3xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <BrainCircuit className="w-5 h-5 text-[var(--color-accent-text)] shrink-0" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {deepDiveItem.title}
+                    </h2>
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                      {deepDiveItem.traceRunId
+                        ? `Trace ${deepDiveItem.traceRunId} · Audit ${deepDiveItem.id}`
+                        : `Audit ${deepDiveItem.id}`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void copyPayloadText('deepdive-json', ddBundleJson)}
+                    className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  >
+                    {copiedId === 'deepdive-json' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : (
+                      <FileCode2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedId === 'deepdive-json' ? 'Copied JSON' : 'Copy Forensic JSON'}</span>
+                  </button>
+                  {onAskOtto && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeepDiveItemId(null);
+                        onAskOtto({
+                          kind: 'general',
+                          originView: 'agent',
+                          entityId: deepDiveItem.id,
+                          title: deepDiveItem.title,
+                          severity:
+                            deepDiveItem.decision === 'PROMOTED_CONFIRMED'
+                              ? 'HIGH'
+                              : deepDiveItem.decision === 'FAILED'
+                              ? 'MEDIUM'
+                              : 'LOW',
+                          summary: ddFormatted.summary,
+                          metadata: {
+                            category: deepDiveItem.category,
+                            eventType: deepDiveItem.eventType,
+                            actionId: deepDiveItem.actionId ?? null,
+                            assetSlug: deepDiveItem.assetSlug ?? null,
+                            decision: deepDiveItem.decision,
+                            evidence: ddEvidence,
+                          },
+                          starterPrompts: [
+                            `Explain Otto's reasoning for '${deepDiveItem.title}' (${deepDiveItem.decision}) and whether any policy threshold should change.`,
+                          ],
+                        });
+                      }}
+                      className="btn-tonal text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Ask Otto</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDeepDiveItemId(null)}
+                    aria-label="Close Forensic Reasoning Drawer"
+                    className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                      Decision
+                    </div>
+                    <div className="mt-1">
+                      <StatusBadge
+                        label={decisionBadgeLabel(deepDiveItem)}
+                        variant={decisionBadgeVariant(deepDiveItem)}
+                      />
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                      Evaluation Mode
+                    </div>
+                    <div className="mt-1 text-xs font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {ddModel.modeLabel}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                      Action / Target
+                    </div>
+                    <div className="mt-1 text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {deepDiveItem.actionId || deepDiveItem.eventType} · {deepDiveItem.assetSlug || 'system'}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    <div className="text-[10px] font-mono uppercase text-slate-500 dark:text-slate-400">
+                      Timestamp
+                    </div>
+                    <div className="mt-1 text-xs font-mono text-slate-900 dark:text-slate-100 flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="truncate">{formatLocalDateTime(deepDiveItem.createdAt)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {ddEvidence.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                      Evaluated Evidence Matrix ({ddEvidence.length} signals)
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 tabular-nums">
+                      {ddEvidence.map((kv, kvIdx) => (
+                        <div
+                          key={`dd-ev-${kvIdx}`}
+                          className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs font-mono"
+                        >
+                          <span className="text-slate-500 dark:text-slate-400 truncate">{kv.label}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[11px] font-semibold truncate ${evidenceToneClass(kv.tone)}`}
+                          >
+                            {kv.value}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {ddModel.thinkingSummaryMd && (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-1.5">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-accent-text)]">
+                      Native Gemini Deep-Thinking Rundown
+                    </div>
+                    <OttoMarkdownRenderer markdown={ddModel.thinkingSummaryMd} variant="thinking" />
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                      Step-by-Step Forensic Chain ({ddModel.steps.length} steps)
+                    </h3>
+                    <SegmentedControl<ReasoningVerbosity>
+                      activeVariant="brand"
+                      size="sm"
+                      value={verbosity}
+                      onChange={setVerbosity}
+                      options={[
+                        { value: 'compact', label: 'Compact' },
+                        { value: 'detailed', label: 'Detailed' },
+                        { value: 'verbose', label: 'Verbose' },
+                      ]}
+                    />
+                  </div>
+
+                  {ddModel.steps.map((step, idx) => {
+                    const pretty = formatJsonPretty(step.payloadJson);
+                    return (
+                      <div
+                        key={`dd-step-${idx}`}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-6 h-6 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono font-bold flex items-center justify-center tabular-nums text-slate-700 dark:text-slate-300 shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px] font-mono font-semibold text-slate-600 dark:text-slate-300">
+                              {step.stepType}
+                            </span>
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                              {step.title}
+                            </span>
+                          </div>
+                          <StatusBadge label={step.status} variant={stepStatusVariant(step.status)} />
+                        </div>
+                        <p className="text-xs text-slate-700 dark:text-slate-300 break-words">
+                          {step.detail}
+                        </p>
+                        {(step.evidence?.length ?? 0) > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {step.evidence!.map((kv, kvIdx) => (
+                              <span
+                                key={`dd-step-kv-${idx}-${kvIdx}`}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono tabular-nums ${evidenceToneClass(kv.tone)}`}
+                              >
+                                <span className="opacity-75">{kv.label}:</span>
+                                <span className="font-semibold">{kv.value}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {pretty && (
+                          <pre className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto">
+                            {pretty}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

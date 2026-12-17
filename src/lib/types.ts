@@ -2178,11 +2178,21 @@ export interface OttoAutonomousSummary {
   promotedConfirmedCount: number;
 }
 
+export interface OttoReasoningEvidenceKv {
+  label: string;
+  value: string;
+  tone?: 'ok' | 'warn' | 'danger' | 'info' | 'muted' | string | null;
+}
+
 export interface OttoAutonomousReasoningStep {
   stepType: string;
   title: string;
   detail: string;
   status: string;
+  durationMs?: number | null;
+  evidence?: OttoReasoningEvidenceKv[];
+  payloadJson?: string | null;
+  createdAt?: string | null;
 }
 
 export interface OttoAutonomousActionItem {
