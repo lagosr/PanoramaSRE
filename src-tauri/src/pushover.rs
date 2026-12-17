@@ -1066,6 +1066,142 @@ fn is_smoke_run_recent(timestamp_str: &str, now_utc: chrono::DateTime<chrono::Ut
     }
 }
 
+struct OttoAutoOwnershipContext {
+    kill_switch_active: bool,
+    circuit_breaker_tripped: bool,
+    policies: Vec<crate::otto_db::OttoPolicyRow>,
+    guardrails: crate::otto_db::OttoWorkstationGuardrails,
+    hourly_l2: i64,
+    proposals: Vec<crate::otto_db::OttoProposalRow>,
+}
+
+impl OttoAutoOwnershipContext {
+    fn load(db: &SreDatabase) -> Self {
+        let state = db.get_otto_state().ok();
+        let kill_switch_active = state.as_ref().map(|s| s.kill_switch_active).unwrap_or(false);
+        let circuit_breaker_tripped = state
+            .as_ref()
+            .map(|s| s.circuit_breaker_state == "TRIPPED")
+            .unwrap_or(false);
+        let policies = db.list_otto_policies().unwrap_or_default();
+        let guardrails = db.get_otto_workstation_guardrails();
+        let hourly_l2 = db.count_recent_l2_executions(3600).unwrap_or(0);
+        let proposals = db.list_otto_proposals(120).unwrap_or_default();
+        Self {
+            kill_switch_active,
+            circuit_breaker_tripped,
+            policies,
+            guardrails,
+            hourly_l2,
+            proposals,
+        }
+    }
+
+    fn is_snoozed(&self, action_id: &str, asset_slug: &str, now_iso: &str) -> bool {
+        self.proposals.iter().any(|p| {
+            p.action_id == action_id
+                && p.asset_slug.eq_ignore_ascii_case(asset_slug)
+                && p.status == "SNOOZED"
+                && p.snoozed_until
+                    .as_deref()
+                    .map(|u| u > now_iso)
+                    .unwrap_or(false)
+        })
+    }
+
+    fn has_open_l3_approval(&self, action_id: &str, asset_slug: &str) -> bool {
+        self.proposals.iter().any(|p| {
+            p.action_id == action_id
+                && p.asset_slug.eq_ignore_ascii_case(asset_slug)
+                && p.status == "PENDING_APPROVAL"
+        })
+    }
+
+    fn can_auto_handle(
+        &self,
+        db: &SreDatabase,
+        action_id: &str,
+        asset_slug: &str,
+        now_utc: chrono::DateTime<chrono::Utc>,
+        check_cooldown: bool,
+        check_hourly_cap: bool,
+    ) -> bool {
+        if self.kill_switch_active || self.circuit_breaker_tripped {
+            return false;
+        }
+        let Some(policy) = self.policies.iter().find(|p| p.action_id == action_id) else {
+            return false;
+        };
+        if crate::otto_policy::AutonomyMode::parse(&policy.mode)
+            != Some(crate::otto_policy::AutonomyMode::L2Auto)
+        {
+            return false;
+        }
+        let now_iso = now_utc.to_rfc3339();
+        if self.is_snoozed(action_id, asset_slug, &now_iso) {
+            return false;
+        }
+        if check_hourly_cap && self.hourly_l2 >= 3 {
+            return false;
+        }
+        if check_cooldown {
+            let last_exec = db
+                .last_executed_action_at(action_id, asset_slug)
+                .ok()
+                .flatten();
+            if crate::otto_soak::is_cooldown_active(
+                last_exec.as_deref(),
+                policy.cooldown_secs,
+                now_utc,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn record_otto_owned_suppression(
+    db: &SreDatabase,
+    key: &str,
+    fp: &str,
+    action_id: &str,
+    detail: &str,
+    now_iso: &str,
+) {
+    let dedup_key = format!("otto_suppressed:{}", key);
+    let already_logged = db
+        .get_pushover_alert_state(&dedup_key)
+        .ok()
+        .flatten()
+        .map(|r| r.is_failing && r.fingerprint == fp)
+        .unwrap_or(false);
+    if !already_logged {
+        let _ = db.upsert_pushover_alert_state(&dedup_key, fp, true, 1, Some(now_iso));
+        let _ = db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some(action_id),
+            Some(key),
+            "SUPPRESSED_OTTO_OWNED",
+            detail,
+            None,
+        );
+    }
+}
+
+fn clear_otto_owned_suppression(db: &SreDatabase, key: &str) {
+    let dedup_key = format!("otto_suppressed:{}", key);
+    if db
+        .get_pushover_alert_state(&dedup_key)
+        .ok()
+        .flatten()
+        .map(|r| r.is_failing)
+        .unwrap_or(false)
+    {
+        let _ = db.upsert_pushover_alert_state(&dedup_key, "ok", false, 0, None);
+    }
+}
+
 /// Pure, deterministic state-transition evaluator over SQLite `pushover_alert_state`.
 /// Assumes the caller has already verified `TrustedNetworkVerdict.is_trusted == true`.
 pub fn plan_pushover_batches_from_sync(
@@ -1080,6 +1216,7 @@ pub fn plan_pushover_batches_from_sync(
     }
 
     let now_iso = now_utc.to_rfc3339();
+    let otto_ctx = OttoAutoOwnershipContext::load(db);
     let mut failure_items: Vec<FormattedBulletItem> = Vec::new();
     let mut failure_keys: Vec<String> = Vec::new();
     let mut single_app_failure_url: Option<(String, String)> = None;
@@ -1144,6 +1281,35 @@ pub fn plan_pushover_batches_from_sync(
                         app.detail.as_deref().unwrap_or("unhealthy")
                     ))
                 };
+                if let Some(ref fp_val) = fail_fp {
+                    if simultaneous_failures == 1
+                        && crate::otto_runtime::resolve_allowlisted_wsh_container(&app.slug).is_some()
+                    {
+                        let tier = crate::otto_policy::AssetTier::from_slug(&app.slug, None);
+                        let action_id = if tier == crate::otto_policy::AssetTier::Tier0Critical {
+                            "restart_tier0_hard_down"
+                        } else {
+                            "restart_container"
+                        };
+                        if otto_ctx.can_auto_handle(db, action_id, &app.slug, now_utc, true, true) {
+                            record_otto_owned_suppression(
+                                db,
+                                &key,
+                                fp_val,
+                                action_id,
+                                &format!(
+                                    "Otto owns single-container L2 remediation ({}) for '{}' — Pushover alert suppressed unless cooldown/cascade triggers.",
+                                    action_id, app.display_name
+                                ),
+                                &now_iso,
+                            );
+                            continue;
+                        }
+                    }
+                    clear_otto_owned_suppression(db, &key);
+                } else {
+                    clear_otto_owned_suppression(db, &key);
+                }
                 match evaluate_incident_key(
                     db,
                     &key,
@@ -1323,41 +1489,116 @@ pub fn plan_pushover_batches_from_sync(
             let has_dietpi_update = !dp_avail.is_empty()
                 && !dp_avail.eq_ignore_ascii_case("false")
                 && !dp_avail.eq_ignore_ascii_case("none");
-            if evaluate_update_key(
-                db,
-                "update:dietpi",
-                if has_dietpi_update { Some(dp_avail) } else { None },
-                &now_iso,
-            ) {
-                update_keys.push("update:dietpi".to_string());
-                update_items.push(FormattedBulletItem {
-                    label: "DietPi OS Update".to_string(),
-                    detail: format!("{} → {}", wsh.dietpi_version.trim(), dp_avail),
-                });
+            let wsh_l3_open = prefs.categories.otto_l3_approvals
+                && otto_ctx.has_open_l3_approval("wsh_apt_dist_upgrade", "wsh");
+            let dietpi_suppressed = has_dietpi_update
+                && ((!otto_ctx.guardrails.wsh_escalate_high_risk_apt
+                    && otto_ctx.can_auto_handle(
+                        db,
+                        "wsh_apt_dist_upgrade",
+                        "wsh",
+                        now_utc,
+                        true,
+                        false,
+                    ))
+                    || wsh_l3_open);
+            if dietpi_suppressed {
+                record_otto_owned_suppression(
+                    db,
+                    "update:dietpi",
+                    dp_avail,
+                    "wsh_apt_dist_upgrade",
+                    &format!(
+                        "Otto owns DietPi OS update ({} -> {}) — suppressed duplicate System Updates Pushover.",
+                        wsh.dietpi_version.trim(),
+                        dp_avail
+                    ),
+                    &now_iso,
+                );
+            } else {
+                clear_otto_owned_suppression(db, "update:dietpi");
+                if evaluate_update_key(
+                    db,
+                    "update:dietpi",
+                    if has_dietpi_update { Some(dp_avail) } else { None },
+                    &now_iso,
+                ) {
+                    update_keys.push("update:dietpi".to_string());
+                    update_items.push(FormattedBulletItem {
+                        label: "DietPi OS Update".to_string(),
+                        detail: format!("{} → {}", wsh.dietpi_version.trim(), dp_avail),
+                    });
+                }
             }
 
             let (apt_count, apt_pkgs, apt_hash) = summarize_apt_upgradable(&wsh.apt_upgradable_raw);
-            if evaluate_update_key(
-                db,
-                "update:apt",
-                if apt_count > 0 {
-                    Some(apt_hash.as_str())
-                } else {
-                    None
-                },
-                &now_iso,
-            ) {
-                update_keys.push("update:apt".to_string());
-                let preview: Vec<&str> = apt_pkgs.iter().take(5).map(|s| s.as_str()).collect();
-                let suffix = if apt_count > 5 {
-                    format!(" (+{} more)", apt_count - 5)
-                } else {
-                    String::new()
-                };
-                update_items.push(FormattedBulletItem {
-                    label: format!("Debian APT ({} pkg{})", apt_count, if apt_count == 1 { "" } else { "s" }),
-                    detail: format!("{}{}", preview.join(", "), suffix),
+            let apt_l2_eligible = if apt_count > 0 {
+                let parsed_items = crate::otto_upgrade::parse_apt_upgradable_lines(
+                    &wsh.apt_upgradable_raw,
+                    &now_iso,
+                );
+                let high_risk = crate::otto_upgrade::extract_high_risk_apt_packages(&parsed_items);
+                let params_val = serde_json::json!({
+                    "aptCount": parsed_items.len(),
+                    "highRiskPackages": high_risk,
+                    "rebootRequired": wsh.reboot_required,
+                    "packages": parsed_items.iter().take(40).map(|i| i.package_name.as_str()).collect::<Vec<_>>(),
                 });
+                if otto_ctx.guardrails.wsh_escalate_high_risk_apt {
+                    crate::otto_policy::evaluate_wsh_apt_l2_eligibility(&params_val).is_ok()
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            let apt_suppressed = apt_count > 0
+                && ((apt_l2_eligible
+                    && otto_ctx.can_auto_handle(
+                        db,
+                        "wsh_apt_dist_upgrade",
+                        "wsh",
+                        now_utc,
+                        true,
+                        false,
+                    ))
+                    || wsh_l3_open);
+            if apt_suppressed {
+                record_otto_owned_suppression(
+                    db,
+                    "update:apt",
+                    &apt_hash,
+                    "wsh_apt_dist_upgrade",
+                    &format!(
+                        "Otto owns WSH APT update ({} pkg(s)) — suppressed duplicate System Updates Pushover.",
+                        apt_count
+                    ),
+                    &now_iso,
+                );
+            } else {
+                clear_otto_owned_suppression(db, "update:apt");
+                if evaluate_update_key(
+                    db,
+                    "update:apt",
+                    if apt_count > 0 {
+                        Some(apt_hash.as_str())
+                    } else {
+                        None
+                    },
+                    &now_iso,
+                ) {
+                    update_keys.push("update:apt".to_string());
+                    let preview: Vec<&str> = apt_pkgs.iter().take(5).map(|s| s.as_str()).collect();
+                    let suffix = if apt_count > 5 {
+                        format!(" (+{} more)", apt_count - 5)
+                    } else {
+                        String::new()
+                    };
+                    update_items.push(FormattedBulletItem {
+                        label: format!("Debian APT ({} pkg{})", apt_count, if apt_count == 1 { "" } else { "s" }),
+                        detail: format!("{}{}", preview.join(", "), suffix),
+                    });
+                }
             }
 
             let reboot_fp = if wsh.reboot_required {
@@ -1365,12 +1606,28 @@ pub fn plan_pushover_batches_from_sync(
             } else {
                 None
             };
-            if evaluate_update_key(db, "wsh:reboot_required", reboot_fp.as_deref(), &now_iso) {
-                update_keys.push("wsh:reboot_required".to_string());
-                update_items.push(FormattedBulletItem {
-                    label: "WSH Reboot Required".to_string(),
-                    detail: format!("Pending kernel/library restart (running {})", wsh.kernel.trim()),
-                });
+            let reboot_suppressed = reboot_fp.is_some()
+                && (otto_ctx.can_auto_handle(db, "wsh_reboot_host", "wsh", now_utc, true, false)
+                    || (prefs.categories.otto_l3_approvals
+                        && otto_ctx.has_open_l3_approval("wsh_reboot_host", "wsh")));
+            if let Some(r_fp) = reboot_fp.as_ref().filter(|_| reboot_suppressed) {
+                record_otto_owned_suppression(
+                    db,
+                    "wsh:reboot_required",
+                    r_fp,
+                    "wsh_reboot_host",
+                    "Otto owns WSH graceful reboot (L2_AUTO or open L3 approval) — suppressed System Updates Pushover.",
+                    &now_iso,
+                );
+            } else {
+                clear_otto_owned_suppression(db, "wsh:reboot_required");
+                if evaluate_update_key(db, "wsh:reboot_required", reboot_fp.as_deref(), &now_iso) {
+                    update_keys.push("wsh:reboot_required".to_string());
+                    update_items.push(FormattedBulletItem {
+                        label: "WSH Reboot Required".to_string(),
+                        detail: format!("Pending kernel/library restart (running {})", wsh.kernel.trim()),
+                    });
+                }
             }
         }
     }
@@ -1385,19 +1642,45 @@ pub fn plan_pushover_batches_from_sync(
             } else {
                 None
             };
-            if evaluate_update_key(db, "update:cloudflared", cf_fp, &now_iso) {
-                update_keys.push("update:cloudflared".to_string());
-                let running_v = cf.running_version.as_deref().unwrap_or("current");
-                let latest_v = cf.latest_version.as_deref().unwrap_or("latest");
-                update_items.push(FormattedBulletItem {
-                    label: "Cloudflare Tunnel".to_string(),
-                    detail: format!("v{} → v{}", running_v, latest_v),
-                });
-                if let Some(ref rel_url) = cf.release_url {
-                    update_url = Some((
-                        rel_url.clone(),
-                        format!("cloudflared v{} Release Notes", latest_v),
-                    ));
+            let cf_suppressed = cf_fp.is_some()
+                && (otto_ctx.can_auto_handle(
+                    db,
+                    "upgrade_cloudflared_tunnel",
+                    "wsh",
+                    now_utc,
+                    true,
+                    false,
+                ) || (prefs.categories.otto_l3_approvals
+                    && otto_ctx.has_open_l3_approval("upgrade_cloudflared_tunnel", "wsh")));
+            if let Some(fp_val) = cf_fp.filter(|_| cf_suppressed) {
+                record_otto_owned_suppression(
+                    db,
+                    "update:cloudflared",
+                    fp_val,
+                    "upgrade_cloudflared_tunnel",
+                    &format!(
+                        "Otto owns cloudflared tunnel upgrade (v{} -> v{}) — Pushover alert suppressed.",
+                        cf.running_version.as_deref().unwrap_or("current"),
+                        fp_val
+                    ),
+                    &now_iso,
+                );
+            } else {
+                clear_otto_owned_suppression(db, "update:cloudflared");
+                if evaluate_update_key(db, "update:cloudflared", cf_fp, &now_iso) {
+                    update_keys.push("update:cloudflared".to_string());
+                    let running_v = cf.running_version.as_deref().unwrap_or("current");
+                    let latest_v = cf.latest_version.as_deref().unwrap_or("latest");
+                    update_items.push(FormattedBulletItem {
+                        label: "Cloudflare Tunnel".to_string(),
+                        detail: format!("v{} → v{}", running_v, latest_v),
+                    });
+                    if let Some(ref rel_url) = cf.release_url {
+                        update_url = Some((
+                            rel_url.clone(),
+                            format!("cloudflared v{} Release Notes", latest_v),
+                        ));
+                    }
                 }
             }
         }
@@ -1416,6 +1699,32 @@ pub fn plan_pushover_batches_from_sync(
                 } else {
                     None
                 };
+                if let Some(ref fp_val) = fail_fp {
+                    let is_routine_expiring = d.status != "SELF_SIGNED"
+                        && d.drift_status != "DRIFT_DETECTED"
+                        && d.drift_status != "SELF_SIGNED"
+                        && d.days_remaining >= 7
+                        && d.days_remaining < crate::otto_soak::SSL_RENEW_THRESHOLD_DAYS;
+                    if is_routine_expiring
+                        && otto_ctx.can_auto_handle(db, "renew_ssl_cert", "pki", now_utc, true, true)
+                    {
+                        record_otto_owned_suppression(
+                            db,
+                            &key,
+                            fp_val,
+                            "renew_ssl_cert",
+                            &format!(
+                                "Otto owns non-critical TLS renewal for '{}' ({}d remaining) — Pushover alert suppressed.",
+                                d.domain, d.days_remaining
+                            ),
+                            &now_iso,
+                        );
+                        continue;
+                    }
+                    clear_otto_owned_suppression(db, &key);
+                } else {
+                    clear_otto_owned_suppression(db, &key);
+                }
 
                 let escalated = |prev_fp: &str, new_fp: &str| -> bool {
                     let p_rank = prev_fp
@@ -1484,43 +1793,57 @@ pub fn plan_pushover_batches_from_sync(
                     }
                 }
             }
-            let backup_debounce = if fp.map(|s| s.starts_with("missed:")).unwrap_or(false) {
-                2
+            let backup_suppressed = fp.is_some()
+                && otto_ctx.can_auto_handle(db, "run_gfs_backup", "backup:gfs", now_utc, true, true);
+            if let Some(fp_val) = fp.filter(|_| backup_suppressed) {
+                record_otto_owned_suppression(
+                    db,
+                    "backup:gfs",
+                    fp_val,
+                    "run_gfs_backup",
+                    "Otto owns GFS database backup auto-retry (run_gfs_backup L2_AUTO) — Pushover alert suppressed unless cooldown/failure escalates.",
+                    &now_iso,
+                );
             } else {
-                1
-            };
-            match evaluate_incident_key(
-                db,
-                "backup:gfs",
-                fp,
-                backup_debounce,
-                |prev, curr| prev != curr,
-                &now_iso,
-            ) {
-                IncidentTransition::Triggered => {
-                    failure_keys.push("backup:gfs".to_string());
-                    let detail = if !bk.failed_apps.is_empty() {
-                        format!("Failed apps: {}", bk.failed_apps.join(", "))
-                    } else {
-                        format!(
-                            "Status: {} ({} missed/failed in 7d window)",
-                            bk.last_run_status.as_deref().unwrap_or("Failed"),
-                            bk.failed_runs_7d.max(1)
-                        )
-                    };
-                    failure_items.push(FormattedBulletItem {
-                        label: "GFS Database Backup".to_string(),
-                        detail,
-                    });
+                clear_otto_owned_suppression(db, "backup:gfs");
+                let backup_debounce = if fp.map(|s| s.starts_with("missed:")).unwrap_or(false) {
+                    2
+                } else {
+                    1
+                };
+                match evaluate_incident_key(
+                    db,
+                    "backup:gfs",
+                    fp,
+                    backup_debounce,
+                    |prev, curr| prev != curr,
+                    &now_iso,
+                ) {
+                    IncidentTransition::Triggered => {
+                        failure_keys.push("backup:gfs".to_string());
+                        let detail = if !bk.failed_apps.is_empty() {
+                            format!("Failed apps: {}", bk.failed_apps.join(", "))
+                        } else {
+                            format!(
+                                "Status: {} ({} missed/failed in 7d window)",
+                                bk.last_run_status.as_deref().unwrap_or("Failed"),
+                                bk.failed_runs_7d.max(1)
+                            )
+                        };
+                        failure_items.push(FormattedBulletItem {
+                            label: "GFS Database Backup".to_string(),
+                            detail,
+                        });
+                    }
+                    IncidentTransition::Recovered if prefs.categories.recovery_alerts => {
+                        recovery_keys.push("backup:gfs".to_string());
+                        recovery_items.push(FormattedBulletItem {
+                            label: "GFS Database Backup".to_string(),
+                            detail: "Latest scheduled backup succeeded".to_string(),
+                        });
+                    }
+                    _ => {}
                 }
-                IncidentTransition::Recovered if prefs.categories.recovery_alerts => {
-                    recovery_keys.push("backup:gfs".to_string());
-                    recovery_items.push(FormattedBulletItem {
-                        label: "GFS Database Backup".to_string(),
-                        detail: "Latest scheduled backup succeeded".to_string(),
-                    });
-                }
-                _ => {}
             }
         }
     }

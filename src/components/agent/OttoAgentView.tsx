@@ -1208,6 +1208,8 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
           queuedHandoffs={openHandoffs}
           sendingRadarHandoffId={sendingRadarHandoffId}
           copiedHandoffId={copiedHandoffId}
+          policies={policies}
+          circuitBreakerTripped={status?.agentState.circuitBreakerState === 'TRIPPED'}
           onQueueWshUpgrade={onQueueWshUpgradeProposal ? () => void handleQueueWshUpgrade() : undefined}
           onCueRadarItem={(item) => setConfirmCueRadarItem(item)}
           onCueProposal={(prop) => setConfirmApproveProposal(prop)}

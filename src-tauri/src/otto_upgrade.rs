@@ -1238,7 +1238,8 @@ pub fn parse_apt_upgradable_lines(raw: &str, scanned_at: &str) -> Vec<OttoUpgrad
             },
             evidence_json: json!({
                 "rawAptLine": trimmed,
-                "securityChannel": is_security
+                "securityChannel": is_security,
+                "highRisk": crate::otto_policy::is_high_risk_apt_package(pkg_name)
             })
             .to_string(),
             status: "OPEN".to_string(),

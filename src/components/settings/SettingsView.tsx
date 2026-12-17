@@ -1862,6 +1862,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="text-xs font-mono font-semibold text-slate-600 dark:text-slate-400">
                   ACTIONABLE EVENT TRIGGERS
                 </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Events owned by Otto under <code className="font-mono">L2_AUTO</code> (Cloudflare
+                  Tunnel updates, L2-eligible WSH APT/reboots, single-container restarts, routine
+                  &lt;21d SSL renewals, and GFS backup auto-retries) are suppressed automatically
+                  unless Otto is paused, tripped, escalated to L3, or remediation fails.
+                </p>
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 text-xs">
                   {(
                     [

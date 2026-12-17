@@ -8889,4 +8889,386 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", hist_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", hist_path.display()));
     }
+
+    fn trusted_home_verdict_for_otto_tests() -> panorama_sre_lib::commands::monitor::TrustedNetworkVerdict {
+        use panorama_sre_lib::commands::monitor::{TrustedNetworkState, TrustedNetworkVerdict};
+        TrustedNetworkVerdict {
+            state: TrustedNetworkState::TrustedHomeOrVpn,
+            is_trusted: true,
+            wsh_resolved_ips: vec!["172.25.25.5".to_string()],
+            matched_expected_wsh_ip: true,
+            wsh_reachable: true,
+            canary_reachable: true,
+            reason: "Home LAN verified".to_string(),
+        }
+    }
+
+    #[test]
+    fn suppresses_cloudflared_update_when_otto_l2_auto_and_alerts_when_tripped_or_l3() {
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, PushoverPreferences, SyncAlertEvaluationInput,
+            TunnelVersionObservationDto,
+        };
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("upgrade_cloudflared_tunnel", "L2_AUTO")
+            .unwrap();
+        let prefs = PushoverPreferences::default();
+        let verdict = trusted_home_verdict_for_otto_tests();
+        let now = chrono::Utc::now();
+
+        let mut input = SyncAlertEvaluationInput::default();
+        input.tunnel_version = Some(TunnelVersionObservationDto {
+            running_version: Some("2026.12.0".to_string()),
+            latest_version: Some("2026.12.1".to_string()),
+            update_available: true,
+            release_url: Some("https://github.com/cloudflare/cloudflared/releases/tag/2026.12.1".to_string()),
+        });
+
+        // Under L2_AUTO, cloudflared update is suppressed from Pushover and NOT marked notified
+        let first = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert!(first.is_empty(), "expected cloudflared update suppressed under L2_AUTO");
+        assert!(db
+            .get_pushover_alert_state("update:cloudflared")
+            .unwrap()
+            .is_none());
+
+        // Repeat tick still suppressed and audit ledger records exactly one SUPPRESSED_OTTO_OWNED entry
+        let second = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert!(second.is_empty());
+        let ov = db.get_otto_autonomous_overview(50, None).unwrap();
+        let suppressed_count = ov
+            .items
+            .iter()
+            .filter(|e| {
+                e.decision == "SUPPRESSED_OTTO_OWNED"
+                    && e.asset_slug.as_deref() == Some("update:cloudflared")
+            })
+            .count();
+        assert_eq!(suppressed_count, 1);
+
+        // Trip circuit breaker -> next tick immediately alerts because Otto can no longer auto-handle
+        db.record_otto_circuit_failure("test trip 1").unwrap();
+        db.record_otto_circuit_failure("test trip 2").unwrap();
+        let after_trip = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(after_trip.len(), 1);
+        assert_eq!(after_trip[0].dedup_keys_notified, vec!["update:cloudflared".to_string()]);
+
+        // Reset breaker & downgrade policy to L3_APPROVAL with a newer version -> alerts immediately
+        db.reset_otto_circuit_breaker().unwrap();
+        db.update_otto_policy_mode("upgrade_cloudflared_tunnel", "L3_APPROVAL")
+            .unwrap();
+        input.tunnel_version.as_mut().unwrap().latest_version = Some("2026.12.2".to_string());
+        let after_l3 = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(after_l3.len(), 1);
+        assert_eq!(after_l3[0].dedup_keys_notified, vec!["update:cloudflared".to_string()]);
+    }
+
+    #[test]
+    fn suppresses_wsh_apt_and_reboot_only_when_otto_l2_eligible() {
+        use panorama_sre_lib::otto_db::OttoProposalRow;
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, PushoverPreferences, SyncAlertEvaluationInput,
+            WshObservationDto,
+        };
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("wsh_apt_dist_upgrade", "L2_AUTO")
+            .unwrap();
+        db.update_otto_policy_mode("wsh_reboot_host", "L2_AUTO")
+            .unwrap();
+        let prefs = PushoverPreferences::default();
+        let verdict = trusted_home_verdict_for_otto_tests();
+        let now = chrono::Utc::now();
+
+        // Low-risk APT batch + reboot_required=true -> both suppressed when L2_AUTO
+        let mut input = SyncAlertEvaluationInput::default();
+        input.wsh = Some(WshObservationDto {
+            dietpi_version: "9.8.0".to_string(),
+            dietpi_update_available: String::new(),
+            reboot_required: true,
+            kernel: "6.18.60".to_string(),
+            rpi_throttled: "0x0".to_string(),
+            lighttpd_status: "active".to_string(),
+            docker_status: "active".to_string(),
+            ssh_status: "active".to_string(),
+            apt_upgradable_raw: "Listing...\npasswd/bookworm-security 1:4.17.5 arm64 [upgradable from: 1:4.17.4]\n".to_string(),
+            security_violation_count: 0,
+            failing_invariants: Vec::new(),
+        });
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now).is_empty());
+
+        // High-risk APT package + DietPi OS update with wsh_escalate_high_risk_apt=true -> alerts immediately
+        {
+            let mut g_esc = db.get_otto_workstation_guardrails();
+            g_esc.wsh_escalate_high_risk_apt = true;
+            db.save_otto_workstation_guardrails(g_esc).unwrap();
+            let wsh = input.wsh.as_mut().unwrap();
+            wsh.reboot_required = false;
+            wsh.dietpi_update_available = "9.9.0".to_string();
+            wsh.apt_upgradable_raw = "Listing...\nlinux-image-6.18/bookworm 6.18.61 arm64 [upgradable from: 6.18.60]\n".to_string();
+        }
+        let escalated = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(
+            escalated[0].dedup_keys_notified,
+            vec!["update:dietpi".to_string(), "update:apt".to_string()]
+        );
+
+        // If an open PENDING_APPROVAL proposal already exists (Otto L3 Pushover handles it), suppress duplicate
+        db.insert_otto_proposal(&OttoProposalRow {
+            id: "prop-wsh-l3-1".to_string(),
+            trace_run_id: None,
+            domain: "UPGRADE".to_string(),
+            classification: "UPGRADE".to_string(),
+            asset_slug: "wsh".to_string(),
+            asset_tier: "TIER0_CRITICAL".to_string(),
+            action_id: "wsh_apt_dist_upgrade".to_string(),
+            params_json: "{}".to_string(),
+            title: "WSH L3 Upgrade".to_string(),
+            severity: "HIGH".to_string(),
+            confidence: 0.95,
+            rca_summary: "Escalated".to_string(),
+            evidence_json: "{}".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: "PENDING_APPROVAL".to_string(),
+            snoozed_until: None,
+            created_at: now.to_rfc3339(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        })
+        .unwrap();
+        input.wsh.as_mut().unwrap().apt_upgradable_raw = "Listing...\ndocker-ce/bookworm 5:27.5.0 arm64 [upgradable from: 5:27.4.0]\n".to_string();
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now).is_empty());
+
+        // When wsh_escalate_high_risk_apt = false and no open proposal -> DietPi OS update also suppressed
+        let mut g = db.get_otto_workstation_guardrails();
+        g.wsh_escalate_high_risk_apt = false;
+        db.save_otto_workstation_guardrails(g).unwrap();
+        db.update_otto_proposal_status("prop-wsh-l3-1", "REJECTED", None, None)
+            .unwrap();
+        input.wsh.as_mut().unwrap().dietpi_update_available = "9.9.1".to_string();
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now).is_empty());
+
+        // Kill-switch active with reboot_required=true -> alerts immediately
+        input.wsh.as_mut().unwrap().reboot_required = true;
+        db.set_otto_kill_switch(true, "test").unwrap();
+        let after_kill = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(after_kill.len(), 1);
+        assert!(after_kill[0].dedup_keys_notified.contains(&"wsh:reboot_required".to_string()));
+    }
+
+    #[test]
+    fn suppresses_single_app_health_when_otto_restart_container_l2_auto_and_escalates_on_cascade_or_cooldown() {
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, AppHealthObservationDto, PushoverPreferences,
+            SyncAlertEvaluationInput,
+        };
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("restart_container", "L2_AUTO")
+            .unwrap();
+        let prefs = PushoverPreferences::default();
+        let verdict = trusted_home_verdict_for_otto_tests();
+        let now = chrono::Utc::now();
+
+        let make_app = |slug: &str, name: &str, status: &str| AppHealthObservationDto {
+            slug: slug.to_string(),
+            display_name: name.to_string(),
+            base_path: format!("/{}", slug),
+            status: status.to_string(),
+            detail: if status == "healthy" { None } else { Some("HTTP 502".to_string()) },
+        };
+
+        // Single Tier-1 app ('spendy') unhealthy across 3 ticks -> suppressed while Otto owns restart_container
+        let single_fail = SyncAlertEvaluationInput {
+            apps: Some(vec![
+                make_app("auth", "PanoramaAuth", "healthy"),
+                make_app("spendy", "SpendyLedger", "unhealthy"),
+            ]),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &single_fail, now).is_empty());
+        }
+
+        // Simulate Otto recently executing restart_container on 'spendy' (now in cooldown) -> MUST escalate immediately
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("restart_container"),
+            Some("spendy"),
+            "EXECUTED_L2",
+            "Restarted spendy",
+            None,
+        )
+        .unwrap();
+        let _ = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &single_fail, now);
+        let after_cooldown = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &single_fail, now);
+        assert_eq!(after_cooldown.len(), 1);
+        assert_eq!(after_cooldown[0].dedup_keys_notified, vec!["app_health:spendy".to_string()]);
+
+        // Tier-0 app ('auth') unhealthy (policy != L2_AUTO) -> fires after 2 strikes
+        let tier0_fail = SyncAlertEvaluationInput {
+            apps: Some(vec![make_app("auth", "PanoramaAuth", "unhealthy")]),
+            ..Default::default()
+        };
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &tier0_fail, now).is_empty());
+        let tier0_alert = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &tier0_fail, now);
+        assert_eq!(tier0_alert.len(), 1);
+        assert_eq!(tier0_alert[0].dedup_keys_notified, vec!["app_health:auth".to_string()]);
+
+        // Multi-app cascade (spendy + biomed + water) -> alerts immediately
+        let db2 = SreDatabase::new(":memory:").unwrap();
+        db2.update_otto_policy_mode("restart_container", "L2_AUTO")
+            .unwrap();
+        let cascade_fail = SyncAlertEvaluationInput {
+            apps: Some(vec![
+                make_app("spendy", "SpendyLedger", "unhealthy"),
+                make_app("biomed", "BiomedMaven", "unhealthy"),
+                make_app("water", "WaterAnalyzer", "unhealthy"),
+            ]),
+            ..Default::default()
+        };
+        let cascade_alert = plan_pushover_batches_from_sync(&db2, &prefs, &verdict, &cascade_fail, now);
+        assert_eq!(cascade_alert.len(), 1);
+        assert_eq!(cascade_alert[0].dedup_keys_notified.len(), 3);
+    }
+
+    #[test]
+    fn suppresses_backup_gfs_and_non_critical_ssl_when_otto_l2_auto_and_alerts_on_cooldown_or_critical() {
+        use panorama_sre_lib::pushover::{
+            plan_pushover_batches_from_sync, BackupObservationDto, PushoverPreferences,
+            SslDomainObservationDto, SyncAlertEvaluationInput,
+        };
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        db.update_otto_policy_mode("run_gfs_backup", "L2_AUTO")
+            .unwrap();
+        db.update_otto_policy_mode("renew_ssl_cert", "L2_AUTO")
+            .unwrap();
+        let prefs = PushoverPreferences::default();
+        let verdict = trusted_home_verdict_for_otto_tests();
+        let now = chrono::Utc::now();
+
+        // GFS backup failure + non-critical SSL (14d left, no drift) -> both suppressed
+        let mut input = SyncAlertEvaluationInput::default();
+        input.backup = Some(BackupObservationDto {
+            incident_key: Some("failed:2026-12-16|spendy".to_string()),
+            last_run_status: Some("Failed".to_string()),
+            failed_runs_7d: 1,
+            failed_apps: vec!["spendy".to_string()],
+        });
+        input.ssl_domains = Some(vec![SslDomainObservationDto {
+            domain: "wsh.panoramadr.com".to_string(),
+            display_name: "WSH".to_string(),
+            status: "EXPIRING_SOON".to_string(),
+            drift_status: "IN_SYNC".to_string(),
+            days_remaining: 14,
+            live_reachable: true,
+            thumbprint: "ABC123".to_string(),
+        }]);
+        assert!(plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now).is_empty());
+
+        // Critical SSL (<7d) -> alerts immediately!
+        input.ssl_domains.as_mut().unwrap()[0].days_remaining = 5;
+        input.ssl_domains.as_mut().unwrap()[0].status = "CRITICAL".to_string();
+        let crit_ssl = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(crit_ssl.len(), 1);
+        assert_eq!(crit_ssl[0].dedup_keys_notified, vec!["ssl:wsh.panoramadr.com".to_string()]);
+
+        // Simulate Otto ran run_gfs_backup and it's now in cooldown -> backup:gfs alerts immediately!
+        input.ssl_domains = None;
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("run_gfs_backup"),
+            Some("backup:gfs"),
+            "EXECUTED_L2",
+            "Retried GFS backup",
+            None,
+        )
+        .unwrap();
+        let bk_alert = plan_pushover_batches_from_sync(&db, &prefs, &verdict, &input, now);
+        assert_eq!(bk_alert.len(), 1);
+        assert_eq!(bk_alert[0].dedup_keys_notified, vec!["backup:gfs".to_string()]);
+    }
+
+    #[test]
+    fn apt_radar_evidence_includes_high_risk_flag() {
+        use panorama_sre_lib::otto_upgrade::parse_apt_upgradable_lines;
+
+        let raw = concat!(
+            "Listing...\n",
+            "linux-image-6.18.60/bookworm 6.18.61 arm64 [upgradable from: 6.18.60]\n",
+            "docker-ce/bookworm 5:27.5.0 arm64 [upgradable from: 5:27.4.0]\n",
+            "passwd/bookworm-security 1:4.17.5 arm64 [upgradable from: 1:4.17.4]\n",
+            "login.defs/bookworm-security 1:4.17.5 all [upgradable from: 1:4.17.4]\n",
+        );
+        let items = parse_apt_upgradable_lines(raw, "2026-12-16T19:00:00Z");
+        assert_eq!(items.len(), 4);
+        let ev = |pkg: &str| -> serde_json::Value {
+            let row = items.iter().find(|i| i.package_name == pkg).unwrap();
+            serde_json::from_str(&row.evidence_json).unwrap()
+        };
+        assert_eq!(ev("linux-image-6.18.60").get("highRisk").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(ev("docker-ce").get("highRisk").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(ev("passwd").get("highRisk").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(ev("login.defs").get("highRisk").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn deferred_trace_persistence_deduplicates_and_preserves_window_state() {
+        use panorama_sre_lib::commands::otto_ops::{
+            evaluate_deferred_trace_persistence, DeferredTracePersistence,
+        };
+
+        // 1. Clean no-op sweep with no deferred items -> DeleteNoOp
+        assert_eq!(
+            evaluate_deferred_trace_persistence(true, true, true, &[], None),
+            DeferredTracePersistence::DeleteNoOp
+        );
+
+        // 2. First deferred sweep with 1 item -> CompleteDeferred
+        let items1 = vec![(
+            "upgrade_cloudflared_tunnel".to_string(),
+            "2026.12.0->2026.12.1@02:00-04:00".to_string(),
+        )];
+        let res1 = evaluate_deferred_trace_persistence(true, true, true, &items1, None);
+        let fp1 = match res1 {
+            DeferredTracePersistence::CompleteDeferred { fingerprint } => fingerprint,
+            other => panic!("expected CompleteDeferred, got {:?}", other),
+        };
+
+        // 3. Second identical sweep -> DeleteDuplicateDeferred (prevents 60s trace spam)
+        assert_eq!(
+            evaluate_deferred_trace_persistence(true, true, true, &items1, Some(&fp1)),
+            DeferredTracePersistence::DeleteDuplicateDeferred
+        );
+
+        // 4. New deferred item added -> fingerprint changes -> CompleteDeferred
+        let items2 = vec![
+            items1[0].clone(),
+            ("wsh_reboot_host".to_string(), "reboot@02:00-04:00".to_string()),
+        ];
+        match evaluate_deferred_trace_persistence(true, true, true, &items2, Some(&fp1)) {
+            DeferredTracePersistence::CompleteDeferred { fingerprint } => {
+                assert_ne!(fingerprint, fp1);
+            }
+            other => panic!("expected CompleteDeferred on changed set, got {:?}", other),
+        }
+
+        // 5. Manual sweep (silent_if_clean = false) with deferred items -> always CompleteDeferred
+        assert!(matches!(
+            evaluate_deferred_trace_persistence(false, true, true, &items1, Some(&fp1)),
+            DeferredTracePersistence::CompleteDeferred { .. }
+        ));
+
+        // 6. Normal sweep with proposals/actions -> CompleteNormal
+        assert_eq!(
+            evaluate_deferred_trace_persistence(true, false, true, &items1, Some(&fp1)),
+            DeferredTracePersistence::CompleteNormal
+        );
+    }
 }

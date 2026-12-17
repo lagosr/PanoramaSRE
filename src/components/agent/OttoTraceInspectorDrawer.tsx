@@ -25,11 +25,11 @@ interface OttoTraceInspectorDrawerProps {
   onClose: () => void;
 }
 
-function stepBadgeVariant(status: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
+export function stepBadgeVariant(status: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
   const s = status.toUpperCase();
   if (s === 'OK' || s === 'COMPLETED') return 'success';
   if (s === 'FAILED' || s === 'BLOCKED') return 'danger';
-  if (s === 'ABORTED') return 'warning';
+  if (s === 'ABORTED' || s === 'DEFERRED' || s === 'WARN') return 'warning';
   if (s === 'RUNNING') return 'info';
   return 'neutral';
 }

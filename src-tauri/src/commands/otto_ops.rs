@@ -3157,6 +3157,45 @@ pub fn decide_gfs_backup_steady_state_action(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredTracePersistence {
+    DeleteNoOp,
+    CompleteNormal,
+    CompleteDeferred { fingerprint: String },
+    DeleteDuplicateDeferred,
+}
+
+pub fn evaluate_deferred_trace_persistence(
+    silent_if_clean: bool,
+    proposals_empty: bool,
+    l2_queue_empty: bool,
+    deferred_items: &[(String, String)],
+    last_deferred_fp: Option<&str>,
+) -> DeferredTracePersistence {
+    if !proposals_empty || !l2_queue_empty {
+        return DeferredTracePersistence::CompleteNormal;
+    }
+    if deferred_items.is_empty() {
+        return if silent_if_clean {
+            DeferredTracePersistence::DeleteNoOp
+        } else {
+            DeferredTracePersistence::CompleteNormal
+        };
+    }
+    let mut parts: Vec<String> = deferred_items
+        .iter()
+        .map(|(action, detail)| format!("{}:{}", action, detail))
+        .collect();
+    parts.sort();
+    parts.dedup();
+    let fingerprint = parts.join("|");
+    if silent_if_clean && last_deferred_fp == Some(fingerprint.as_str()) {
+        DeferredTracePersistence::DeleteDuplicateDeferred
+    } else {
+        DeferredTracePersistence::CompleteDeferred { fingerprint }
+    }
+}
+
 #[tauri::command]
 pub async fn evaluate_otto_steady_state(
     app: AppHandle,
@@ -3204,6 +3243,9 @@ pub async fn evaluate_otto_steady_state(
             &workstation_guardrails,
             Local::now().hour() as u8,
         );
+        let maint_window_label =
+            crate::otto_upgrade::format_wsh_maintenance_window(&workstation_guardrails);
+        let mut deferred_items: Vec<(String, String)> = Vec::new();
         let existing_open = guard.list_otto_proposals(120).unwrap_or_default();
 
         let is_snoozed = |action_id: &str, slug: &str| -> bool {
@@ -3489,6 +3531,10 @@ pub async fn evaluate_otto_steady_state(
                             GfsBackupDispatchDecision::SkipObserve => {}
                             GfsBackupDispatchDecision::DeferWakeGrace => {
                                 let remaining = (300 - elapsed_grace_secs).max(0);
+                                deferred_items.push((
+                                    "run_gfs_backup".to_string(),
+                                    format!("wake_grace:{}", remaining),
+                                ));
                                 let _ = guard.append_otto_trace_step(
                                     &tid,
                                     step_idx,
@@ -3500,11 +3546,15 @@ pub async fn evaluate_otto_steady_state(
                                     "DEFERRED",
                                     0,
                                     None,
-                                    Some(&json!({ "actionId": "run_gfs_backup", "elapsedGraceSecs": elapsed_grace_secs }).to_string()),
+                                    Some(&json!({ "actionId": "run_gfs_backup", "elapsedGraceSecs": elapsed_grace_secs, "reason": "wake_grace" }).to_string()),
                                 );
                                 step_idx += 1;
                             }
                             GfsBackupDispatchDecision::DeferCooldownOrCap => {
+                                deferred_items.push((
+                                    "run_gfs_backup".to_string(),
+                                    format!("cooldown_or_cap:{}", cool),
+                                ));
                                 let _ = guard.append_otto_trace_step(
                                     &tid,
                                     step_idx,
@@ -3513,7 +3563,7 @@ pub async fn evaluate_otto_steady_state(
                                     "DEFERRED",
                                     0,
                                     None,
-                                    Some(&json!({ "actionId": "run_gfs_backup", "cooldown": cool }).to_string()),
+                                    Some(&json!({ "actionId": "run_gfs_backup", "cooldown": cool, "reason": "cooldown_or_cap" }).to_string()),
                                 );
                                 step_idx += 1;
                             }
@@ -3676,6 +3726,10 @@ pub async fn evaluate_otto_steady_state(
                             ));
                         }
                         WshAutoDispatchDecision::DeferCooldownOrCap => {
+                            deferred_items.push((
+                                action_id.to_string(),
+                                format!("{}:cooldown_or_cap:{}", unhealthy.app_slug, cool),
+                            ));
                             let _ = guard.append_otto_trace_step(
                                 &tid,
                                 step_idx,
@@ -3687,7 +3741,7 @@ pub async fn evaluate_otto_steady_state(
                                 "DEFERRED",
                                 0,
                                 None,
-                                Some(&json!({ "actionId": action_id, "cooldown": cool }).to_string()),
+                                Some(&json!({ "actionId": action_id, "cooldown": cool, "reason": "cooldown_or_cap" }).to_string()),
                             );
                             step_idx += 1;
                         }
@@ -3855,20 +3909,39 @@ pub async fn evaluate_otto_steady_state(
                     }
                     WshAutoDispatchDecision::DeferMaintenanceWindow
                     | WshAutoDispatchDecision::DeferCooldownOrCap => {
-                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
-                            "WSH DietPi APT/OS L2 Auto upgrade deferred until WSH maintenance window"
+                        let is_maint_defer = decision == WshAutoDispatchDecision::DeferMaintenanceWindow;
+                        let defer_reason = if is_maint_defer {
+                            format!(
+                                "WSH DietPi APT/OS L2 Auto upgrade ({} pkg(s)) deferred until WSH maintenance window ({} local)",
+                                effective_update_cnt, maint_window_label
+                            )
                         } else {
-                            "WSH DietPi APT/OS L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
+                            "WSH DietPi APT/OS L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)".to_string()
                         };
+                        deferred_items.push((
+                            "wsh_apt_dist_upgrade".to_string(),
+                            if is_maint_defer {
+                                format!("{}@{}", effective_update_cnt, maint_window_label)
+                            } else {
+                                format!("cooldown_or_cap:{}", wsh_cool)
+                            },
+                        ));
                         let _ = guard.append_otto_trace_step(
                             &tid,
                             step_idx,
                             "STAGE0_GATE",
-                            defer_reason,
+                            &defer_reason,
                             "DEFERRED",
                             0,
                             None,
-                            Some(&json!({ "actionId": "wsh_apt_dist_upgrade", "cooldown": wsh_cool }).to_string()),
+                            Some(&json!({
+                                "actionId": "wsh_apt_dist_upgrade",
+                                "cooldown": wsh_cool,
+                                "maintenanceWindow": maint_window_label,
+                                "startHour": workstation_guardrails.wsh_maintenance_start_hour,
+                                "endHour": workstation_guardrails.wsh_maintenance_end_hour,
+                                "reason": if is_maint_defer { "maintenance_window" } else { "cooldown_or_cap" }
+                            }).to_string()),
                         );
                         step_idx += 1;
                     }
@@ -3944,20 +4017,39 @@ pub async fn evaluate_otto_steady_state(
                     }
                     WshAutoDispatchDecision::DeferMaintenanceWindow
                     | WshAutoDispatchDecision::DeferCooldownOrCap => {
-                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
-                            "WSH L2 Auto graceful reboot deferred until WSH maintenance window"
+                        let is_maint_defer = decision == WshAutoDispatchDecision::DeferMaintenanceWindow;
+                        let defer_reason = if is_maint_defer {
+                            format!(
+                                "WSH L2 Auto graceful reboot deferred until WSH maintenance window ({} local)",
+                                maint_window_label
+                            )
                         } else {
-                            "WSH L2 Auto graceful reboot deferred (cooldown or 3/hr L2 cap active)"
+                            "WSH L2 Auto graceful reboot deferred (cooldown or 3/hr L2 cap active)".to_string()
                         };
+                        deferred_items.push((
+                            "wsh_reboot_host".to_string(),
+                            if is_maint_defer {
+                                format!("reboot@{}", maint_window_label)
+                            } else {
+                                format!("cooldown_or_cap:{}", rb_cool)
+                            },
+                        ));
                         let _ = guard.append_otto_trace_step(
                             &tid,
                             step_idx,
                             "STAGE0_GATE",
-                            defer_reason,
+                            &defer_reason,
                             "DEFERRED",
                             0,
                             None,
-                            Some(&json!({ "actionId": "wsh_reboot_host", "cooldown": rb_cool }).to_string()),
+                            Some(&json!({
+                                "actionId": "wsh_reboot_host",
+                                "cooldown": rb_cool,
+                                "maintenanceWindow": maint_window_label,
+                                "startHour": workstation_guardrails.wsh_maintenance_start_hour,
+                                "endHour": workstation_guardrails.wsh_maintenance_end_hour,
+                                "reason": if is_maint_defer { "maintenance_window" } else { "cooldown_or_cap" }
+                            }).to_string()),
                         );
                         step_idx += 1;
                     }
@@ -3997,7 +4089,29 @@ pub async fn evaluate_otto_steady_state(
         // 4b. Cloudflare Tunnel (cloudflared) Version Sensing (Zero extra SSH SYNs — uses cached/ETag status)
         if let Some(cf_update_avail) = input.cloudflared_update_available {
             evaluated_checks += 1;
+            let cf_pol = policies.iter().find(|p| p.action_id == "upgrade_cloudflared_tunnel");
+            let cf_mode = cf_pol
+                .and_then(|p| AutonomyMode::parse(&p.mode))
+                .unwrap_or(AutonomyMode::L3Approval);
+            let cf_l2_scheduled = cf_mode == AutonomyMode::L2Auto
+                && !state.kill_switch_active
+                && state.circuit_breaker_state != "TRIPPED"
+                && !in_wsh_maint_window
+                && workstation_guardrails.wsh_maintenance_window_enabled;
             let cf_radar_row = if cf_update_avail {
+                let run_v = input.cloudflared_running_version.as_deref().unwrap_or("unknown");
+                let lat_v = input.cloudflared_latest_version.as_deref().unwrap_or("latest");
+                let advisory_summary = if cf_l2_scheduled {
+                    format!(
+                        "New cloudflared release available ({} -> {}). Scheduled for autonomous Otto L2 rollout during the {} WSH maintenance window (Pushover suppressed).",
+                        run_v, lat_v, maint_window_label
+                    )
+                } else {
+                    format!(
+                        "New cloudflared release available ({} -> {}). Review and apply via L3 WSH Tunnel rollout.",
+                        run_v, lat_v
+                    )
+                };
                 Some(OttoUpgradeRadarItemRow {
                     id: "infra:cloudflared:version".to_string(),
                     asset_slug: "wsh".to_string(),
@@ -4010,11 +4124,7 @@ pub async fn evaluate_otto_steady_state(
                     semver_change: "INFRA".to_string(),
                     severity: "MEDIUM".to_string(),
                     stageable: false,
-                    advisory_summary: format!(
-                        "New cloudflared release available ({} -> {}). Review and apply via L3 WSH Tunnel rollout.",
-                        input.cloudflared_running_version.as_deref().unwrap_or("unknown"),
-                        input.cloudflared_latest_version.as_deref().unwrap_or("latest")
-                    ),
+                    advisory_summary,
                     evidence_json: json!({
                         "runningVersion": input.cloudflared_running_version,
                         "latestVersion": input.cloudflared_latest_version,
@@ -4058,10 +4168,6 @@ pub async fn evaluate_otto_steady_state(
             step_idx += 1;
 
             if cf_update_avail && !is_snoozed("upgrade_cloudflared_tunnel", "wsh") {
-                let cf_pol = policies.iter().find(|p| p.action_id == "upgrade_cloudflared_tunnel");
-                let cf_mode = cf_pol
-                    .and_then(|p| AutonomyMode::parse(&p.mode))
-                    .unwrap_or(AutonomyMode::L3Approval);
                 let cf_cool = is_cooldown_active(
                     guard
                         .last_executed_action_at("upgrade_cloudflared_tunnel", "wsh")
@@ -4100,20 +4206,43 @@ pub async fn evaluate_otto_steady_state(
                     }
                     WshAutoDispatchDecision::DeferMaintenanceWindow
                     | WshAutoDispatchDecision::DeferCooldownOrCap => {
-                        let defer_reason = if decision == WshAutoDispatchDecision::DeferMaintenanceWindow {
-                            "Cloudflare Tunnel L2 Auto upgrade deferred until WSH maintenance window"
+                        let is_maint_defer = decision == WshAutoDispatchDecision::DeferMaintenanceWindow;
+                        let run_v = input.cloudflared_running_version.as_deref().unwrap_or("unknown");
+                        let lat_v = input.cloudflared_latest_version.as_deref().unwrap_or("latest");
+                        let defer_reason = if is_maint_defer {
+                            format!(
+                                "Cloudflare Tunnel L2 Auto upgrade ({} -> {}) deferred until WSH maintenance window ({} local)",
+                                run_v, lat_v, maint_window_label
+                            )
                         } else {
-                            "Cloudflare Tunnel L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)"
+                            "Cloudflare Tunnel L2 Auto upgrade deferred (cooldown or 3/hr L2 cap active)".to_string()
                         };
+                        deferred_items.push((
+                            "upgrade_cloudflared_tunnel".to_string(),
+                            if is_maint_defer {
+                                format!("{}->{}@{}", run_v, lat_v, maint_window_label)
+                            } else {
+                                format!("cooldown_or_cap:{}", cf_cool)
+                            },
+                        ));
                         let _ = guard.append_otto_trace_step(
                             &tid,
                             step_idx,
                             "STAGE0_GATE",
-                            defer_reason,
+                            &defer_reason,
                             "DEFERRED",
                             0,
                             None,
-                            Some(&json!({ "actionId": "upgrade_cloudflared_tunnel", "cooldown": cf_cool }).to_string()),
+                            Some(&json!({
+                                "actionId": "upgrade_cloudflared_tunnel",
+                                "cooldown": cf_cool,
+                                "runningVersion": input.cloudflared_running_version,
+                                "latestVersion": input.cloudflared_latest_version,
+                                "maintenanceWindow": maint_window_label,
+                                "startHour": workstation_guardrails.wsh_maintenance_start_hour,
+                                "endHour": workstation_guardrails.wsh_maintenance_end_hour,
+                                "reason": if is_maint_defer { "maintenance_window" } else { "cooldown_or_cap" }
+                            }).to_string()),
                         );
                         step_idx += 1;
                     }
@@ -4433,6 +4562,11 @@ pub async fn evaluate_otto_steady_state(
             }
         }
 
+        const SETTING_LAST_DEFERRED_SWEEP_FP: &str = "otto_last_deferred_sweep_fp";
+        if deferred_items.is_empty() {
+            let _ = guard.delete_setting(SETTING_LAST_DEFERRED_SWEEP_FP);
+        }
+        let last_deferred_fp = guard.get_setting(SETTING_LAST_DEFERRED_SWEEP_FP).ok().flatten();
         let summary = format!(
             "Steady-state sweep completed ({} checks, {} proposals staged, {} L2 actions queued)",
             evaluated_checks,
@@ -4440,31 +4574,75 @@ pub async fn evaluate_otto_steady_state(
             l2_queue.len()
         );
 
-        let effective_tid = if silent_if_clean && proposals_created.is_empty() && l2_queue.is_empty() {
-            // Keep trace ledger high-signal: remove no-op background ticks when everything is nominal
-            let _ = guard.conn().execute(
-                "DELETE FROM agent_trace_steps WHERE trace_run_id = ?1",
-                rusqlite::params![&tid],
-            );
-            let _ = guard.conn().execute(
-                "DELETE FROM agent_trace_runs WHERE id = ?1",
-                rusqlite::params![&tid],
-            );
-            String::new()
-        } else {
-            let _ = guard.complete_otto_trace_run(
-                &tid,
-                "COMPLETED",
-                None,
-                None,
-                0,
-                0,
-                0,
-                started.elapsed().as_millis() as i64,
-                &summary,
-                None,
-            );
-            tid
+        let effective_tid = match evaluate_deferred_trace_persistence(
+            silent_if_clean,
+            proposals_created.is_empty(),
+            l2_queue.is_empty(),
+            &deferred_items,
+            last_deferred_fp.as_deref(),
+        ) {
+            DeferredTracePersistence::DeleteNoOp
+            | DeferredTracePersistence::DeleteDuplicateDeferred => {
+                // Keep trace ledger high-signal: remove no-op or already-recorded deferred background ticks
+                let _ = guard.conn().execute(
+                    "DELETE FROM agent_trace_steps WHERE trace_run_id = ?1",
+                    rusqlite::params![&tid],
+                );
+                let _ = guard.conn().execute(
+                    "DELETE FROM agent_trace_runs WHERE id = ?1",
+                    rusqlite::params![&tid],
+                );
+                String::new()
+            }
+            DeferredTracePersistence::CompleteDeferred { fingerprint } => {
+                let deferred_labels: Vec<String> = deferred_items
+                    .iter()
+                    .map(|(a, _)| a.clone())
+                    .collect();
+                let deferred_summary = format!(
+                    "Steady-state sweep: {} L2 action(s) deferred until {} WSH maintenance window / cooldown ({})",
+                    deferred_items.len(),
+                    maint_window_label,
+                    deferred_labels.join(", ")
+                );
+                let _ = guard.complete_otto_trace_run(
+                    &tid,
+                    "DEFERRED",
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as i64,
+                    &deferred_summary,
+                    None,
+                );
+                let _ = guard.set_setting(SETTING_LAST_DEFERRED_SWEEP_FP, &fingerprint);
+                let _ = guard.append_otto_audit(
+                    "MAINTENANCE_DEFERRED",
+                    deferred_items.first().map(|(a, _)| a.as_str()),
+                    Some("wsh"),
+                    "DEFERRED",
+                    &deferred_summary,
+                    Some(&tid),
+                );
+                tid
+            }
+            DeferredTracePersistence::CompleteNormal => {
+                let _ = guard.complete_otto_trace_run(
+                    &tid,
+                    "COMPLETED",
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as i64,
+                    &summary,
+                    None,
+                );
+                tid
+            }
         };
         let _ = sync_runtime_snapshot(Some(&app), &guard, &runtime);
         effective_tid

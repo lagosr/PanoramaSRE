@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Cpu,
   GitBranch,
@@ -23,9 +24,11 @@ import {
 import {
   OttoContextSeed,
   OttoHandoffPacketRow,
+  OttoPolicyRow,
   OttoProposalRow,
   OttoUpgradeRadarItemRow,
   OttoUpgradeRadarSnapshot,
+  OttoWorkstationGuardrails,
   WorktreeStagingResult,
 } from '../../lib/types';
 import { formatRelativeTime } from '../../lib/formatters';
@@ -47,6 +50,9 @@ interface OttoUpgradeRadarPanelProps {
   queuedHandoffs?: OttoHandoffPacketRow[];
   sendingRadarHandoffId?: string | null;
   copiedHandoffId?: string | null;
+  policies?: OttoPolicyRow[];
+  circuitBreakerTripped?: boolean;
+  nowHourOverride?: number;
   initialViewTab?: RadarViewTab;
   onQueueWshUpgrade?: () => void;
   onCueRadarItem?: (item: OttoUpgradeRadarItemRow) => void;
@@ -247,6 +253,124 @@ export function isHighImpactActionableRadarItem(item: OttoUpgradeRadarItemRow): 
   return HIGH_IMPACT_INFRA_CATEGORIES.has(item.category);
 }
 
+const HIGH_RISK_APT_PREFIXES = [
+  'linux-image',
+  'linux-headers',
+  'raspberrypi-kernel',
+  'raspi-firmware',
+  'docker',
+  'containerd',
+  'lighttpd',
+  'openssh',
+  'libc6',
+  'systemd',
+  'iptables',
+  'nftables',
+  'openssl',
+];
+
+export function formatMaintenanceWindow(guardrails: OttoWorkstationGuardrails): string {
+  const start = Math.min(23, Math.max(0, Math.floor(guardrails.wshMaintenanceStartHour ?? 2)));
+  const end = Math.min(23, Math.max(0, Math.floor(guardrails.wshMaintenanceEndHour ?? 4)));
+  return `${String(start).padStart(2, '0')}:00–${String(end).padStart(2, '0')}:00`;
+}
+
+export function isWithinMaintenanceWindow(
+  guardrails: OttoWorkstationGuardrails,
+  localHour: number
+): boolean {
+  if (!guardrails.wshMaintenanceWindowEnabled) return true;
+  const start = Math.min(23, Math.max(0, Math.floor(guardrails.wshMaintenanceStartHour ?? 2)));
+  const end = Math.min(23, Math.max(0, Math.floor(guardrails.wshMaintenanceEndHour ?? 4)));
+  if (start === end) return true;
+  if (start < end) {
+    return localHour >= start && localHour < end;
+  }
+  return localHour >= start || localHour < end;
+}
+
+export interface OttoMaintenanceScheduleInfo {
+  actionId: string;
+  state: 'deferred_window' | 'in_window';
+  windowLabel: string;
+  badgeLabel: string;
+  note: string;
+}
+
+function isAptItemHighRisk(item: OttoUpgradeRadarItemRow): boolean {
+  try {
+    const parsed = JSON.parse(item.evidenceJson || '{}') as { highRisk?: boolean };
+    if (typeof parsed.highRisk === 'boolean') {
+      return parsed.highRisk;
+    }
+  } catch {
+    // ignore malformed evidence json
+  }
+  const lower = item.packageName.trim().toLowerCase();
+  return lower.length > 0 && HIGH_RISK_APT_PREFIXES.some((p) => lower.startsWith(p));
+}
+
+export function getOttoMaintenanceScheduleInfo(
+  item: OttoUpgradeRadarItemRow,
+  policies: OttoPolicyRow[] = [],
+  guardrails?: OttoWorkstationGuardrails,
+  killSwitchActive = false,
+  circuitBreakerTripped = false,
+  nowHour = new Date().getHours()
+): OttoMaintenanceScheduleInfo | null {
+  if (
+    item.status !== 'OPEN' ||
+    !guardrails ||
+    killSwitchActive ||
+    circuitBreakerTripped
+  ) {
+    return null;
+  }
+
+  let actionId: string | null = null;
+  if (item.category === 'CLOUDFLARED') {
+    actionId = 'upgrade_cloudflared_tunnel';
+  } else if (item.category === 'WSH_REBOOT_REQUIRED') {
+    actionId = 'wsh_reboot_host';
+  } else if (item.category === 'WSH_APT_SECURITY' || item.category === 'WSH_APT_STANDARD') {
+    if (guardrails.wshEscalateHighRiskApt && isAptItemHighRisk(item)) {
+      return null;
+    }
+    actionId = 'wsh_apt_dist_upgrade';
+  } else if (item.category === 'WSH_DIETPI_OS') {
+    if (guardrails.wshEscalateHighRiskApt) {
+      return null;
+    }
+    actionId = 'wsh_apt_dist_upgrade';
+  }
+
+  if (!actionId) return null;
+  const pol = policies.find((p) => p.actionId === actionId);
+  if (!pol || pol.mode !== 'L2_AUTO') {
+    return null;
+  }
+
+  const windowLabel = formatMaintenanceWindow(guardrails);
+  const inWindow = isWithinMaintenanceWindow(guardrails, nowHour);
+  if (inWindow || !guardrails.wshMaintenanceWindowEnabled) {
+    return {
+      actionId,
+      state: 'in_window',
+      windowLabel,
+      badgeLabel: 'Otto L2 · Running Next Sweep',
+      note: 'Inside WSH maintenance window — Otto will execute autonomously on the next steady-state sweep (Pushover alert suppressed).',
+    };
+  }
+
+  return {
+    actionId,
+    state: 'deferred_window',
+    windowLabel,
+    badgeLabel: `Scheduled ${windowLabel} (Otto L2)`,
+    note: `Otto owns this under L2_AUTO — queued for ${windowLabel} local maintenance window (Pushover alert suppressed).`,
+  };
+}
+
 function severityVariant(sev: string): 'danger' | 'warning' | 'info' | 'neutral' {
   switch (sev.toUpperCase()) {
     case 'CRITICAL':
@@ -274,6 +398,9 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   queuedHandoffs = [],
   sendingRadarHandoffId = null,
   copiedHandoffId = null,
+  policies = [],
+  circuitBreakerTripped = false,
+  nowHourOverride,
   initialViewTab = 'actionable',
   onQueueWshUpgrade,
   onCueRadarItem,
@@ -385,6 +512,34 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
   const resources = snapshot?.resources;
   const verdict = snapshot?.guardrailVerdict;
   const summary = snapshot?.summary;
+  const guardrails = snapshot?.guardrails;
+  const effectiveNowHour = nowHourOverride ?? new Date().getHours();
+
+  const scheduleByItemId = useMemo(() => {
+    const map = new Map<string, OttoMaintenanceScheduleInfo>();
+    for (const item of openActionable) {
+      const info = getOttoMaintenanceScheduleInfo(
+        item,
+        policies,
+        guardrails,
+        killSwitchActive,
+        circuitBreakerTripped,
+        effectiveNowHour
+      );
+      if (info) {
+        map.set(item.id, info);
+      }
+    }
+    return map;
+  }, [openActionable, policies, guardrails, killSwitchActive, circuitBreakerTripped, effectiveNowHour]);
+
+  const deferredScheduledItems = useMemo(
+    () =>
+      openActionable.filter(
+        (item) => scheduleByItemId.get(item.id)?.state === 'deferred_window'
+      ),
+    [openActionable, scheduleByItemId]
+  );
 
   const prodCveCount = openActionable.filter((i) => i.category === 'NPM_CVE').length;
   const infraActionableCount = openActionable.length - prodCveCount;
@@ -561,6 +716,30 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                   <li key={i}>{r}</li>
                 ))}
               </ul>
+            </div>
+          </div>
+        )}
+
+        {/* Otto L2 Auto Maintenance Window Queue Banner */}
+        {deferredScheduledItems.length > 0 && guardrails && (
+          <div
+            data-testid="otto-maintenance-deferred-banner"
+            className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/30 text-xs text-sky-900 dark:text-sky-200 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <Clock className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+              <div>
+                <div className="font-semibold">
+                  Otto L2 Auto Maintenance Queue ({deferredScheduledItems.length}{' '}
+                  {deferredScheduledItems.length === 1 ? 'item' : 'items'} scheduled for{' '}
+                  {formatMaintenanceWindow(guardrails)} local)
+                </div>
+                <p className="text-[11px] text-sky-800/90 dark:text-sky-200/90 mt-0.5">
+                  Pushover alerts are suppressed while Otto owns these updates under{' '}
+                  <code className="font-mono">L2_AUTO</code>. Otto will run them automatically during
+                  the maintenance window, or click <strong>Let Otto Handle It</strong> to apply now.
+                </p>
+              </div>
             </div>
           </div>
         )}
@@ -758,6 +937,7 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                   const isStagingThis = stagingItemId === item.id;
                   const isCueingThis = cueingRadarItemId === item.id;
                   const cueAction = getOttoRadarCueAction(item, proposals);
+                  const scheduleInfo = scheduleByItemId.get(item.id);
                   const stageDisabled =
                     killSwitchActive ||
                     Boolean(stagingItemId) ||
@@ -844,10 +1024,28 @@ export const OttoUpgradeRadarPanel: React.FC<OttoUpgradeRadarPanelProps> = ({
                               Snoozed until {item.snoozedUntil.slice(0, 10)}
                             </span>
                           )}
+
+                          {scheduleInfo && (
+                            <span
+                              data-testid={`otto-scheduled-badge-${item.id}`}
+                              title={scheduleInfo.note}
+                              className="inline-flex items-center"
+                            >
+                              <StatusBadge
+                                label={scheduleInfo.badgeLabel}
+                                variant={scheduleInfo.state === 'deferred_window' ? 'info' : 'success'}
+                              />
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-slate-600 dark:text-slate-400">
                           {item.advisorySummary}
                         </p>
+                        {scheduleInfo && (
+                          <p className="text-[11px] text-sky-700 dark:text-sky-300">
+                            {scheduleInfo.note}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">

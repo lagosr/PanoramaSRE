@@ -2023,8 +2023,9 @@ impl SreDatabase {
                 _ => "L2_SELF_HEAL",
             };
 
-            let prevented_alert =
-                decision == "SUPPRESSED_BENIGN" || decision == "RECOVERED_ON_RETRY";
+            let prevented_alert = decision == "SUPPRESSED_BENIGN"
+                || decision == "RECOVERED_ON_RETRY"
+                || decision == "SUPPRESSED_OTTO_OWNED";
             let is_promoted = decision == "PROMOTED_CONFIRMED";
 
             summary.total_autonomous_count += 1;
