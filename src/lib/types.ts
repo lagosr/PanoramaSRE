@@ -2176,6 +2176,7 @@ export interface OttoAutonomousSummary {
   soaksVerifiedCount: number;
   collectorRecoveriesCount: number;
   promotedConfirmedCount: number;
+  stateChangesCount?: number;
 }
 
 export interface OttoReasoningEvidenceKv {
@@ -2210,6 +2211,9 @@ export interface OttoAutonomousActionItem {
   evaluationMode?: 'DETERMINISTIC_GATE' | 'POLICY_KERNEL' | 'LLM_AND_POLICY' | string;
   thinkingSummaryMd?: string | null;
   reasoningSteps?: OttoAutonomousReasoningStep[];
+  mutatedState?: boolean;
+  impactDomain?: 'DATA' | 'SYSTEM' | 'SITE' | 'NONE' | string;
+  executionDurationMs?: number | null;
 }
 
 export interface OttoAutonomousOverviewDto {

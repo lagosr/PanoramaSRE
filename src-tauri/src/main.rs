@@ -7929,6 +7929,222 @@ mod tests {
     }
 
     #[test]
+    fn test_autonomous_overview_classifies_state_changes_includes_l3_and_sanitizes_verify_step() {
+        let db = SreDatabase::new(":memory:").expect("init in-memory db");
+
+        // 1. L2 cloudflared upgrade (SITE change) with realistic trace steps including raw JSON OUTCOME_VERIFY title
+        let cf_trace = db
+            .create_otto_trace_run(
+                "STEADY_STATE_SWEEP",
+                "INFRA",
+                Some("wsh"),
+                Some("deterministic"),
+                Some("NONE"),
+            )
+            .unwrap();
+        db.append_otto_trace_step(
+            &cf_trace,
+            0,
+            "POLICY_KERNEL",
+            "Execution-time Policy Kernel re-check -> AllowL2Auto",
+            "OK",
+            1,
+            None,
+            Some(r#"{"actionId":"upgrade_cloudflared_tunnel","assetSlug":"wsh"}"#),
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &cf_trace,
+            1,
+            "EXECUTE",
+            "Cloudflare Tunnel upgraded & verified cleanly (cloudflared running 2026.12.2).",
+            "OK",
+            15562,
+            None,
+            Some(r#"{"actionId":"upgrade_cloudflared_tunnel","assetSlug":"wsh","jobId":"job-cf-1"}"#),
+        )
+        .unwrap();
+        db.append_otto_trace_step(
+            &cf_trace,
+            2,
+            "OUTCOME_VERIFY",
+            r#"{"exitCode":0,"latestVersion":"2026.12.2","outputTail":["Active Version  : 2026.12.2","Container Status: cloudflared: Up 3 seconds"],"runningVersion":"2026.12.2","updateAvailable":false,"verified":true}"#,
+            "OK",
+            0,
+            None,
+            Some(r#"{"completedAt":"2026-12-18T09:05:15Z","durationMs":15562,"execDetail":"Cloudflare Tunnel upgraded & verified cleanly."}"#),
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("upgrade_cloudflared_tunnel"),
+            Some("wsh"),
+            "EXECUTED_L2",
+            r#"{"exitCode":0,"runningVersion":"2026.12.2","latestVersion":"2026.12.2","verified":true}"#,
+            Some(&cf_trace),
+        )
+        .unwrap();
+
+        // 2. L3 approved execution (SYSTEM change) MUST appear & increment state_changes_count without inflating l2_self_heals_count
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("wsh_apt_dist_upgrade"),
+            Some("wsh"),
+            "EXECUTED_L3",
+            r#"{"exitCode":0,"rebootRequired":false,"verified":true}"#,
+            None,
+        )
+        .unwrap();
+
+        // 3. GFS backup execution (DATA change)
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("run_gfs_backup"),
+            Some("backup:gfs"),
+            "EXECUTED_L2",
+            "[INFO] Backup Run Completed with status: Success",
+            None,
+        )
+        .unwrap();
+
+        // 4. SOAK_ROLLBACK & WAF_TTL_RECONCILE (SITE changes)
+        db.append_otto_audit(
+            "SOAK_ROLLBACK",
+            Some("rollback_n3_db_safe"),
+            Some("spendy"),
+            "ROLLED_BACK",
+            "Auto-rolled back broken deploy",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "WAF_TTL_RECONCILE",
+            Some("apply_cf_temp_challenge"),
+            Some("panoramadr.com"),
+            "EXPIRED_REVERTED",
+            "Expired 30m managed challenge lease reverted cleanly",
+            None,
+        )
+        .unwrap();
+
+        // 5. Non-mutating entries (NONE)
+        db.append_otto_audit(
+            "PRE_ELEVATION_TRIAGE",
+            Some("upgrade_cloudflared_tunnel"),
+            Some("update:cloudflared"),
+            "SUPPRESSED_OTTO_OWNED",
+            "Pushover alert suppressed",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "MAINTENANCE_DEFERRED",
+            Some("upgrade_cloudflared_tunnel"),
+            Some("wsh"),
+            "DEFERRED",
+            "Deferred to 02:00-04:00 window",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "SOAK_VERIFIED",
+            Some("rollback_n3_db_safe"),
+            Some("spendy"),
+            "HEALTHY_VERIFIED",
+            "Post-deploy soak verified",
+            None,
+        )
+        .unwrap();
+        db.append_otto_audit(
+            "ACTION_EXECUTION",
+            Some("wsh_apt_dist_upgrade"),
+            Some("wsh"),
+            "FAILED",
+            r#"{"exitCode":255,"verified":false}"#,
+            None,
+        )
+        .unwrap();
+
+        let overview = db.get_otto_autonomous_overview(50, None).unwrap();
+
+        assert_eq!(overview.summary.state_changes_count, 5);
+        assert_eq!(overview.summary.l2_self_heals_count, 2);
+
+        let cf_item = overview
+            .items
+            .iter()
+            .find(|i| i.action_id.as_deref() == Some("upgrade_cloudflared_tunnel") && i.decision == "EXECUTED_L2")
+            .expect("cf L2 execution");
+        assert!(cf_item.mutated_state);
+        assert_eq!(cf_item.impact_domain, "SITE");
+        assert_eq!(cf_item.execution_duration_ms, Some(15562));
+
+        // Verify OUTCOME_VERIFY raw JSON title sanitization + merged outputTail in payload_json
+        let verify_step = cf_item
+            .reasoning_steps
+            .iter()
+            .find(|s| s.step_type == "OUTCOME_VERIFY")
+            .expect("OUTCOME_VERIFY step");
+        assert!(
+            verify_step.title.starts_with("Outcome Verification"),
+            "Expected sanitized OUTCOME_VERIFY title, got: {}",
+            verify_step.title
+        );
+        assert!(!verify_step.title.trim_start().starts_with('{'));
+        assert!(verify_step.evidence.iter().any(|kv| kv.label == "Exit Code" && kv.value == "0"));
+        assert!(verify_step.evidence.iter().any(|kv| kv.label == "Verified" && kv.value == "Yes"));
+        assert!(verify_step.evidence.iter().any(|kv| kv.label == "Running Version" && kv.value == "2026.12.2"));
+        assert!(verify_step
+            .payload_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("outputTail"));
+
+        let l3_item = overview
+            .items
+            .iter()
+            .find(|i| i.action_id.as_deref() == Some("wsh_apt_dist_upgrade") && i.decision == "EXECUTED_L3")
+            .expect("L3 apt upgrade execution should be included");
+        assert!(l3_item.mutated_state);
+        assert_eq!(l3_item.impact_domain, "SYSTEM");
+        assert!(l3_item.title.starts_with("L3 Approved Execution:"));
+
+        let backup_item = overview
+            .items
+            .iter()
+            .find(|i| i.action_id.as_deref() == Some("run_gfs_backup"))
+            .expect("backup item");
+        assert!(backup_item.mutated_state);
+        assert_eq!(backup_item.impact_domain, "DATA");
+
+        let rollback_item = overview
+            .items
+            .iter()
+            .find(|i| i.event_type == "SOAK_ROLLBACK")
+            .expect("soak rollback item");
+        assert!(rollback_item.mutated_state);
+        assert_eq!(rollback_item.impact_domain, "SITE");
+
+        let waf_item = overview
+            .items
+            .iter()
+            .find(|i| i.event_type == "WAF_TTL_RECONCILE")
+            .expect("waf revert item");
+        assert!(waf_item.mutated_state);
+        assert_eq!(waf_item.impact_domain, "SITE");
+
+        for non_mut in overview.items.iter().filter(|i| {
+            matches!(
+                i.decision.as_str(),
+                "SUPPRESSED_OTTO_OWNED" | "DEFERRED" | "HEALTHY_VERIFIED" | "FAILED"
+            )
+        }) {
+            assert!(!non_mut.mutated_state, "Expected non-mutating: {:?}", non_mut.decision);
+            assert_eq!(non_mut.impact_domain, "NONE");
+        }
+    }
+
+    #[test]
     fn test_slice2_backup_grace_window_and_missed_backup_debounce() {
         use chrono::TimeZone;
         use panorama_sre_lib::commands::ledger::compute_7d_window;

@@ -159,6 +159,141 @@ export function evidenceToneClass(tone?: string | null): string {
   }
 }
 
+export interface NormalizedTraceStepPresentation {
+  headline: string;
+  detail: string;
+  evidence: OttoReasoningEvidenceKv[];
+  commandOutput: string | null;
+  prettyPayload: string | null;
+}
+
+function summarizeReceiptObject(obj: Record<string, unknown>): string {
+  if (typeof obj.summary === 'string' && obj.summary.trim()) {
+    return obj.summary.trim();
+  }
+  if (typeof obj.detail === 'string' && obj.detail.trim()) {
+    return obj.detail.trim();
+  }
+  if (typeof obj.execDetail === 'string' && obj.execDetail.trim()) {
+    return obj.execDetail.trim();
+  }
+  const parts: string[] = [];
+  if (typeof obj.exitCode === 'number') {
+    parts.push(`Exit ${obj.exitCode}`);
+  }
+  if (typeof obj.verified === 'boolean') {
+    parts.push(obj.verified ? 'Verified PASS' : 'Verification FAILED');
+  }
+  if (typeof obj.rebootRequired === 'boolean') {
+    parts.push(obj.rebootRequired ? 'Reboot required' : 'No reboot required');
+  }
+  if (typeof obj.runningVersion === 'string' && obj.runningVersion.trim()) {
+    parts.push(`Running ${obj.runningVersion.trim()}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Structured step verification recorded';
+}
+
+function tryParseJsonObject(raw?: string | null): Record<string, unknown> | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return null;
+}
+
+function extractOutputTail(obj: Record<string, unknown> | null): string | null {
+  if (!obj) return null;
+  const tail = obj.outputTail;
+  if (!Array.isArray(tail)) return null;
+  const lines = tail.filter((line): line is string => typeof line === 'string');
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
+/**
+ * Normalizes trace/reasoning steps whose `title` or `payloadJson` contains raw JSON receipts
+ * (e.g., `OUTCOME_VERIFY`) into a clean human-readable headline, merged evidence chips,
+ * terminal command output (`outputTail`), and pretty-printed JSON payload.
+ */
+export function normalizeTraceStepPresentation(step: {
+  stepType: string;
+  title: string;
+  detail?: string | null;
+  evidence?: OttoReasoningEvidenceKv[];
+  payloadJson?: string | null;
+}): NormalizedTraceStepPresentation {
+  const titleObj = tryParseJsonObject(step.title);
+  const payloadObj = tryParseJsonObject(step.payloadJson);
+
+  const headline = titleObj
+    ? step.stepType.trim().toUpperCase() === 'OUTCOME_VERIFY'
+      ? `Outcome Verification · ${summarizeReceiptObject(titleObj)}`
+      : summarizeReceiptObject(titleObj)
+    : step.title;
+
+  let mergedPayloadObj: Record<string, unknown> | null = null;
+  if (titleObj && payloadObj) {
+    mergedPayloadObj = { ...titleObj, ...payloadObj };
+  } else if (payloadObj) {
+    mergedPayloadObj = payloadObj;
+  } else if (titleObj) {
+    mergedPayloadObj = titleObj;
+  }
+
+  const commandOutput = extractOutputTail(mergedPayloadObj) ?? extractOutputTail(titleObj);
+
+  const evidence: OttoReasoningEvidenceKv[] = [];
+  const seenLabels = new Set<string>();
+  const pushEvidenceList = (list: OttoReasoningEvidenceKv[]) => {
+    for (const kv of list) {
+      if (evidence.length >= 12) break;
+      if (!seenLabels.has(kv.label)) {
+        seenLabels.add(kv.label);
+        evidence.push(kv);
+      }
+    }
+  };
+  if (step.evidence && step.evidence.length > 0) {
+    pushEvidenceList(step.evidence);
+  }
+  if (titleObj) {
+    pushEvidenceList(parseTraceStepEvidence(JSON.stringify(titleObj)));
+  }
+  if (payloadObj) {
+    pushEvidenceList(parseTraceStepEvidence(JSON.stringify(payloadObj)));
+  }
+
+  const trimmedDetail = (step.detail || '').trim();
+  const execDetail =
+    payloadObj && typeof payloadObj.execDetail === 'string' && payloadObj.execDetail.trim()
+      ? payloadObj.execDetail.trim()
+      : null;
+  const detail =
+    execDetail ??
+    (trimmedDetail && !tryParseJsonObject(trimmedDetail)
+      ? trimmedDetail
+      : summarizeReceiptObject(mergedPayloadObj ?? {}));
+
+  const prettyPayload = mergedPayloadObj
+    ? JSON.stringify(mergedPayloadObj, null, 2)
+    : step.payloadJson && step.payloadJson.trim()
+    ? step.payloadJson.trim()
+    : null;
+
+  return {
+    headline,
+    detail,
+    evidence,
+    commandOutput,
+    prettyPayload,
+  };
+}
+
 interface OttoTraceInspectorDrawerProps {
   traceRunId: string | null;
   isOpen: boolean;
@@ -437,7 +572,12 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
                 </div>
 
                 {detail.steps.map((step) => {
-                  const stepEvidence = parseTraceStepEvidence(step.structuredPayloadJson);
+                  const presented = normalizeTraceStepPresentation({
+                    stepType: step.stepType,
+                    title: step.title,
+                    detail: step.thinkingSummaryMd,
+                    payloadJson: step.structuredPayloadJson,
+                  });
                   return (
                     <div
                       key={step.id}
@@ -450,7 +590,7 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
                           </span>
                           {stepIcon(step.stepType)}
                           <span className="text-xs font-bold text-slate-900 dark:text-slate-100 break-words">
-                            {step.title}
+                            {presented.headline}
                           </span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0 tabular-nums">
@@ -461,9 +601,9 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
                         </div>
                       </div>
 
-                      {stepEvidence.length > 0 && (
+                      {presented.evidence.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {stepEvidence.map((kv, kvIdx) => (
+                          {presented.evidence.map((kv, kvIdx) => (
                             <span
                               key={`${step.id}-kv-${kvIdx}`}
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono tabular-nums ${evidenceToneClass(kv.tone)}`}
@@ -472,6 +612,17 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
                               <span className="font-semibold">{kv.value}</span>
                             </span>
                           ))}
+                        </div>
+                      )}
+
+                      {presented.commandOutput && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            Command / Verification Output
+                          </div>
+                          <pre className="p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto whitespace-pre-wrap">
+                            {presented.commandOutput}
+                          </pre>
                         </div>
                       )}
 
@@ -490,19 +641,13 @@ export const OttoTraceInspectorDrawer: React.FC<OttoTraceInspectorDrawerProps> =
                         </div>
                       )}
 
-                      {step.structuredPayloadJson && (
+                      {presented.prettyPayload && (
                         <details className="group" open={verbosity === 'verbose'}>
                           <summary className="text-[11px] font-mono text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer select-none">
                             Inspect Structured Step Payload (JSON)
                           </summary>
                           <pre className="mt-2 p-3 rounded-xl bg-slate-50 dark:bg-[#050b14] border border-slate-200/90 dark:border-slate-800 text-emerald-900 dark:text-emerald-400 font-mono text-xs overflow-x-auto max-h-64 overflow-y-auto">
-                            {(() => {
-                              try {
-                                return JSON.stringify(JSON.parse(step.structuredPayloadJson), null, 2);
-                              } catch {
-                                return step.structuredPayloadJson;
-                              }
-                            })()}
+                            {presented.prettyPayload}
                           </pre>
                         </details>
                       )}

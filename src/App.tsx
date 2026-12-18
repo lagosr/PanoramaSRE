@@ -1643,7 +1643,7 @@ export const App: React.FC = () => {
     setIsLoadingOttoAutonomous(true);
     try {
       const dto = await invoke<OttoAutonomousOverviewDto>('get_otto_autonomous_actions', {
-        limit: 100,
+        limit: 250,
       });
       setOttoAutonomousOverview(dto ?? null);
     } catch (err) {
@@ -1673,7 +1673,7 @@ export const App: React.FC = () => {
           invoke<OttoProposalRow[]>('get_otto_proposals', { limit: 80 }),
           invoke<OttoSoakSessionRow[]>('get_otto_soak_sessions', { limit: 25 }),
           invoke<OttoDefenseOverviewDto>('get_otto_defense_overview').catch(() => null),
-          invoke<OttoAutonomousOverviewDto>('get_otto_autonomous_actions', { limit: 100 }).catch(
+          invoke<OttoAutonomousOverviewDto>('get_otto_autonomous_actions', { limit: 250 }).catch(
             () => null
           ),
         ]);

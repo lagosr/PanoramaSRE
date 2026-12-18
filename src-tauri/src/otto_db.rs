@@ -273,6 +273,8 @@ pub struct OttoAutonomousSummary {
     pub soaks_verified_count: usize,
     pub collector_recoveries_count: usize,
     pub promoted_confirmed_count: usize,
+    #[serde(default)]
+    pub state_changes_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -321,6 +323,12 @@ pub struct OttoAutonomousActionItem {
     pub thinking_summary_md: Option<String>,
     #[serde(default)]
     pub reasoning_steps: Vec<OttoAutonomousReasoningStep>,
+    #[serde(default)]
+    pub mutated_state: bool,
+    #[serde(default)]
+    pub impact_domain: String, // "DATA" | "SYSTEM" | "SITE" | "NONE"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1989,7 +1997,7 @@ impl SreDatabase {
             "SELECT id, event_type, action_id, asset_slug, decision, reason, trace_run_id, created_at
              FROM agent_audit_ledger
              WHERE event_type IN ('PRE_ELEVATION_TRIAGE', 'MAINTENANCE_DEFERRED')
-                OR (event_type = 'ACTION_EXECUTION' AND decision IN ('EXECUTED_L2', 'ROLLED_BACK', 'VERIFIED', 'FAILED'))
+                OR (event_type = 'ACTION_EXECUTION' AND decision IN ('EXECUTED_L2', 'EXECUTED_L3', 'ROLLED_BACK', 'VERIFIED', 'FAILED'))
                 OR event_type IN ('SOAK_VERIFIED', 'SOAK_ROLLBACK', 'WAF_TTL_RECONCILE', 'WAF_LEASE_AUTO_REVERTED')
              ORDER BY created_at DESC
              LIMIT 1000",
@@ -2046,7 +2054,13 @@ impl SreDatabase {
                 || decision == "SUPPRESSED_OTTO_OWNED";
             let is_promoted = decision == "PROMOTED_CONFIRMED";
 
+            let (mutated_state, impact_domain) =
+                classify_autonomous_impact(&event_type, action_id.as_deref(), &decision);
+
             summary.total_autonomous_count += 1;
+            if mutated_state {
+                summary.state_changes_count += 1;
+            }
             if prevented_alert {
                 summary.suppressed_alerts_count += 1;
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(created_at.trim()) {
@@ -2065,7 +2079,11 @@ impl SreDatabase {
             if is_promoted {
                 summary.promoted_confirmed_count += 1;
             }
-            if category == "L2_SELF_HEAL" && decision != "FAILED" && decision != "DEFERRED" {
+            if category == "L2_SELF_HEAL"
+                && decision != "FAILED"
+                && decision != "DEFERRED"
+                && decision != "EXECUTED_L3"
+            {
                 summary.l2_self_heals_count += 1;
             }
             if event_type == "SOAK_VERIFIED" {
@@ -2150,6 +2168,14 @@ impl SreDatabase {
                         asset_slug.as_deref().unwrap_or("collector")
                     ),
                     Some("triage_smoke_recheck") => "Smoke Failure Re-Check & RCA".to_string(),
+                    Some("run_gfs_backup") if category == "L2_SELF_HEAL" && decision == "EXECUTED_L3" => {
+                        "L3 Approved Execution: Automated GFS Database Backup".to_string()
+                    }
+                    Some(act) if category == "L2_SELF_HEAL" && decision == "EXECUTED_L3" => format!(
+                        "L3 Approved Execution: {} ({})",
+                        act,
+                        asset_slug.as_deref().unwrap_or("suite")
+                    ),
                     Some("run_gfs_backup") if category == "L2_SELF_HEAL" => {
                         "L2 Self-Heal: Automated GFS Database Backup".to_string()
                     }
@@ -2193,6 +2219,9 @@ impl SreDatabase {
                 evaluation_mode: String::new(),
                 thinking_summary_md: None,
                 reasoning_steps: Vec::new(),
+                mutated_state,
+                impact_domain: impact_domain.to_string(),
+                execution_duration_ms: None,
             });
         }
         drop(stmt);
@@ -2225,6 +2254,8 @@ impl SreDatabase {
             let mut hydrated_steps: Vec<OttoAutonomousReasoningStep> = Vec::new();
             let mut thought_blocks: Vec<String> = Vec::new();
             let mut has_llm_thinking = false;
+            let mut exec_step_duration_ms: Option<i64> = None;
+            let mut total_step_duration_ms: i64 = 0;
 
             if let Some(ref tid) = item.trace_run_id {
                 let step_rows = step_stmt.query_map(params![tid], |r| {
@@ -2240,7 +2271,13 @@ impl SreDatabase {
                 })?;
 
                 for sr in step_rows {
-                    let (step_type, title, status, thinking_opt, payload_opt, duration_ms, created_at) = sr?;
+                    let (step_type, raw_title, status, thinking_opt, payload_opt, duration_ms, created_at) = sr?;
+                    if duration_ms > 0 {
+                        total_step_duration_ms += duration_ms;
+                        if step_type.eq_ignore_ascii_case("EXECUTE") && exec_step_duration_ms.is_none() {
+                            exec_step_duration_ms = Some(duration_ms);
+                        }
+                    }
                     if step_type.eq_ignore_ascii_case("LLM_THINKING")
                         || thinking_opt
                             .as_deref()
@@ -2255,35 +2292,97 @@ impl SreDatabase {
                             thought_blocks.push(trimmed.to_string());
                         }
                     }
+
+                    let trimmed_title = raw_title.trim();
+                    let title_is_json = trimmed_title.starts_with('{') && trimmed_title.ends_with('}');
+                    let title_summary = if title_is_json {
+                        Some(summarize_trace_payload(trimmed_title))
+                    } else {
+                        None
+                    };
+                    let clean_title = if let Some(ref sum) = title_summary {
+                        if step_type.eq_ignore_ascii_case("OUTCOME_VERIFY") {
+                            format!("Outcome Verification · {}", sum)
+                        } else {
+                            sum.clone()
+                        }
+                    } else {
+                        raw_title.clone()
+                    };
+
+                    let merged_payload_opt = match (title_is_json, payload_opt.as_deref()) {
+                        (true, Some(p)) => {
+                            if let (
+                                Ok(serde_json::Value::Object(title_map)),
+                                Ok(serde_json::Value::Object(mut payload_map)),
+                            ) = (
+                                serde_json::from_str::<serde_json::Value>(trimmed_title),
+                                serde_json::from_str::<serde_json::Value>(p.trim()),
+                            ) {
+                                for (k, v) in title_map {
+                                    payload_map.entry(k).or_insert(v);
+                                }
+                                serde_json::to_string(&serde_json::Value::Object(payload_map)).ok().or_else(|| payload_opt.clone())
+                            } else {
+                                payload_opt.clone()
+                            }
+                        }
+                        (true, None) => Some(trimmed_title.to_string()),
+                        (false, _) => payload_opt.clone(),
+                    };
+
                     let detail = thinking_opt
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string())
                         .or_else(|| {
-                            payload_opt
+                            merged_payload_opt
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(|s| summarize_trace_payload(s))
+                                .map(summarize_trace_payload)
                         })
-                        .unwrap_or_else(|| title.clone());
-                    let evidence = payload_opt
-                        .as_deref()
-                        .map(extract_evidence_kvs_from_json)
-                        .unwrap_or_default();
+                        .or_else(|| title_summary.clone())
+                        .unwrap_or_else(|| clean_title.clone());
+
+                    let mut evidence: Vec<OttoReasoningEvidenceKv> = Vec::new();
+                    let mut seen_labels = std::collections::HashSet::<String>::new();
+                    if title_is_json {
+                        for kv in extract_evidence_kvs_from_json(trimmed_title) {
+                            if evidence.len() < 12 && seen_labels.insert(kv.label.clone()) {
+                                evidence.push(kv);
+                            }
+                        }
+                    }
+                    if let Some(ref p) = merged_payload_opt {
+                        for kv in extract_evidence_kvs_from_json(p) {
+                            if evidence.len() < 12 && seen_labels.insert(kv.label.clone()) {
+                                evidence.push(kv);
+                            }
+                        }
+                    }
+
                     hydrated_steps.push(OttoAutonomousReasoningStep {
                         step_type,
-                        title,
+                        title: clean_title,
                         detail,
                         status,
                         duration_ms: Some(duration_ms),
                         evidence,
-                        payload_json: payload_opt,
+                        payload_json: merged_payload_opt,
                         created_at: Some(created_at),
                     });
                 }
             }
+
+            item.execution_duration_ms = exec_step_duration_ms.or_else(|| {
+                if total_step_duration_ms > 0 {
+                    Some(total_step_duration_ms)
+                } else {
+                    None
+                }
+            });
 
             if !hydrated_steps.is_empty() {
                 item.evaluation_mode = if has_llm_thinking {
@@ -3747,6 +3846,13 @@ fn summarize_trace_payload(raw: &str) -> String {
             {
                 return detail.trim().to_string();
             }
+            if let Some(exec_detail) = v
+                .get("execDetail")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return exec_detail.trim().to_string();
+            }
             let mut parts = Vec::new();
             if let Some(code) = v.get("exitCode").and_then(|x| x.as_i64()) {
                 parts.push(format!("Exit code {}", code));
@@ -3771,6 +3877,13 @@ fn summarize_trace_payload(raw: &str) -> String {
                     .to_string(),
                 );
             }
+            if let Some(rv) = v
+                .get("runningVersion")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("Running {}", rv.trim()));
+            }
             if !parts.is_empty() {
                 return parts.join(" · ");
             }
@@ -3782,6 +3895,62 @@ fn summarize_trace_payload(raw: &str) -> String {
     } else {
         clean
     }
+}
+
+pub fn classify_autonomous_impact(
+    event_type: &str,
+    action_id: Option<&str>,
+    decision: &str,
+) -> (bool, &'static str) {
+    if matches!(
+        event_type,
+        "PRE_ELEVATION_TRIAGE" | "MAINTENANCE_DEFERRED" | "SOAK_VERIFIED"
+    ) || matches!(
+        decision,
+        "DEFERRED"
+            | "FAILED"
+            | "SUPPRESSED_BENIGN"
+            | "SUPPRESSED_OTTO_OWNED"
+            | "RECOVERED_ON_RETRY"
+            | "PROMOTED_CONFIRMED"
+            | "HEALTHY_VERIFIED"
+            | "SKIPPED"
+    ) {
+        return (false, "NONE");
+    }
+
+    if matches!(
+        event_type,
+        "SOAK_ROLLBACK" | "WAF_TTL_RECONCILE" | "WAF_LEASE_AUTO_REVERTED"
+    ) {
+        return (true, "SITE");
+    }
+
+    if event_type == "ACTION_EXECUTION"
+        && matches!(
+            decision,
+            "EXECUTED_L2" | "EXECUTED_L3" | "VERIFIED" | "ROLLED_BACK"
+        )
+    {
+        return match action_id {
+            Some("run_gfs_backup") | Some("stage_worktree_patch") => (true, "DATA"),
+            Some("wsh_apt_dist_upgrade") | Some("wsh_reboot_host") | Some("prune_buildkit_cache") => {
+                (true, "SYSTEM")
+            }
+            Some("upgrade_cloudflared_tunnel")
+            | Some("restart_container")
+            | Some("restart_tier0_hard_down")
+            | Some("rollback_n3_db_safe")
+            | Some("renew_ssl_cert")
+            | Some("apply_cf_temp_challenge")
+            | Some("apply_cf_permanent_waf")
+            | Some("deploy_verified_patch") => (true, "SITE"),
+            Some("run_smoke_recheck") | Some("create_bug_handoff") => (false, "NONE"),
+            _ => (true, "SYSTEM"),
+        };
+    }
+
+    (false, "NONE")
 }
 
 pub fn build_deterministic_triage_reasoning(
