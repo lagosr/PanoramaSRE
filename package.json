@@ -18,7 +18,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@lagosr/panorama-ui-kit": "^0.13.3",
+    "@lagosr/panorama-ui-kit": "^0.13.4",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.0.1",
     "@tauri-apps/plugin-fs": "^2.0.1",
