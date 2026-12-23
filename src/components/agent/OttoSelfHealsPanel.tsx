@@ -1318,6 +1318,60 @@ export const OttoSelfHealsPanel: React.FC<OttoSelfHealsPanelProps> = ({
                         </div>
                       )}
 
+                      {/* Plain-English Takeaway Callout */}
+                      {(() => {
+                        const isActionable =
+                          item.decision === 'PROMOTED_CONFIRMED' ||
+                          item.decision === 'FAILED' ||
+                          item.decision === 'ROLLED_BACK' ||
+                          item.decision === 'DEFERRED';
+                        const suggestedNextStep =
+                          item.decision === 'PROMOTED_CONFIRMED'
+                            ? 'Action needed: Otto confirmed this issue persists after re-checking — review the alert and remediate or approve a follow-up fix.'
+                            : item.decision === 'FAILED'
+                            ? 'Action needed: Automatic execution failed — inspect the error output below or hand off to Antigravity.'
+                            : item.decision === 'ROLLED_BACK'
+                            ? 'Review recommended: Otto rolled this change back automatically to keep the service healthy — verify root cause before retrying.'
+                            : item.decision === 'DEFERRED'
+                            ? 'No immediate action needed: Otto queued this change for the next maintenance window (or execute manually if urgent).'
+                            : item.preventedAlert
+                            ? 'No action needed: Otto verified this was transient/owned and prevented an unnecessary alert.'
+                            : 'No action needed: Otto completed this step and recorded the outcome below.';
+                        return (
+                          <div
+                            data-testid={`selfheal-takeaway-${item.id}`}
+                            className={`rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 grid grid-cols-1 md:grid-cols-2 gap-3 ${
+                              isActionable
+                                ? 'border-l-4 border-l-amber-500'
+                                : 'border-l-4 border-l-emerald-500'
+                            }`}
+                          >
+                            <div className="space-y-0.5">
+                              <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                                What Was Found / Done
+                              </div>
+                              <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+                                {formatted.summary}
+                              </p>
+                            </div>
+                            <div className="space-y-0.5">
+                              <div
+                                className={`text-[10px] font-mono font-bold uppercase tracking-wider ${
+                                  isActionable
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                Suggested Next Step
+                              </div>
+                              <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+                                {suggestedNextStep}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {reasoning.thinkingSummaryMd && verbosity !== 'compact' && (
                         <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
                           <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--color-accent-text)]">

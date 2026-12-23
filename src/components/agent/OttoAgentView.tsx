@@ -68,6 +68,7 @@ import {
 } from './OttoUpgradeRadarPanel';
 import { OttoIcon } from './OttoAvatar';
 import { OttoTraceInspectorDrawer } from './OttoTraceInspectorDrawer';
+import { summarizeTraceListItem } from '../../lib/otto-trace-summary';
 
 export type OttoSubView =
   | 'ask'
@@ -1412,60 +1413,76 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {traces.map((t) => (
-                  <div
-                    key={t.id}
-                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusBadge
-                          label={t.finalState}
-                          variant={
-                            t.finalState === 'COMPLETED'
-                              ? 'success'
-                              : t.finalState === 'FAILED'
-                              ? 'danger'
-                              : 'warning'
-                          }
-                        />
-                        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
-                          {t.triggerKind} · {t.domain}
-                        </span>
-                        {t.modelUsed && (
-                          <span className="text-[11px] font-mono text-[var(--color-accent-text)] font-semibold">
-                            {t.modelUsed} ({t.thinkingLevel || 'auto'})
-                          </span>
-                        )}
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {t.outcomeSummary}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        <span>{t.id}</span>
-                        <span>
-                          Tokens: {t.inputTokens} in / {t.outputTokens} out /{' '}
-                          <strong className="text-[var(--color-accent-text)]">
-                            {t.thoughtTokens} thought
-                          </strong>
-                        </span>
-                        <span>{(t.durationMs / 1000).toFixed(2)}s</span>
-                        <span title={formatLocalDateTime(t.startedAt)}>
-                          {formatRelativeTime(t.startedAt)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setInspectedTraceId(t.id)}
-                      className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                {traces.map((t) => {
+                  const rowSummary = summarizeTraceListItem(t);
+                  return (
+                    <div
+                      key={t.id}
+                      className={`p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                        rowSummary.needsAttention
+                          ? 'border-slate-200 dark:border-slate-800 border-l-4 border-l-amber-500'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
                     >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>Inspect Trace &amp; Thinking</span>
-                    </button>
-                  </div>
-                ))}
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge
+                            label={t.finalState}
+                            variant={
+                              t.finalState === 'COMPLETED'
+                                ? 'success'
+                                : t.finalState === 'FAILED'
+                                ? 'danger'
+                                : 'warning'
+                            }
+                          />
+                          {rowSummary.badgeLabel && (
+                            <StatusBadge
+                              label={rowSummary.badgeLabel}
+                              variant={rowSummary.badgeVariant}
+                            />
+                          )}
+                          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                            {t.triggerKind} · {t.domain}
+                          </span>
+                          {t.modelUsed && (
+                            <span className="text-[11px] font-mono text-[var(--color-accent-text)] font-semibold">
+                              {t.modelUsed} ({t.thinkingLevel || 'auto'})
+                            </span>
+                          )}
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {rowSummary.label}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-600 dark:text-slate-400">
+                          {rowSummary.subtitle}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>{t.id}</span>
+                          <span>
+                            Tokens: {t.inputTokens} in / {t.outputTokens} out /{' '}
+                            <strong className="text-[var(--color-accent-text)]">
+                              {t.thoughtTokens} thought
+                            </strong>
+                          </span>
+                          <span>{(t.durationMs / 1000).toFixed(2)}s</span>
+                          <span title={formatLocalDateTime(t.startedAt)}>
+                            {formatRelativeTime(t.startedAt)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setInspectedTraceId(t.id)}
+                        className={`${rowSummary.needsAttention ? 'btn-tonal' : 'btn-secondary'} text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0`}
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>View Summary &amp; Trace</span>
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

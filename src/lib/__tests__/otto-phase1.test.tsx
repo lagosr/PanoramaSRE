@@ -263,7 +263,7 @@ describe('Otto AI SRE — Phase 1 UI, Avatar, Global Pill & Console Isolation', 
       />
     );
     expect(tracesHtml).toContain('310 thought');
-    expect(tracesHtml).toContain('Inspect Trace &amp; Thinking');
+    expect(tracesHtml).toContain('View Summary &amp; Trace');
 
     const approvalsHtml = renderToStaticMarkup(
       <OttoAgentView
