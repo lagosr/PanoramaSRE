@@ -2251,31 +2251,11 @@ pub enum DomainProfile {
     ApexMonitor,
 }
 
-fn strip_host_port(raw: &str) -> &str {
-    let h = raw.trim().trim_end_matches('.');
-    // Preserve bracketed IPv6 literals ([::1]:8080 -> ::1)
-    if let Some(rest) = h.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return &rest[..end];
-        }
-    }
-    // Strip trailing :port for IPv4 / DNS hostnames (single colon)
-    if let Some(idx) = h.rfind(':') {
-        if !h[..idx].contains(':') && h[idx + 1..].chars().all(|c| c.is_ascii_digit()) {
-            return &h[..idx];
-        }
-    }
-    h
-}
-
 pub fn classify_host_sensitivity(host: &str) -> DomainProfile {
-    let h = strip_host_port(host).to_ascii_lowercase();
-    if h == "parakith.com" || h.ends_with(".parakith.com") {
-        DomainProfile::PublicWeb
-    } else if h == "panoramadr.com" || h == "www.panoramadr.com" {
-        DomainProfile::ApexMonitor
-    } else {
-        DomainProfile::StrictPrivate
+    match crate::threat_rules::CompiledThreatRules::default_bundled().classify_host(host) {
+        crate::threat_rules::RuleHostProfile::PublicWeb => DomainProfile::PublicWeb,
+        crate::threat_rules::RuleHostProfile::ApexMonitor => DomainProfile::ApexMonitor,
+        crate::threat_rules::RuleHostProfile::StrictPrivate => DomainProfile::StrictPrivate,
     }
 }
 
@@ -3825,16 +3805,14 @@ pub fn evaluate_stage0_triage_full(
                 && !ev.client_country.eq_ignore_ascii_case("US")
                 && ev.edge_status >= 200
             {
-                let path_lower = ev.path.trim().to_ascii_lowercase();
-                let is_cf_internal_edge_asset =
-                    ev.origin_status == 0 && path_lower.starts_with("/cdn-cgi/");
-                let is_edge_only_redirect =
-                    ev.origin_status == 0 && matches!(ev.edge_status, 301 | 308);
+                let rules = crate::threat_rules::load_active_threat_rules();
+                let is_ignored_edge_plumbing =
+                    rules.should_ignore_non_us_edge_event(&ev.path, ev.edge_status, ev.origin_status);
                 if blocked {
                     entry.strict_non_us_blocked += 1;
-                } else if is_cf_internal_edge_asset || is_edge_only_redirect {
-                    // Cloudflare error-page/JSD/RUM assets and pure edge HTTP->HTTPS redirects
-                    // never reach origin and must not trip STRICT_PRIVATE_NON_US_PROBE.
+                } else if is_ignored_edge_plumbing {
+                    // Declarative nonUsEdgeExclusions (e.g., /cdn-cgi/* and pure edge 301/308
+                    // redirects with originStatus=0) never reach origin.
                 } else {
                     entry.strict_non_us_unblocked += 1;
                     suspect_ips.insert(ev.client_ip.clone());
@@ -3842,7 +3820,7 @@ pub fn evaluate_stage0_triage_full(
                         suspect_asns.insert(ev.client_asn.clone());
                     }
                 }
-                if !is_cf_internal_edge_asset && !is_edge_only_redirect {
+                if !is_ignored_edge_plumbing {
                     if entry.non_us_paths.len() < 12 {
                         entry.non_us_paths.insert(ev.path.clone());
                     }
@@ -4909,26 +4887,6 @@ pub fn evaluate_stage0_triage_full(
             samples: Vec<UnifiCefEvent>,
         }
 
-        fn lookup_known_cloud_asn(ip_str: &str) -> Option<(&'static str, &'static str)> {
-            let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
-            let o = ip.octets();
-            // Google LLC (AS15169): 142.250.0.0/15, 172.217.0.0/16, 216.58.192.0/19, 108.177.0.0/17
-            if (o[0] == 142 && (o[1] == 250 || o[1] == 251))
-                || (o[0] == 172 && o[1] == 217)
-                || (o[0] == 216 && o[1] == 58 && o[2] >= 192 && o[2] <= 223)
-                || (o[0] == 108 && o[1] == 177 && o[2] <= 127)
-            {
-                return Some(("15169", "Google LLC"));
-            }
-            // Cloudflare (AS13335)
-            if (o[0] == 104 && (o[1] >= 16 && o[1] <= 31))
-                || (o[0] == 172 && (o[1] >= 64 && o[1] <= 71))
-            {
-                return Some(("13335", "Cloudflare, Inc."));
-            }
-            None
-        }
-
         let cef_cutoff = if wsh.hours > 0 {
             Some(now_ref_dt - ChronoDuration::hours(wsh.hours as i64))
         } else {
@@ -5201,39 +5159,28 @@ pub fn evaluate_stage0_triage_full(
                 (None, None) => String::new(),
             };
 
-            let (actor_asn, actor_as_org): (Option<String>, Option<String>) = grp
+            let active_rules = crate::threat_rules::load_active_threat_rules();
+            let (actor_asn, actor_as_org, is_known_cloud_asn): (Option<String>, Option<String>, bool) = grp
                 .src_ip
                 .as_deref()
-                .and_then(lookup_known_cloud_asn)
-                .map(|(asn, org)| (Some(asn.to_string()), Some(org.to_string())))
-                .unwrap_or((None, None));
+                .and_then(|ip| active_rules.lookup_cloud_asn(ip))
+                .map(|(asn, org, cloud)| (Some(asn.to_string()), Some(org.to_string()), cloud))
+                .unwrap_or((None, None, false));
 
-            let sig_lower = grp.sig_label.to_ascii_lowercase();
-            let policy_lower = grp
-                .policy_name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_cins_reputation = grp.ips_signature_id.as_deref() == Some("2403482")
-                || sig_lower.contains("et cins")
-                || sig_lower.contains("poor reputation ip")
-                || policy_lower.contains("cins army reputation");
+            let is_cins_reputation = active_rules.is_reputation_signature(
+                grp.ips_signature_id.as_deref(),
+                &grp.sig_label,
+                grp.policy_name.as_deref(),
+            );
             let dst_port_num = grp
                 .dst_port
                 .as_deref()
                 .and_then(|p| p.parse::<u16>().ok());
-            let is_ephemeral_dst = dst_port_num.map(|p| p >= 32768).unwrap_or(false);
-            let is_web_return_spt = !grp.sample_src_ports.is_empty()
-                && grp
-                    .sample_src_ports
-                    .iter()
-                    .all(|p| p == "443" || p == "80");
-            let is_wsh_server_dst = grp.dst_ip.as_deref() == Some("172.25.25.5");
-            let is_ephemeral_return_flow =
-                is_cins_reputation && is_ephemeral_dst && is_web_return_spt && !is_wsh_server_dst;
-            let is_known_cloud_asn = matches!(
-                actor_asn.as_deref(),
-                Some("15169" | "13335" | "16509" | "8075")
+            let is_ephemeral_return_flow = active_rules.is_ephemeral_return_flow(
+                is_cins_reputation,
+                grp.dst_ip.as_deref(),
+                dst_port_num,
+                &grp.sample_src_ports,
             );
             let flow_prefix = match (&grp.proto, grp.sample_src_ports.iter().next()) {
                 (Some(p), Some(sp)) => format!("{} spt={} ", p, sp),
@@ -5306,7 +5253,11 @@ pub fn evaluate_stage0_triage_full(
                     }
                 }
                 let sev = if is_ephemeral_return_flow {
-                    if is_known_cloud_asn { "LOW" } else { "MEDIUM" }
+                    if is_known_cloud_asn {
+                        active_rules.known_cloud_severity.as_str()
+                    } else {
+                        active_rules.unknown_asn_severity.as_str()
+                    }
                 } else if grp.is_ips {
                     "HIGH"
                 } else {

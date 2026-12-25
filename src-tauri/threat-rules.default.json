@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "packVersion": "1.0.0",
+  "hostProfiles": {
+    "publicWebDomains": [
+      "parakith.com"
+    ],
+    "apexMonitorDomains": [
+      "panoramadr.com",
+      "www.panoramadr.com"
+    ]
+  },
+  "nonUsEdgeExclusions": {
+    "ignorePathPrefixesWhenOriginZero": [
+      "/cdn-cgi/"
+    ],
+    "ignoreEdgeStatusesWhenOriginZero": [
+      301,
+      308
+    ]
+  },
+  "knownCloudAsns": [
+    { "cidr": "142.250.0.0/15", "asn": "15169", "asOrg": "Google LLC", "isKnownCloud": true },
+    { "cidr": "172.217.0.0/16", "asn": "15169", "asOrg": "Google LLC", "isKnownCloud": true },
+    { "cidr": "216.58.192.0/19", "asn": "15169", "asOrg": "Google LLC", "isKnownCloud": true },
+    { "cidr": "108.177.0.0/17", "asn": "15169", "asOrg": "Google LLC", "isKnownCloud": true },
+    { "cidr": "104.16.0.0/12", "asn": "13335", "asOrg": "Cloudflare, Inc.", "isKnownCloud": true },
+    { "cidr": "172.64.0.0/13", "asn": "13335", "asOrg": "Cloudflare, Inc.", "isKnownCloud": true }
+  ],
+  "cefReputationDampening": {
+    "signatureIds": [
+      "2403482"
+    ],
+    "signatureSubstrings": [
+      "et cins",
+      "poor reputation ip"
+    ],
+    "policySubstrings": [
+      "cins army reputation"
+    ],
+    "returnFlowSrcPorts": [
+      443,
+      80
+    ],
+    "ephemeralDstPortMin": 32768,
+    "knownCloudSeverity": "LOW",
+    "unknownAsnSeverity": "MEDIUM",
+    "protectedServerIps": [
+      "172.25.25.5"
+    ]
+  }
+}

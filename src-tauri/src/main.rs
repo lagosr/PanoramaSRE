@@ -9810,4 +9810,39 @@ mod tests {
         assert_eq!(ev["actorAsn"], "15169");
         assert_eq!(ev["isEphemeralReturnFlow"], true);
     }
+
+    #[test]
+    fn test_declarative_threat_rules_validation_and_hard_invariants() {
+        use panorama_sre_lib::threat_rules::{CompiledThreatRules, RuleHostProfile};
+
+        let bundled = CompiledThreatRules::default_bundled();
+        assert_eq!(bundled.pack_version, "1.0.0");
+        assert_eq!(bundled.sha256_hex.len(), 64);
+        assert_eq!(bundled.classify_host("parakith.com:8080"), RuleHostProfile::PublicWeb);
+        assert!(bundled.should_ignore_non_us_edge_event("/cdn-cgi/rum", 204, 0));
+        assert!(!bundled.should_ignore_non_us_edge_event("/cdn-cgi/rum", 204, 200));
+        assert_eq!(bundled.lookup_cloud_asn("142.251.154.4"), Some(("15169", "Google LLC", true)));
+        assert!(bundled.is_protected_server_ip("172.25.25.5"));
+
+        // Invalid schemaVersion rejected
+        let bad_schema = r#"{"schemaVersion":2,"packVersion":"2.0.0","hostProfiles":{"publicWebDomains":[],"apexMonitorDomains":[]},"nonUsEdgeExclusions":{"ignorePathPrefixesWhenOriginZero":[],"ignoreEdgeStatusesWhenOriginZero":[]},"knownCloudAsns":[],"cefReputationDampening":{"signatureIds":[],"signatureSubstrings":[],"policySubstrings":[],"returnFlowSrcPorts":[],"ephemeralDstPortMin":32768,"knownCloudSeverity":"LOW","unknownAsnSeverity":"MEDIUM","protectedServerIps":[]}}"#;
+        assert!(CompiledThreatRules::from_json_str(bad_schema, "test").is_err());
+
+        // ephemeralDstPortMin < 1024 rejected (cannot mark server ports ephemeral)
+        let bad_port = r#"{"schemaVersion":1,"packVersion":"1.0.1","hostProfiles":{"publicWebDomains":[],"apexMonitorDomains":[]},"nonUsEdgeExclusions":{"ignorePathPrefixesWhenOriginZero":[],"ignoreEdgeStatusesWhenOriginZero":[]},"knownCloudAsns":[],"cefReputationDampening":{"signatureIds":[],"signatureSubstrings":[],"policySubstrings":[],"returnFlowSrcPorts":[443],"ephemeralDstPortMin":80,"knownCloudSeverity":"LOW","unknownAsnSeverity":"MEDIUM","protectedServerIps":[]}}"#;
+        assert!(CompiledThreatRules::from_json_str(bad_port, "test").is_err());
+
+        // Invalid CIDR rejected
+        let bad_cidr = r#"{"schemaVersion":1,"packVersion":"1.0.1","hostProfiles":{"publicWebDomains":[],"apexMonitorDomains":[]},"nonUsEdgeExclusions":{"ignorePathPrefixesWhenOriginZero":[],"ignoreEdgeStatusesWhenOriginZero":[]},"knownCloudAsns":[{"cidr":"999.0.0.1/40","asn":"1","asOrg":"Bad"}],"cefReputationDampening":{"signatureIds":[],"signatureSubstrings":[],"policySubstrings":[],"returnFlowSrcPorts":[443],"ephemeralDstPortMin":32768,"knownCloudSeverity":"LOW","unknownAsnSeverity":"MEDIUM","protectedServerIps":[]}}"#;
+        assert!(CompiledThreatRules::from_json_str(bad_cidr, "test").is_err());
+
+        // Custom valid pack: even if protectedServerIps omits 172.25.25.5, Rust enforces it!
+        let custom = r#"{"schemaVersion":1,"packVersion":"1.1.0","hostProfiles":{"publicWebDomains":["public.example"],"apexMonitorDomains":[]},"nonUsEdgeExclusions":{"ignorePathPrefixesWhenOriginZero":["/.well-known/"],"ignoreEdgeStatusesWhenOriginZero":[301]},"knownCloudAsns":[{"cidr":"198.51.100.0/24","asn":"64496","asOrg":"Example Cloud","isKnownCloud":true}],"cefReputationDampening":{"signatureIds":["999999"],"signatureSubstrings":[],"policySubstrings":[],"returnFlowSrcPorts":[443],"ephemeralDstPortMin":32768,"knownCloudSeverity":"LOW","unknownAsnSeverity":"MEDIUM","protectedServerIps":["10.0.0.9"]}}"#;
+        let compiled = CompiledThreatRules::from_json_str(custom, "custom-test").expect("valid custom pack");
+        assert!(compiled.is_protected_server_ip("172.25.25.5"), "WSH IP must remain protected unconditionally");
+        assert!(compiled.is_protected_server_ip("10.0.0.9"));
+        assert_eq!(compiled.classify_host("sub.public.example:8443"), RuleHostProfile::PublicWeb);
+        assert!(compiled.should_ignore_non_us_edge_event("/.well-known/acme-challenge/x", 200, 0));
+        assert_eq!(compiled.lookup_cloud_asn("198.51.100.42"), Some(("64496", "Example Cloud", true)));
+    }
 }

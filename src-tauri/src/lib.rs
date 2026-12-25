@@ -31,6 +31,7 @@ pub mod otto_upgrade;
 pub mod pushover;
 pub mod scheduler;
 pub mod scrubber;
+pub mod threat_rules;
 pub mod tray;
 
 use commands::cloudflare_ops::*;
