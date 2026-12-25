@@ -639,6 +639,123 @@ pub fn assert_no_major_minor_manifest_bump(
     Ok(())
 }
 
+/// Resolves the target Node.js major version declared by `.node-version` or `.nvmrc` in `repo_path`.
+/// Returns `None` if neither file exists or contains a valid major version number.
+pub fn resolve_target_node_major(repo_path: &Path) -> Option<u32> {
+    for file_name in [".node-version", ".nvmrc"] {
+        let p = repo_path.join(file_name);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+            let major_str = trimmed
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            if let Ok(major) = major_str.parse::<u32>() {
+                if major >= 14 {
+                    return Some(major);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Builds a read-only, zero-mutation Docker command that validates `package-lock.json` against
+/// `npm ci --dry-run --os=linux --cpu=x64` inside `node:<node_major>-alpine` (matching Cloudflare
+/// Pages / Linux CI build environments without writing into the host repository or hitting EROFS).
+pub fn build_docker_npm_ci_lockfile_check_args(
+    pkg_json: &Path,
+    lock_json: &Path,
+    node_major: u32,
+) -> Vec<String> {
+    let pkg_mount = format!("{}:/src/package.json:ro", pkg_json.to_string_lossy());
+    let lock_mount = format!("{}:/src/package-lock.json:ro", lock_json.to_string_lossy());
+    vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-v".to_string(),
+        pkg_mount,
+        "-v".to_string(),
+        lock_mount,
+        format!("node:{}-alpine", node_major),
+        "sh".to_string(),
+        "-c".to_string(),
+        "mkdir -p /tmp/lockcheck && cp /src/package.json /src/package-lock.json /tmp/lockcheck && cd /tmp/lockcheck && node -v && npm -v && npm ci --dry-run --os=linux --cpu=x64".to_string(),
+    ]
+}
+
+/// Checks referential integrity of `package-lock.json` (`lockfileVersion >= 2`): every entry's
+/// non-optional `dependencies` must resolve to either a nested `<pkg>/node_modules/<dep>` entry
+/// or an ancestor `node_modules/<dep>` entry in `packages`.
+/// Catches cross-npm drift (e.g., npm 11 dropping `@emnapi/core` / `@emnapi/runtime` required by
+/// npm 10's strict `npm ci` on Node 22 / Cloudflare Pages) in milliseconds with zero network/Docker.
+pub fn check_lockfile_referential_integrity(lockfile_json: &str) -> Result<(), String> {
+    let parsed: Value = serde_json::from_str(lockfile_json)
+        .map_err(|e| format!("Invalid package-lock.json: {}", e))?;
+    let Some(packages) = parsed.get("packages").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+
+    let mut missing: Vec<String> = Vec::new();
+
+    for (pkg_key, pkg_val) in packages {
+        let Some(deps) = pkg_val.get("dependencies").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (dep_name, dep_range) in deps {
+            let mut found = false;
+            // Walk from `<pkg_key>/node_modules/<dep_name>` up through every ancestor `node_modules/`
+            let mut cursor = pkg_key.as_str();
+            loop {
+                let candidate = if cursor.is_empty() {
+                    format!("node_modules/{}", dep_name)
+                } else {
+                    format!("{}/node_modules/{}", cursor, dep_name)
+                };
+                if packages.contains_key(&candidate) {
+                    found = true;
+                    break;
+                }
+                if cursor.is_empty() {
+                    break;
+                }
+                match cursor.rfind("/node_modules/") {
+                    Some(idx) => cursor = &cursor[..idx],
+                    None => cursor = "",
+                }
+            }
+            if !found {
+                let owner = if pkg_key.is_empty() {
+                    "<root>"
+                } else {
+                    pkg_key.as_str()
+                };
+                let range_str = dep_range.as_str().unwrap_or("*");
+                missing.push(format!("{} -> {}@{}", owner, dep_name, range_str));
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        missing.sort();
+        let preview = if missing.len() > 8 {
+            format!(
+                "{} (+{} more)",
+                missing[..8].join(", "),
+                missing.len() - 8
+            )
+        } else {
+            missing.join(", ")
+        };
+        return Err(format!(
+            "Lockfile referential integrity failure (npm ci will fail on CI/Node 22): missing {}",
+            preview
+        ));
+    }
+
+    Ok(())
+}
+
 // ============================================================================
 // Full-Stack L0 Upgrade Radar Scanner (Zero Prod/Repo Mutation)
 // ============================================================================
@@ -2674,6 +2791,28 @@ pub async fn stage_worktree_patch_in_sandbox(
         }
     }
 
+    // Step C2: Fast offline lockfile referential integrity check (catches npm 11 vs npm 10 drift)
+    if all_passed {
+        let lock_path = wt_path.join("package-lock.json");
+        if lock_path.exists() {
+            if let Ok(lock_json) = fs::read_to_string(&lock_path) {
+                if let Err(ref_err) = check_lockfile_referential_integrity(&lock_json) {
+                    all_passed = false;
+                    failure_stage = Some("lockfile referential integrity".to_string());
+                    emit_upgrade_stream_line(
+                        app,
+                        &job_id,
+                        &format!("[LOCKFILE GATE FAILED] {}", ref_err),
+                    );
+                    step_logs.push(format!(
+                        "=== Lockfile Referential Integrity Failure ===\n{}",
+                        ref_err
+                    ));
+                }
+            }
+        }
+    }
+
     // Capture git diff inside worktree before cleanup
     if let Some((_, raw_diff, _)) = run_readonly_cmd_capture("git", &["-C", &wt_str, "diff"], None) {
         let clean_diff = scrub_secrets(&raw_diff);
@@ -2774,6 +2913,40 @@ pub async fn stage_worktree_patch_in_sandbox(
         if code != 0 {
             all_passed = false;
             failure_stage = Some("deploy-docker.ps1 -VerifyLocal".to_string());
+        }
+    } else if all_passed && !skip_verify_local && wt_path.join("package-lock.json").exists() {
+        let node_major_opt = resolve_target_node_major(&wt_path).or_else(|| {
+            if target_app.manifest.hosting_target == "cloudflare-pages" {
+                Some(22)
+            } else {
+                None
+            }
+        });
+        if let Some(node_major) = node_major_opt {
+            let docker_args = build_docker_npm_ci_lockfile_check_args(
+                &wt_path.join("package.json"),
+                &wt_path.join("package-lock.json"),
+                node_major,
+            );
+            let (code, out) = run_streamed_step(
+                app,
+                job_manager,
+                &job_id,
+                "docker",
+                &docker_args,
+                &wt_path,
+                120,
+            )
+            .await?;
+            verify_local_exit = code;
+            step_logs.push(format!(
+                "=== node:{}-alpine npm ci --dry-run (exit {}) ===\n{}",
+                node_major, code, out
+            ));
+            if code != 0 {
+                all_passed = false;
+                failure_stage = Some(format!("node:{}-alpine npm ci --dry-run", node_major));
+            }
         }
     }
 
@@ -3122,6 +3295,59 @@ pub async fn execute_l3_deploy_verified_patch(
             None,
         );
         return Err(lock_err);
+    }
+
+    let lock_path = live_repo.join("package-lock.json");
+    if lock_path.exists() {
+        if let Ok(lock_json) = fs::read_to_string(&lock_path) {
+            if let Err(ref_err) = check_lockfile_referential_integrity(&lock_json) {
+                let _ = run_readonly_cmd_capture(
+                    "git",
+                    &["-C", &live_str, "checkout", "--", "package.json", "package-lock.json"],
+                    None,
+                );
+                return Err(ref_err);
+            }
+        }
+        let node_major_opt = resolve_target_node_major(&live_repo).or_else(|| {
+            if target_app.manifest.hosting_target == "cloudflare-pages" {
+                Some(22)
+            } else {
+                None
+            }
+        });
+        if let Some(node_major) = node_major_opt {
+            let docker_args = build_docker_npm_ci_lockfile_check_args(
+                &live_repo.join("package.json"),
+                &lock_path,
+                node_major,
+            );
+            let (code, out) = run_streamed_step(
+                app,
+                job_manager,
+                job_id,
+                "docker",
+                &docker_args,
+                &live_repo,
+                120,
+            )
+            .await?;
+            if code != 0 {
+                let _ = run_readonly_cmd_capture(
+                    "git",
+                    &["-C", &live_str, "checkout", "--", "package.json", "package-lock.json"],
+                    None,
+                );
+                return Ok((
+                    false,
+                    format!(
+                        "Aborted L3 patch rollout for '{}': node:{}-alpine npm ci --dry-run failed (exit {}). Reverted manifest changes.",
+                        app_slug, node_major, code
+                    ),
+                    json!({ "verified": false, "npmCiExit": code, "output": out }),
+                ));
+            }
+        }
     }
 
     // Stage explicit manifest files only & commit through repository hooks (NEVER --no-verify)
@@ -4097,5 +4323,93 @@ mod tests {
         assert_eq!(rb_prop.action_id, "wsh_reboot_host");
         assert_eq!(rb_prop.status, "PENDING_APPROVAL");
         assert!(build_wsh_reboot_proposal_row(AutonomyMode::Observe, None, "2026-12-11T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn test_resolve_target_node_major_reads_node_version_and_nvmrc() {
+        let base = std::env::temp_dir().join(format!("otto_node_ver_{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+
+        assert_eq!(resolve_target_node_major(&base), None);
+
+        fs::write(base.join(".nvmrc"), "v20.18.1\n").unwrap();
+        assert_eq!(resolve_target_node_major(&base), Some(20));
+
+        // .node-version takes precedence over .nvmrc
+        fs::write(base.join(".node-version"), "22\n").unwrap();
+        assert_eq!(resolve_target_node_major(&base), Some(22));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_build_docker_npm_ci_lockfile_check_args_targets_node_alpine() {
+        let pkg = PathBuf::from(r"C:\app\package.json");
+        let lock = PathBuf::from(r"C:\app\package-lock.json");
+        let args = build_docker_npm_ci_lockfile_check_args(&pkg, &lock, 22);
+        assert!(args.contains(&"node:22-alpine".to_string()));
+        assert!(args.iter().any(|a| a.contains("npm ci --dry-run --os=linux --cpu=x64")));
+        assert!(args.iter().any(|a| a.ends_with(":/src/package.json:ro")));
+        assert!(args.iter().any(|a| a.ends_with(":/src/package-lock.json:ro")));
+    }
+
+    #[test]
+    fn test_check_lockfile_referential_integrity_catches_missing_emnapi() {
+        let broken = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": {} },
+                "node_modules/@img/sharp-wasm32": {
+                    "version": "0.35.5",
+                    "optional": true,
+                    "dependencies": { "@emnapi/runtime": "^1.11.3" }
+                },
+                "node_modules/@rolldown/binding-wasm32-wasi": {
+                    "version": "1.2.19",
+                    "optional": true,
+                    "dependencies": { "@emnapi/core": "2.0.0-beta.2" }
+                }
+            }
+        }"#;
+        let err = check_lockfile_referential_integrity(broken).expect_err("must reject missing deps");
+        assert!(err.contains("@emnapi/runtime"), "unexpected error: {}", err);
+        assert!(err.contains("@emnapi/core"), "unexpected error: {}", err);
+
+        let fixed = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": {} },
+                "node_modules/@emnapi/core": { "version": "2.0.0-beta.2" },
+                "node_modules/@emnapi/runtime": { "version": "1.11.3" },
+                "node_modules/@img/sharp-wasm32": {
+                    "version": "0.35.5",
+                    "optional": true,
+                    "dependencies": { "@emnapi/runtime": "^1.11.3" }
+                },
+                "node_modules/@rolldown/binding-wasm32-wasi": {
+                    "version": "1.2.19",
+                    "optional": true,
+                    "dependencies": { "@emnapi/core": "2.0.0-beta.2" }
+                }
+            }
+        }"#;
+        assert!(check_lockfile_referential_integrity(fixed).is_ok());
+
+        // Nested dependency under <pkg>/node_modules/<dep> also satisfies resolution
+        let nested_ok = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": {} },
+                "node_modules/@img/sharp-wasm32": {
+                    "version": "0.35.5",
+                    "optional": true,
+                    "dependencies": { "@emnapi/runtime": "^1.11.3" }
+                },
+                "node_modules/@img/sharp-wasm32/node_modules/@emnapi/runtime": {
+                    "version": "1.11.3"
+                }
+            }
+        }"#;
+        assert!(check_lockfile_referential_integrity(nested_ok).is_ok());
     }
 }

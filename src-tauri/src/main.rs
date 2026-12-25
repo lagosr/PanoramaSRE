@@ -5699,6 +5699,74 @@ mod tests {
     }
 
     #[test]
+    fn test_otto_node_version_and_lockfile_integrity_guard() {
+        use panorama_sre_lib::otto_upgrade::{
+            build_docker_npm_ci_lockfile_check_args, check_lockfile_referential_integrity,
+            resolve_target_node_major,
+        };
+        use std::path::PathBuf;
+
+        let base = std::env::temp_dir().join(format!("otto_node_ver_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(resolve_target_node_major(&base), None);
+
+        std::fs::write(base.join(".nvmrc"), "v20.18.1\n").unwrap();
+        assert_eq!(resolve_target_node_major(&base), Some(20));
+
+        std::fs::write(base.join(".node-version"), "22\n").unwrap();
+        assert_eq!(resolve_target_node_major(&base), Some(22));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let args = build_docker_npm_ci_lockfile_check_args(
+            &PathBuf::from(r"C:\app\package.json"),
+            &PathBuf::from(r"C:\app\package-lock.json"),
+            22,
+        );
+        assert!(args.contains(&"node:22-alpine".to_string()));
+        assert!(args.iter().any(|a| a.contains("npm ci --dry-run --os=linux --cpu=x64")));
+
+        let broken = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": {} },
+                "node_modules/@img/sharp-wasm32": {
+                    "version": "0.35.5",
+                    "optional": true,
+                    "dependencies": { "@emnapi/runtime": "^1.11.3" }
+                },
+                "node_modules/@rolldown/binding-wasm32-wasi": {
+                    "version": "1.2.19",
+                    "optional": true,
+                    "dependencies": { "@emnapi/core": "2.0.0-beta.2" }
+                }
+            }
+        }"#;
+        let err = check_lockfile_referential_integrity(broken).expect_err("must reject missing deps");
+        assert!(err.contains("@emnapi/runtime"));
+        assert!(err.contains("@emnapi/core"));
+
+        let fixed = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": {} },
+                "node_modules/@emnapi/core": { "version": "2.0.0-beta.2" },
+                "node_modules/@emnapi/runtime": { "version": "1.11.3" },
+                "node_modules/@img/sharp-wasm32": {
+                    "version": "0.35.5",
+                    "optional": true,
+                    "dependencies": { "@emnapi/runtime": "^1.11.3" }
+                },
+                "node_modules/@rolldown/binding-wasm32-wasi": {
+                    "version": "1.2.19",
+                    "optional": true,
+                    "dependencies": { "@emnapi/core": "2.0.0-beta.2" }
+                }
+            }
+        }"#;
+        assert!(check_lockfile_referential_integrity(fixed).is_ok());
+    }
+
+    #[test]
     fn test_phase4_workstation_resource_guardrails_defer_battery_cpu_disk() {
         use panorama_sre_lib::otto_db::OttoWorkstationGuardrails;
         use panorama_sre_lib::otto_upgrade::{
