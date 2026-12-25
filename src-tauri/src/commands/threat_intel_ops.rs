@@ -2251,8 +2251,25 @@ pub enum DomainProfile {
     ApexMonitor,
 }
 
+fn strip_host_port(raw: &str) -> &str {
+    let h = raw.trim().trim_end_matches('.');
+    // Preserve bracketed IPv6 literals ([::1]:8080 -> ::1)
+    if let Some(rest) = h.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    // Strip trailing :port for IPv4 / DNS hostnames (single colon)
+    if let Some(idx) = h.rfind(':') {
+        if !h[..idx].contains(':') && h[idx + 1..].chars().all(|c| c.is_ascii_digit()) {
+            return &h[..idx];
+        }
+    }
+    h
+}
+
 pub fn classify_host_sensitivity(host: &str) -> DomainProfile {
-    let h = host.trim().to_ascii_lowercase();
+    let h = strip_host_port(host).to_ascii_lowercase();
     if h == "parakith.com" || h.ends_with(".parakith.com") {
         DomainProfile::PublicWeb
     } else if h == "panoramadr.com" || h == "www.panoramadr.com" {
@@ -3808,8 +3825,16 @@ pub fn evaluate_stage0_triage_full(
                 && !ev.client_country.eq_ignore_ascii_case("US")
                 && ev.edge_status >= 200
             {
+                let path_lower = ev.path.trim().to_ascii_lowercase();
+                let is_cf_internal_edge_asset =
+                    ev.origin_status == 0 && path_lower.starts_with("/cdn-cgi/");
+                let is_edge_only_redirect =
+                    ev.origin_status == 0 && matches!(ev.edge_status, 301 | 308);
                 if blocked {
                     entry.strict_non_us_blocked += 1;
+                } else if is_cf_internal_edge_asset || is_edge_only_redirect {
+                    // Cloudflare error-page/JSD/RUM assets and pure edge HTTP->HTTPS redirects
+                    // never reach origin and must not trip STRICT_PRIVATE_NON_US_PROBE.
                 } else {
                     entry.strict_non_us_unblocked += 1;
                     suspect_ips.insert(ev.client_ip.clone());
@@ -3817,11 +3842,13 @@ pub fn evaluate_stage0_triage_full(
                         suspect_asns.insert(ev.client_asn.clone());
                     }
                 }
-                if entry.non_us_paths.len() < 12 {
-                    entry.non_us_paths.insert(ev.path.clone());
-                }
-                if entry.non_us_samples.len() < 8 {
-                    entry.non_us_samples.push(make_sample());
+                if !is_cf_internal_edge_asset && !is_edge_only_redirect {
+                    if entry.non_us_paths.len() < 12 {
+                        entry.non_us_paths.insert(ev.path.clone());
+                    }
+                    if entry.non_us_samples.len() < 8 {
+                        entry.non_us_samples.push(make_sample());
+                    }
                 }
             } else if (stack_probe
                 && ((!blocked && !access_intercepted)
@@ -4869,6 +4896,10 @@ pub fn evaluate_stage0_triage_full(
             dst_ip: Option<String>,
             dst_port: Option<String>,
             dst_zone: Option<String>,
+            dst_client_alias: Option<String>,
+            dst_client_mac: Option<String>,
+            dst_client_model: Option<String>,
+            proto: Option<String>,
             action: Option<String>,
             policy_name: Option<String>,
             count: usize,
@@ -4876,6 +4907,26 @@ pub fn evaluate_stage0_triage_full(
             last_seen: Option<String>,
             sample_src_ports: BTreeSet<String>,
             samples: Vec<UnifiCefEvent>,
+        }
+
+        fn lookup_known_cloud_asn(ip_str: &str) -> Option<(&'static str, &'static str)> {
+            let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+            let o = ip.octets();
+            // Google LLC (AS15169): 142.250.0.0/15, 172.217.0.0/16, 216.58.192.0/19, 108.177.0.0/17
+            if (o[0] == 142 && (o[1] == 250 || o[1] == 251))
+                || (o[0] == 172 && o[1] == 217)
+                || (o[0] == 216 && o[1] == 58 && o[2] >= 192 && o[2] <= 223)
+                || (o[0] == 108 && o[1] == 177 && o[2] <= 127)
+            {
+                return Some(("15169", "Google LLC"));
+            }
+            // Cloudflare (AS13335)
+            if (o[0] == 104 && (o[1] >= 16 && o[1] <= 31))
+                || (o[0] == 172 && (o[1] >= 64 && o[1] <= 71))
+            {
+                return Some(("13335", "Cloudflare, Inc."));
+            }
+            None
         }
 
         let cef_cutoff = if wsh.hours > 0 {
@@ -5013,6 +5064,23 @@ pub fn evaluate_stage0_triage_full(
                 dst_ip: dst_ip_clean.clone(),
                 dst_port: dst_port_clean.clone(),
                 dst_zone: dst_zone.clone(),
+                dst_client_alias: cef
+                    .ext("UNIFIdstClientAlias")
+                    .or_else(|| cef.ext("UNIFIdstClientHostname"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                dst_client_mac: cef
+                    .ext("UNIFIdstClientMac")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                dst_client_model: cef
+                    .ext("UNIFIdstClientModel")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                proto: cef
+                    .ext("proto")
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty()),
                 action: cef.action.clone(),
                 policy_name: cef.policy_name.clone(),
                 count: 0,
@@ -5032,6 +5100,31 @@ pub fn evaluate_stage0_triage_full(
             }
             if entry.src_zone.is_none() {
                 entry.src_zone = src_zone;
+            }
+            if entry.dst_client_alias.is_none() {
+                entry.dst_client_alias = cef
+                    .ext("UNIFIdstClientAlias")
+                    .or_else(|| cef.ext("UNIFIdstClientHostname"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if entry.dst_client_mac.is_none() {
+                entry.dst_client_mac = cef
+                    .ext("UNIFIdstClientMac")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if entry.dst_client_model.is_none() {
+                entry.dst_client_model = cef
+                    .ext("UNIFIdstClientModel")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            if entry.proto.is_none() {
+                entry.proto = cef
+                    .ext("proto")
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty());
             }
             entry.count += 1;
 
@@ -5089,16 +5182,63 @@ pub fn evaluate_stage0_triage_full(
                 (Some(a), None, None) => a.clone(),
                 (None, None, None) => "unknown source".to_string(),
             };
-            let dst_display = match (&grp.dst_ip, &grp.dst_port) {
+            let dst_base = match (&grp.dst_ip, &grp.dst_port) {
                 (Some(ip), Some(port)) => format!("{}:{}", ip, port),
                 (Some(ip), None) => ip.clone(),
                 (None, Some(port)) => format!("port {}", port),
                 (None, None) => "unknown target".to_string(),
             };
+            let dst_display = match (&grp.dst_client_alias, &grp.dst_client_mac) {
+                (Some(a), Some(mac)) => format!("{} (MAC {}) [{}]", a, mac, dst_base),
+                (Some(a), None) => format!("{} [{}]", a, dst_base),
+                (None, Some(mac)) => format!("MAC {} [{}]", mac, dst_base),
+                (None, None) => dst_base,
+            };
             let zone_pair = match (&grp.src_zone, &grp.dst_zone) {
                 (Some(sz), Some(dz)) => format!(" | Zones: {} -> {}", sz, dz),
                 (Some(sz), None) => format!(" | Source Zone: {}", sz),
                 (None, Some(dz)) => format!(" | Dest Zone: {}", dz),
+                (None, None) => String::new(),
+            };
+
+            let (actor_asn, actor_as_org): (Option<String>, Option<String>) = grp
+                .src_ip
+                .as_deref()
+                .and_then(lookup_known_cloud_asn)
+                .map(|(asn, org)| (Some(asn.to_string()), Some(org.to_string())))
+                .unwrap_or((None, None));
+
+            let sig_lower = grp.sig_label.to_ascii_lowercase();
+            let policy_lower = grp
+                .policy_name
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_cins_reputation = grp.ips_signature_id.as_deref() == Some("2403482")
+                || sig_lower.contains("et cins")
+                || sig_lower.contains("poor reputation ip")
+                || policy_lower.contains("cins army reputation");
+            let dst_port_num = grp
+                .dst_port
+                .as_deref()
+                .and_then(|p| p.parse::<u16>().ok());
+            let is_ephemeral_dst = dst_port_num.map(|p| p >= 32768).unwrap_or(false);
+            let is_web_return_spt = !grp.sample_src_ports.is_empty()
+                && grp
+                    .sample_src_ports
+                    .iter()
+                    .all(|p| p == "443" || p == "80");
+            let is_wsh_server_dst = grp.dst_ip.as_deref() == Some("172.25.25.5");
+            let is_ephemeral_return_flow =
+                is_cins_reputation && is_ephemeral_dst && is_web_return_spt && !is_wsh_server_dst;
+            let is_known_cloud_asn = matches!(
+                actor_asn.as_deref(),
+                Some("15169" | "13335" | "16509" | "8075")
+            );
+            let flow_prefix = match (&grp.proto, grp.sample_src_ports.iter().next()) {
+                (Some(p), Some(sp)) => format!("{} spt={} ", p, sp),
+                (Some(p), None) => format!("{} ", p),
+                (None, Some(sp)) => format!("spt={} ", sp),
                 (None, None) => String::new(),
             };
 
@@ -5110,9 +5250,16 @@ pub fn evaluate_stage0_triage_full(
                 "srcMac": grp.src_mac,
                 "srcAlias": grp.src_alias,
                 "srcZone": grp.src_zone,
+                "actorAsn": actor_asn,
+                "asOrg": actor_as_org,
                 "dstIp": grp.dst_ip,
                 "dstPort": grp.dst_port,
                 "dstZone": grp.dst_zone,
+                "dstClientAlias": grp.dst_client_alias,
+                "dstClientMac": grp.dst_client_mac,
+                "dstClientModel": grp.dst_client_model,
+                "proto": grp.proto,
+                "isEphemeralReturnFlow": is_ephemeral_return_flow,
                 "action": grp.action,
                 "policyName": grp.policy_name,
                 "firstSeen": grp.first_seen,
@@ -5142,26 +5289,55 @@ pub fn evaluate_stage0_triage_full(
                     ),
                     grp.dst_ip,
                     grp.src_ip,
-                    None,
+                    actor_asn.clone(),
                     vec![],
                     evidence_payload,
                 );
             } else {
                 cef_ips_count += grp.count;
                 if let Some(ref ip) = grp.src_ip {
-                    suspect_ips.insert(ip.clone());
+                    if !(is_ephemeral_return_flow && is_known_cloud_asn) {
+                        suspect_ips.insert(ip.clone());
+                    }
                 }
                 if let Some(ref mac) = grp.src_mac {
                     if !trusted_macs.contains(mac) {
                         suspect_macs.insert(mac.clone());
                     }
                 }
-                let sev = if grp.is_ips { "HIGH" } else { "MEDIUM" };
-                let cat = if grp.is_local { "ZERO_TRUST" } else { "HTTP_ATTACK" };
-                let title = if grp.count > 1 {
+                let sev = if is_ephemeral_return_flow {
+                    if is_known_cloud_asn { "LOW" } else { "MEDIUM" }
+                } else if grp.is_ips {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                };
+                let cat = if grp.is_local {
+                    "ZERO_TRUST"
+                } else if is_cins_reputation {
+                    "IP_REPUTATION"
+                } else {
+                    "HTTP_ATTACK"
+                };
+                let title = if is_ephemeral_return_flow && is_known_cloud_asn {
+                    format!(
+                        "UniFi SIEM CEF: {} (Benign Cloud Return Flow{})",
+                        grp.sig_label,
+                        if grp.count > 1 {
+                            format!(", {} events", grp.count)
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else if grp.count > 1 {
                     format!("UniFi SIEM CEF: {} ({} events)", grp.sig_label, grp.count)
                 } else {
                     format!("UniFi SIEM CEF: {}", grp.sig_label)
+                };
+                let asn_note = match (&actor_asn, &actor_as_org) {
+                    (Some(a), Some(o)) => format!(" [AS{} {}]", a, o),
+                    (Some(a), None) => format!(" [AS{}]", a),
+                    _ => String::new(),
                 };
                 make_finding(
                     "UNIFI",
@@ -5170,8 +5346,10 @@ pub fn evaluate_stage0_triage_full(
                     cat,
                     title,
                     format!(
-                        "{} -> {} | action={} | policy={}{}",
+                        "{}{} ({})-> {} | action={} | policy={}{}",
                         src_display,
+                        asn_note,
+                        flow_prefix.trim_end(),
                         dst_display,
                         grp.action.as_deref().unwrap_or("unknown"),
                         grp.policy_name.as_deref().unwrap_or("IPS/Firewall"),
@@ -5179,7 +5357,7 @@ pub fn evaluate_stage0_triage_full(
                     ),
                     grp.dst_ip,
                     grp.src_ip,
-                    None,
+                    actor_asn,
                     vec![],
                     evidence_payload,
                 );

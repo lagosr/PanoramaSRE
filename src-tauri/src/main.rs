@@ -9634,4 +9634,180 @@ mod tests {
         assert_eq!(find("Verified"), Some("Yes"));
         assert_eq!(find("Reboot Required"), Some("No"));
     }
+
+    #[test]
+    fn test_classify_host_sensitivity_strips_ports_and_excludes_parakith() {
+        assert_eq!(classify_host_sensitivity("parakith.com:2052"), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("parakith.com:2082"), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("parakith.com:8080"), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("parakith.com:8880"), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("www.parakith.com:443"), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("parakith.com."), DomainProfile::PublicWeb);
+        assert_eq!(classify_host_sensitivity("panoramadr.com:80"), DomainProfile::ApexMonitor);
+        assert_eq!(classify_host_sensitivity("wsh.panoramadr.com:443"), DomainProfile::StrictPrivate);
+    }
+
+    #[test]
+    fn test_strict_private_non_us_ignores_cdn_cgi_and_edge_redirects() {
+        let cf = CloudflareSecuritySnapshot {
+            http_events: vec![
+                // Real app request blocked by WAF
+                CfHttpEvent {
+                    datetime: "2026-12-25T12:00:00Z".into(),
+                    client_ip: "34.32.107.244".into(),
+                    client_asn: "396982".into(),
+                    client_asn_desc: "Google LLC".into(),
+                    client_country: "DE".into(),
+                    host: "wsh.panoramadr.com".into(),
+                    method: "GET".into(),
+                    path: "/robots.txt".into(),
+                    query: String::new(),
+                    edge_status: 403,
+                    origin_status: 0,
+                    security_action: "block".into(),
+                    security_source: "firewallCustom".into(),
+                    user_agent: "scanner".into(),
+                    ray_name: "ray-block-1".into(),
+                },
+                // Cloudflare internal error page stylesheet (originStatus=0)
+                CfHttpEvent {
+                    datetime: "2026-12-25T12:00:01Z".into(),
+                    client_ip: "34.32.107.244".into(),
+                    client_asn: "396982".into(),
+                    client_asn_desc: "Google LLC".into(),
+                    client_country: "DE".into(),
+                    host: "wsh.panoramadr.com".into(),
+                    method: "GET".into(),
+                    path: "/cdn-cgi/styles/cf.errors.css".into(),
+                    query: String::new(),
+                    edge_status: 200,
+                    origin_status: 0,
+                    security_action: "unknown".into(),
+                    security_source: "unknown".into(),
+                    user_agent: "scanner".into(),
+                    ray_name: "ray-css-1".into(),
+                },
+                // Cloudflare RUM beacon (originStatus=0)
+                CfHttpEvent {
+                    datetime: "2026-12-25T12:00:02Z".into(),
+                    client_ip: "34.32.107.244".into(),
+                    client_asn: "396982".into(),
+                    client_asn_desc: "Google LLC".into(),
+                    client_country: "DE".into(),
+                    host: "wsh.panoramadr.com".into(),
+                    method: "POST".into(),
+                    path: "/cdn-cgi/rum".into(),
+                    query: String::new(),
+                    edge_status: 204,
+                    origin_status: 0,
+                    security_action: "unknown".into(),
+                    security_source: "unknown".into(),
+                    user_agent: "scanner".into(),
+                    ray_name: "ray-rum-1".into(),
+                },
+                // Pure edge 301 redirect on non-US host with originStatus=0
+                CfHttpEvent {
+                    datetime: "2026-12-25T12:01:00Z".into(),
+                    client_ip: "185.247.137.169".into(),
+                    client_asn: "211298".into(),
+                    client_asn_desc: "Driftnet Ltd".into(),
+                    client_country: "GB".into(),
+                    host: "wsh.panoramadr.com:8080".into(),
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    edge_status: 301,
+                    origin_status: 0,
+                    security_action: "unknown".into(),
+                    security_source: "unknown".into(),
+                    user_agent: "driftnet".into(),
+                    ray_name: "ray-301-1".into(),
+                },
+                // parakith.com:2052 should be excluded from Track 1 entirely
+                CfHttpEvent {
+                    datetime: "2026-12-25T12:02:00Z".into(),
+                    client_ip: "185.247.137.169".into(),
+                    client_asn: "211298".into(),
+                    client_asn_desc: "Driftnet Ltd".into(),
+                    client_country: "GB".into(),
+                    host: "parakith.com:2052".into(),
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    edge_status: 301,
+                    origin_status: 0,
+                    security_action: "unknown".into(),
+                    security_source: "unknown".into(),
+                    user_agent: "driftnet".into(),
+                    ray_name: "ray-pk-1".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-non-us-fp",
+            "2026-12-25T19:38:00Z",
+            Some(&cf),
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+        );
+
+        assert!(
+            !triage
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "STRICT_PRIVATE_NON_US_PROBE"),
+            "Expected zero STRICT_PRIVATE_NON_US_PROBE findings for /cdn-cgi/*, edge 301, and parakith.com:2052, got: {:?}",
+            triage.findings
+        );
+    }
+
+    #[test]
+    fn test_unifi_cef_cins_google_return_flow_enriched_and_dampened() {
+        let ndjson = r#"{"receivedAt":"2026-12-25T18:54:11Z","utcTime":"2026-12-25T18:54:42Z","sourceIp":"10.10.1.2","signatureId":"200","name":"Threat Detected","severity":"7","category":"Security","subCategory":"Intrusion Prevention","risk":"medium","action":"allowed","policyName":"CINS Army Reputation List","ipsSignature":"ET CINS Active Threat Intelligence Poor Reputation IP group 183","ipsSignatureId":"2403482","srcIp":"142.251.154.4","srcPort":"443","srcRegion":"US","dstIp":null,"dstPort":"64101","proto":"UDP","message":"A network intrusion attempt from 142.251.154.4 to Rodrigo's laptop has been detected.","extensions":{"proto":"UDP","spt":"443","dpt":"64101","UNIFIdirection":"incoming","UNIFIdstZone":"Adult","UNIFIsrcZone":"External","UNIFIdstClientAlias":"Rodrigo's laptop","UNIFIdstClientMac":"6c:1f:f7:1a:da:53","UNIFIdstClientModel":"Windows PC","UNIFIbytesReceived":"82","UNIFIbytesSent":"3996","UNIFIipsSignature":"ET CINS Active Threat Intelligence Poor Reputation IP group 183","UNIFIipsSignatureId":"2403482","UNIFIpolicyName":"CINS Army Reputation List"}}"#;
+
+        let wsh = WshSecuritySnapshot {
+            hostname: "wsh".into(),
+            captured_at: "2026-12-25T19:38:00Z".into(),
+            hours: 6,
+            unifi_siem_present: true,
+            unifi_cef_events: parse_unifi_cef_ndjson(ndjson),
+            ..Default::default()
+        };
+
+        let triage = evaluate_stage0_triage(
+            "run-cins-fp",
+            "2026-12-25T19:38:00Z",
+            None,
+            None,
+            Some(&wsh),
+            &[],
+            &[],
+            &[],
+        );
+
+        let f = triage
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "UNIFI_CEF_IPS_ALERT")
+            .expect("Expected UNIFI_CEF_IPS_ALERT finding");
+        assert_eq!(f.actor_asn.as_deref(), Some("15169"));
+        assert_eq!(f.category, "IP_REPUTATION");
+        assert_eq!(f.severity, "LOW");
+        assert!(!panorama_sre_lib::otto_defense::is_hard_invariant_rule(&f.rule_id, &f.severity));
+        assert!(f.summary.contains("UDP"), "summary should contain proto: {}", f.summary);
+        assert!(f.summary.contains("443"), "summary should contain spt: {}", f.summary);
+        assert!(f.summary.contains("Rodrigo's laptop"), "summary should contain dst client alias: {}", f.summary);
+        assert!(f.summary.contains("6c:1f:f7:1a:da:53"), "summary should contain dst client MAC: {}", f.summary);
+        let ev: serde_json::Value = serde_json::from_str(&f.evidence_json).unwrap();
+        assert_eq!(ev["proto"], "UDP");
+        assert_eq!(ev["dstClientAlias"], "Rodrigo's laptop");
+        assert_eq!(ev["dstClientMac"], "6c:1f:f7:1a:da:53");
+        assert_eq!(ev["actorAsn"], "15169");
+        assert_eq!(ev["isEphemeralReturnFlow"], true);
+    }
 }
