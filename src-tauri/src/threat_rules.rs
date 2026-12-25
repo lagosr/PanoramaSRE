@@ -455,3 +455,124 @@ pub fn load_active_threat_rules() -> CompiledThreatRules {
     }
     CompiledThreatRules::default_bundled().clone()
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreatRulesCountsDto {
+    pub public_web_domains: usize,
+    pub apex_monitor_domains: usize,
+    pub ignore_path_prefixes: usize,
+    pub ignore_edge_statuses: usize,
+    pub cloud_asn_cidrs: usize,
+    pub signature_ids: usize,
+    pub signature_substrings: usize,
+    pub policy_substrings: usize,
+    pub return_flow_src_ports: usize,
+    pub ephemeral_dst_port_min: u16,
+    pub protected_server_ips: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreatRulesStatusDto {
+    pub file_path: String,
+    pub file_exists: bool,
+    pub active_source: String,
+    pub pack_version: String,
+    pub sha256: String,
+    pub validation_status: String,
+    pub validation_error: Option<String>,
+    pub known_cloud_severity: String,
+    pub unknown_asn_severity: String,
+    pub immutable_protected_ips: Vec<String>,
+    pub counts: ThreatRulesCountsDto,
+}
+
+fn build_counts(rules: &CompiledThreatRules) -> ThreatRulesCountsDto {
+    ThreatRulesCountsDto {
+        public_web_domains: rules.public_web_domains.len(),
+        apex_monitor_domains: rules.apex_monitor_domains.len(),
+        ignore_path_prefixes: rules.ignore_path_prefixes_when_origin_zero.len(),
+        ignore_edge_statuses: rules.ignore_edge_statuses_when_origin_zero.len(),
+        cloud_asn_cidrs: rules.cloud_cidrs.len(),
+        signature_ids: rules.cef_sig_ids.len(),
+        signature_substrings: rules.cef_sig_substrings.len(),
+        policy_substrings: rules.cef_policy_substrings.len(),
+        return_flow_src_ports: rules.return_flow_src_ports.len(),
+        ephemeral_dst_port_min: rules.ephemeral_dst_port_min,
+        protected_server_ips: rules.protected_server_ips.len(),
+    }
+}
+
+/// Strictly read-only inspection of the declarative `threat-rules.json` pack.
+#[tauri::command]
+pub fn get_threat_rules_status() -> ThreatRulesStatusDto {
+    let path_opt = external_threat_rules_path();
+    let file_path = path_opt
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "bundled".to_string());
+    let file_exists = path_opt.as_ref().map(|p| p.exists()).unwrap_or(false);
+
+    let (active_rules, active_source, validation_status, validation_error) =
+        if let Some(ref path) = path_opt {
+            if path.exists() {
+                match std::fs::read_to_string(path) {
+                    Ok(raw) => {
+                        match CompiledThreatRules::from_json_str(&raw, &path.to_string_lossy()) {
+                            Ok(compiled) => (
+                                compiled,
+                                "external".to_string(),
+                                "VALID".to_string(),
+                                None,
+                            ),
+                            Err(err) => (
+                                CompiledThreatRules::default_bundled().clone(),
+                                "bundled".to_string(),
+                                "INVALID_FALLBACK".to_string(),
+                                Some(err),
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        CompiledThreatRules::default_bundled().clone(),
+                        "bundled".to_string(),
+                        "INVALID_FALLBACK".to_string(),
+                        Some(format!("Failed to read file: {}", err)),
+                    ),
+                }
+            } else {
+                (
+                    CompiledThreatRules::default_bundled().clone(),
+                    "bundled".to_string(),
+                    "MISSING_FALLBACK".to_string(),
+                    None,
+                )
+            }
+        } else {
+            (
+                CompiledThreatRules::default_bundled().clone(),
+                "bundled".to_string(),
+                "MISSING_FALLBACK".to_string(),
+                None,
+            )
+        };
+
+    let counts = build_counts(&active_rules);
+    ThreatRulesStatusDto {
+        file_path,
+        file_exists,
+        active_source,
+        pack_version: active_rules.pack_version,
+        sha256: active_rules.sha256_hex,
+        validation_status,
+        validation_error,
+        known_cloud_severity: active_rules.known_cloud_severity,
+        unknown_asn_severity: active_rules.unknown_asn_severity,
+        immutable_protected_ips: IMMUTABLE_PROTECTED_SERVER_IPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        counts,
+    }
+}

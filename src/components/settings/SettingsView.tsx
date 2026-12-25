@@ -720,14 +720,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         tone: 'ok',
       });
       setTimeout(() => setPushoverFeedback(null), 3500);
-      onEmitSettingsStream?.('Reset Pushover Deduplication Ledger', [
-        `[PanoramaSRE] Purged ${cleared} persisted state fingerprint(s) from pushover_alert_state.`,
-        '[PASS] Active updates or unresolved incidents will notify once on the next trusted sync.',
-      ]);
+      onEmitSettingsStream?.(
+        'Reset Pushover Deduplication Ledger',
+        [
+          `[PanoramaSRE] Purged ${cleared} persisted state fingerprint(s) from pushover_alert_state.`,
+          '[PASS] Active updates or unresolved incidents will notify once on the next trusted sync.',
+        ]
+      );
     } catch (err) {
       setPushoverFeedback({ text: String(err), tone: 'err' });
     }
   };
+
+  // Read-only declarative Threat Rules Pack status
+  interface ThreatRulesStatus {
+    filePath: string;
+    fileExists: boolean;
+    activeSource: 'external' | 'bundled';
+    packVersion: string;
+    sha256: string;
+    validationStatus: 'VALID' | 'INVALID_FALLBACK' | 'MISSING_FALLBACK';
+    validationError: string | null;
+    knownCloudSeverity: string;
+    unknownAsnSeverity: string;
+    immutableProtectedIps: string[];
+    counts: {
+      publicWebDomains: number;
+      apexMonitorDomains: number;
+      ignorePathPrefixes: number;
+      ignoreEdgeStatuses: number;
+      cloudAsnCidrs: number;
+      signatureIds: number;
+      signatureSubstrings: number;
+      policySubstrings: number;
+      returnFlowSrcPorts: number;
+      ephemeralDstPortMin: number;
+      protectedServerIps: number;
+    };
+  }
+  const [threatRulesStatus, setThreatRulesStatus] = useState<ThreatRulesStatus | null>(null);
+  const [isLoadingThreatRules, setIsLoadingThreatRules] = useState<boolean>(false);
+  const [copiedThreatRulesPath, setCopiedThreatRulesPath] = useState<boolean>(false);
+
+  const fetchThreatRulesStatus = useCallback(async () => {
+    setIsLoadingThreatRules(true);
+    try {
+      const dto = await invoke<ThreatRulesStatus>('get_threat_rules_status');
+      setThreatRulesStatus(dto);
+    } catch (err) {
+      console.warn('Failed to load threat rules status:', err);
+    } finally {
+      setIsLoadingThreatRules(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'security') {
+      void fetchThreatRulesStatus();
+    }
+  }, [activeTab, fetchThreatRulesStatus]);
+
+  const handleCopyThreatRulesPath = useCallback(async () => {
+    if (!threatRulesStatus?.filePath) return;
+    try {
+      await navigator.clipboard.writeText(threatRulesStatus.filePath);
+      setCopiedThreatRulesPath(true);
+      setTimeout(() => setCopiedThreatRulesPath(false), 2000);
+    } catch (err) {
+      console.error('Failed to copy threat rules path:', err);
+    }
+  }, [threatRulesStatus]);
 
   // Load configured workspace directory on mount
   useEffect(() => {
@@ -1723,6 +1785,147 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               );
             })()}
+
+            {/* Read-Only Declarative Threat Rules Pack */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[var(--color-brand-text)] shrink-0" />
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Threat Rules Pack (Read-Only)
+                    </h3>
+                    {threatRulesStatus && (
+                      <>
+                        <StatusBadge
+                          label={
+                            threatRulesStatus.activeSource === 'external'
+                              ? 'Source: External JSON'
+                              : 'Source: Bundled Default'
+                          }
+                          variant={threatRulesStatus.activeSource === 'external' ? 'success' : 'neutral'}
+                        />
+                        <StatusBadge
+                          label={
+                            threatRulesStatus.validationStatus === 'VALID'
+                              ? 'Schema Valid'
+                              : threatRulesStatus.validationStatus === 'INVALID_FALLBACK'
+                              ? 'Invalid — Fallback Active'
+                              : 'File Missing — Fallback Active'
+                          }
+                          variant={
+                            threatRulesStatus.validationStatus === 'VALID'
+                              ? 'success'
+                              : threatRulesStatus.validationStatus === 'INVALID_FALLBACK'
+                              ? 'danger'
+                              : 'warning'
+                          }
+                        />
+                      </>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Declarative, zero-dynamic-code rule pack validated on load. Class A hard invariants and{' '}
+                    <code className="font-mono">
+                      {threatRulesStatus?.immutableProtectedIps?.join(', ') || '172.25.25.5'}
+                    </code>{' '}
+                    remain compiled and locked in Rust.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchThreatRulesStatus()}
+                  disabled={isLoadingThreatRules}
+                  className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingThreatRules ? 'animate-spin' : ''}`} />
+                  <span>Re-validate</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 uppercase tracking-wide">
+                  Rules File Path (Read-Only)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={threatRulesStatus?.filePath || 'Loading...'}
+                    aria-label="Threat rules file path"
+                    className="flex-1 min-w-0 font-mono text-xs px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 select-all focus:outline-none focus:ring-2 focus:ring-[var(--color-brand)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyThreatRulesPath()}
+                    disabled={!threatRulesStatus?.filePath}
+                    className="btn-secondary text-xs flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
+                  >
+                    {copiedThreatRulesPath ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Path</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {threatRulesStatus?.validationError && (
+                <div className="rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-800 dark:text-rose-200 font-mono">
+                  {threatRulesStatus.validationError}
+                </div>
+              )}
+
+              {threatRulesStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Version</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      v{threatRulesStatus.packVersion}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">SHA-256</div>
+                    <div
+                      className="font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
+                      title={threatRulesStatus.sha256}
+                    >
+                      {threatRulesStatus.sha256.slice(0, 12)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Public Domains</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {threatRulesStatus.counts.publicWebDomains}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Edge Ignores</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {threatRulesStatus.counts.ignorePathPrefixes} path / {threatRulesStatus.counts.ignoreEdgeStatuses} status
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Cloud CIDRs</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {threatRulesStatus.counts.cloudAsnCidrs}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Protected IPs</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {threatRulesStatus.counts.protectedServerIps} (dpt ≥ {threatRulesStatus.counts.ephemeralDstPortMin})
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 

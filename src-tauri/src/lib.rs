@@ -232,6 +232,7 @@ pub fn run() {
             upsert_waf_rule_override,
             delete_waf_rule_override,
             get_unifi_siem_env_config,
+            threat_rules::get_threat_rules_status,
             get_windows_autostart_status,
             set_windows_autostart,
             get_otto_status,
