@@ -3474,7 +3474,27 @@ impl SreDatabase {
                )",
             [],
         )?;
-        Ok(changed_prop + changed_null)
+        let changed_flaps = self.conn().execute(
+            "UPDATE agent_handoff_packets
+             SET status = 'RESOLVED'
+             WHERE status = 'OPEN'
+               AND category = 'INCIDENT_RCA'
+               AND summary LIKE 'Recurring Appliance Flap:%'
+               AND id NOT IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (
+                           PARTITION BY app_slug, category
+                           ORDER BY created_at DESC, rowid DESC
+                       ) AS rn
+                       FROM agent_handoff_packets
+                       WHERE status = 'OPEN'
+                         AND category = 'INCIDENT_RCA'
+                         AND summary LIKE 'Recurring Appliance Flap:%'
+                   ) WHERE rn = 1
+               )",
+            [],
+        )?;
+        Ok(changed_prop + changed_null + changed_flaps)
     }
 
     /// Marks all currently OPEN Antigravity MCP handoff packets as RESOLVED.
@@ -3531,6 +3551,16 @@ impl SreDatabase {
                                (summary LIKE '%parakith.com:%' OR summary LIKE '%www.parakith.com:%')
                                AND summary LIKE '%isolatedPublicEdgeExcludedFromTrack1%'
                            )
+                       )
+                   )
+                   OR (
+                       category = 'INCIDENT_RCA'
+                       AND summary LIKE 'Deploy failed%'
+                       AND EXISTS (
+                           SELECT 1 FROM deploy_telemetry_runs d
+                           WHERE d.app_slug = agent_handoff_packets.app_slug
+                             AND d.status = 'OPTIMAL'
+                             AND replace(substr(d.started_at, 1, 19), 'T', ' ') > replace(substr(agent_handoff_packets.created_at, 1, 19), 'T', ' ')
                        )
                    )
                )",
@@ -3658,14 +3688,18 @@ impl SreDatabase {
         reason: &str,
         reconciled_by: &str,
     ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
         let candidates: Vec<(String, String)> = {
             let mut stmt = self.conn().prepare(
                 "SELECT id, asset_slug FROM agent_proposals
-                 WHERE status IN ('PENDING_APPROVAL', 'SHADOW_LOGGED')
-                   AND action_id = ?1",
+                 WHERE action_id = ?1
+                   AND (
+                       status IN ('PENDING_APPROVAL', 'SHADOW_LOGGED')
+                       OR (status = 'SNOOZED' AND snoozed_until IS NOT NULL AND snoozed_until <= ?2)
+                   )",
             )?;
             let rows = stmt
-                .query_map(params![action_id], |r| {
+                .query_map(params![action_id, now], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?
                 .filter_map(|r| r.ok())
@@ -3673,7 +3707,6 @@ impl SreDatabase {
             rows
         };
 
-        let now = Utc::now().to_rfc3339();
         let annotation = serde_json::json!({
             "autoDismissed": true,
             "dismissReason": reason,

@@ -1863,6 +1863,23 @@ export const App: React.FC = () => {
         } catch (refreshErr) {
           console.warn('[PanoramaSRE] Post-cloudflared upgrade refresh warning:', refreshErr);
         }
+      } else if (updated.actionId === 'prune_buildkit_cache') {
+        try {
+          const freshDisk = await invoke<LocalDockerDiskUsage>('get_local_docker_disk_usage');
+          setDockerDiskUsage(freshDisk);
+          dockerDiskUsageRef.current = freshDisk;
+          await invoke('evaluate_otto_steady_state', {
+            input: {
+              apps: [],
+              buildkitReclaimableBytes: freshDisk?.build_cache?.reclaimable_bytes ?? null,
+              buildkitTotalBytes: freshDisk?.build_cache?.size_bytes ?? null,
+              silentIfClean: true,
+            },
+          });
+          await refreshOttoState();
+        } catch (refreshErr) {
+          console.warn('[PanoramaSRE] Post-BuildKit prune disk usage refresh warning:', refreshErr);
+        }
       } else if (updated.actionId === 'renew_ssl_cert') {
         try {
           const fleet = await invoke<SslFleetSummary>('get_ssl_fleet_status', {
@@ -2014,7 +2031,15 @@ export const App: React.FC = () => {
           containerState: a.health?.status ?? null,
           detail: a.health?.status || 'unhealthy',
         }));
-      const usage = dockerDiskUsageRef.current;
+      let usage = dockerDiskUsageRef.current;
+      try {
+        const freshDisk = await invoke<LocalDockerDiskUsage>('get_local_docker_disk_usage');
+        setDockerDiskUsage(freshDisk);
+        dockerDiskUsageRef.current = freshDisk;
+        usage = freshDisk;
+      } catch {
+        // Fallback to cached ref if local Docker daemon is temporarily unavailable
+      }
       const ssl = sslFleetRef.current;
       const snap = wshSnapshotRef.current;
       const tunnel = tunnelVersionStatusRef.current;

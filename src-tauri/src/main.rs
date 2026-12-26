@@ -10092,4 +10092,215 @@ mod tests {
         assert!(!open_ids.contains(&"h-cf-css"));
         assert!(!open_ids.contains(&"h-parakith-port"));
     }
+
+    #[test]
+    fn test_full_audit_stale_snooze_handoffs_findings_and_telemetry_dedup() {
+        use panorama_sre_lib::db::DeployTelemetryRunRow;
+        use panorama_sre_lib::otto_db::{OttoHandoffPacketRow, OttoProposalRow};
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        let now = chrono::Utc::now();
+        let past = (now - chrono::Duration::days(2)).to_rfc3339();
+        let future = (now + chrono::Duration::days(2)).to_rfc3339();
+        let now_iso = now.to_rfc3339();
+
+        // 1. Expired SNOOZED proposal clears; active future SNOOZED stays SNOOZED
+        let mk_prop = |id: &str, status: &str, snoozed_until: Option<String>| OttoProposalRow {
+            id: id.to_string(),
+            trace_run_id: None,
+            domain: "HEAL".to_string(),
+            classification: "RELIABILITY".to_string(),
+            asset_slug: "buildkit".to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: "prune_buildkit_cache".to_string(),
+            params_json: "{}".to_string(),
+            title: id.to_string(),
+            severity: "MEDIUM".to_string(),
+            confidence: 0.9,
+            rca_summary: "test".to_string(),
+            evidence_json: "[]".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: status.to_string(),
+            snoozed_until,
+            created_at: past.clone(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        };
+        db.insert_otto_proposal(&mk_prop("p-snooze-expired", "SNOOZED", Some(past.clone()))).unwrap();
+        db.insert_otto_proposal(&mk_prop("p-snooze-active", "SNOOZED", Some(future.clone()))).unwrap();
+        let dismissed = db
+            .auto_dismiss_stale_proposals_for_action(
+                "prune_buildkit_cache",
+                None,
+                "Auto-dismissed: BuildKit nominal.",
+                "steady_state_sweep",
+            )
+            .unwrap();
+        assert_eq!(dismissed, 1, "only expired SNOOZED proposal should auto-dismiss");
+        assert_eq!(db.get_otto_proposal_by_id("p-snooze-expired").unwrap().unwrap().status, "SUPERSEDED");
+        assert_eq!(db.get_otto_proposal_by_id("p-snooze-active").unwrap().unwrap().status, "SNOOZED");
+
+        // 2. Recurring Appliance Flap handoffs dedup by (app_slug, category) keeping newest (6x)
+        let mk_h = |id: &str, slug: &str, cat: &str, summary: &str, created: &str| OttoHandoffPacketRow {
+            id: id.to_string(),
+            proposal_id: None,
+            trace_run_id: None,
+            app_slug: slug.to_string(),
+            category: cat.to_string(),
+            summary: summary.to_string(),
+            logs_scrubbed: "".to_string(),
+            diff_patch: None,
+            status: "OPEN".to_string(),
+            created_at: created.to_string(),
+        };
+        db.insert_otto_handoff_packet(&mk_h("h-flap-3", "genmon", "INCIDENT_RCA", "Recurring Appliance Flap: genmon (flapped 3x in 7d)", "2026-12-24T07:42:40Z")).unwrap();
+        db.insert_otto_handoff_packet(&mk_h("h-flap-6", "genmon", "INCIDENT_RCA", "Recurring Appliance Flap: genmon (flapped 6x in 7d)", "2026-12-25T21:01:00Z")).unwrap();
+        let deduped = db.deduplicate_open_handoff_packets().unwrap();
+        assert_eq!(deduped, 1);
+        let open_after_dedup = db.list_otto_handoff_packets_filtered(Some("OPEN"), Some("INCIDENT_RCA"), Some("genmon"), 10).unwrap();
+        assert_eq!(open_after_dedup.len(), 1);
+        assert_eq!(open_after_dedup[0].id, "h-flap-6");
+
+        // 3. Deploy telemetry dedup (ui + cli sharing app_slug, release_id, exit_code)
+        let base_run = DeployTelemetryRunRow {
+            id: "deploy-water-1".to_string(),
+            console_session_id: Some("sess-1".to_string()),
+            app_slug: "water".to_string(),
+            app_name: "WaterAnalyzer".to_string(),
+            started_at: "2026-12-25 22:54:06".to_string(),
+            finished_at: Some("2026-12-25 22:55:11".to_string()),
+            wall_duration_sec: Some(64.18),
+            exit_code: Some(0),
+            engine_version: Some("0.7.8".to_string()),
+            release_id: Some("1.1.6+57e9189".to_string()),
+            cache_posture: "cold".to_string(),
+            status: "OPTIMAL".to_string(),
+            host_typecheck_sec: None,
+            semver_bump_sec: None,
+            build_total_sec: Some(40.91),
+            deps_stage_sec: None,
+            deps_cache_hit: Some(false),
+            next_build_sec: None,
+            arm64_natives_sec: None,
+            arm64_natives_cache_hit: None,
+            export_tar_sec: None,
+            context_transfer_kb: None,
+            elf_verified_count: None,
+            stage3_preflight_sec: None,
+            stage4_upload_sec: None,
+            stage5_snapshot_sec: None,
+            stage5_swap_sec: None,
+            stage5_verify_sec: None,
+            stage5_smoke_sec: None,
+            stage5_finalize_sec: None,
+            stage5_cron_sec: None,
+            stage5_manifest_sync_sec: None,
+            bumped: true,
+            ran_smoke: false,
+            warnings: vec![],
+            source: "ui".to_string(),
+        };
+        let mut cli_dup = base_run.clone();
+        cli_dup.id = "cli-water-20261225T225511Z".to_string();
+        cli_dup.console_session_id = None;
+        cli_dup.source = "cli".to_string();
+        cli_dup.started_at = "2026-12-25T22:54:07Z".to_string();
+
+        db.upsert_deploy_telemetry_run(&base_run, true).unwrap();
+        db.upsert_deploy_telemetry_run(&cli_dup, false).unwrap();
+        let runs = db.get_deploy_telemetry_runs(10).unwrap();
+        assert_eq!(runs.len(), 1, "cli duplicate should merge/skip when ui row exists for same (app_slug, release_id, exit_code)");
+        assert_eq!(runs[0].console_session_id.as_deref(), Some("sess-1"));
+
+        // Different exit_code retry must NOT be collapsed
+        let mut failed_retry = cli_dup.clone();
+        failed_retry.id = "cli-water-fail".to_string();
+        failed_retry.exit_code = Some(1);
+        failed_retry.status = "FAILED".to_string();
+        db.upsert_deploy_telemetry_run(&failed_retry, false).unwrap();
+        assert_eq!(db.get_deploy_telemetry_runs(10).unwrap().len(), 2);
+
+        // 4. Deploy-failed INCIDENT_RCA handoff auto-resolves once a newer OPTIMAL deploy exists
+        db.insert_otto_handoff_packet(&mk_h("h-deploy-old", "water", "INCIDENT_RCA", "Deploy failed (exit 1) for 'water' — Deploy: WaterAnalyzer", "2026-12-24T10:00:00Z")).unwrap();
+        db.insert_otto_handoff_packet(&mk_h("h-deploy-unfixed", "biomed", "INCIDENT_RCA", "Deploy failed (exit 1) for 'biomed' — Deploy: BiomedMaven", &now_iso)).unwrap();
+        let resolved_h = db.resolve_stale_handoff_packets().unwrap();
+        assert!(resolved_h >= 1, "older failed deploy handoff should auto-resolve after newer OPTIMAL run");
+        let open_deploy = db.list_otto_handoff_packets_filtered(Some("OPEN"), Some("INCIDENT_RCA"), None, 20).unwrap();
+        let open_deploy_ids: Vec<&str> = open_deploy.iter().map(|h| h.id.as_str()).collect();
+        assert!(!open_deploy_ids.contains(&"h-deploy-old"));
+        assert!(open_deploy_ids.contains(&"h-deploy-unfixed"));
+
+        // 5. DETECTION_DEFECT_SUSPECTED threat_findings auto-resolve for fixed rules
+        db.save_threat_audit_run(&panorama_sre_lib::db::ThreatAuditRunRow {
+            id: "run-fix".to_string(),
+            started_at: past.clone(),
+            completed_at: Some(past.clone()),
+            window_start: past.clone(),
+            window_end: past.clone(),
+            window_hours: 6,
+            trigger_source: "manual".to_string(),
+            status: "COMPLETED".to_string(),
+            overall_severity: "LOW".to_string(),
+            intrusion_verdict: "NO_EVIDENCE".to_string(),
+            tier1_model: None,
+            tier2_model: None,
+            escalated_to_tier2: false,
+            escalation_reasons_json: None,
+            collector_statuses_json: None,
+            zones_summary_json: None,
+            zero_trust_summary_json: None,
+            internal_summary_json: None,
+            public_edge_summary_json: None,
+            gemini_brief_json: None,
+            token_usage_json: None,
+            error_message: None,
+        }).unwrap();
+        db.replace_threat_findings_for_run("run-fix", &[
+            panorama_sre_lib::db::ThreatFindingRow {
+                id: "f-parakith-port".to_string(),
+                run_id: "run-fix".to_string(),
+                source_layer: "CLOUDFLARE_EDGE".to_string(),
+                rule_id: "STRICT_PRIVATE_NON_US_PROBE".to_string(),
+                severity: "LOW".to_string(),
+                category: "RECON".to_string(),
+                title: "test".to_string(),
+                summary: "probe on parakith.com:8080".to_string(),
+                host: Some("parakith.com:8080".to_string()),
+                actor_ip: None,
+                actor_asn: None,
+                ray_ids_json: "[]".to_string(),
+                evidence_json: "{}".to_string(),
+                created_at: past.clone(),
+                disposition: "DETECTION_DEFECT_SUSPECTED".to_string(),
+                snoozed_until: None,
+                resolved_at: None,
+                resolution_note: None,
+            },
+            panorama_sre_lib::db::ThreatFindingRow {
+                id: "f-cf-errors".to_string(),
+                run_id: "run-fix".to_string(),
+                source_layer: "CLOUDFLARE_EDGE".to_string(),
+                rule_id: "STRICT_PRIVATE_NON_US_PROBE".to_string(),
+                severity: "LOW".to_string(),
+                category: "RECON".to_string(),
+                title: "test".to_string(),
+                summary: "blocked except /cdn-cgi/styles/cf.errors.css (originStatus=0)".to_string(),
+                host: Some("wsh.panoramadr.com".to_string()),
+                actor_ip: None,
+                actor_asn: None,
+                ray_ids_json: "[]".to_string(),
+                evidence_json: "{}".to_string(),
+                created_at: past.clone(),
+                disposition: "DETECTION_DEFECT_SUSPECTED".to_string(),
+                snoozed_until: None,
+                resolved_at: None,
+                resolution_note: None,
+            },
+        ]).unwrap();
+        let fixed_findings = db.resolve_stale_detection_defect_findings().unwrap();
+        assert_eq!(fixed_findings, 2);
+    }
 }

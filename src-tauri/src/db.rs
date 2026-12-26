@@ -996,6 +996,44 @@ impl SreDatabase {
         let warnings_json = serde_json::to_string(&row.warnings).unwrap_or_else(|_| "[]".to_string());
         let deps_hit_int: Option<i32> = row.deps_cache_hit.map(|b| if b { 1 } else { 0 });
         let arm64_hit_int: Option<i32> = row.arm64_natives_cache_hit.map(|b| if b { 1 } else { 0 });
+
+        // Deduplicate dual ui+cli ingest for the same (app_slug, release_id, exit_code)
+        if let Some(rel) = row.release_id.as_deref().filter(|r| !r.is_empty()) {
+            let existing_dup_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM deploy_telemetry_runs
+                     WHERE app_slug = ?1 AND release_id = ?2 AND exit_code IS ?3 AND id != ?4
+                     LIMIT 1",
+                    params![row.app_slug, rel, row.exit_code, row.id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(dup_id) = existing_dup_id {
+                if overwrite_existing {
+                    self.conn.execute(
+                        "UPDATE deploy_telemetry_runs SET
+                            console_session_id = COALESCE(?2, console_session_id),
+                            finished_at = COALESCE(?3, finished_at),
+                            wall_duration_sec = COALESCE(?4, wall_duration_sec),
+                            engine_version = COALESCE(?5, engine_version),
+                            build_total_sec = COALESCE(?6, build_total_sec),
+                            warnings_json = ?7
+                         WHERE id = ?1",
+                        params![
+                            dup_id,
+                            row.console_session_id,
+                            row.finished_at,
+                            row.wall_duration_sec,
+                            row.engine_version,
+                            row.build_total_sec,
+                            warnings_json
+                        ],
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         let sql = if overwrite_existing {
             "INSERT INTO deploy_telemetry_runs (
                 id, console_session_id, app_slug, app_name, started_at, finished_at,
@@ -2148,6 +2186,37 @@ impl SreDatabase {
 
     /// Downgrades/resolves legacy `HIGH`/`CRITICAL` + `ACTIVE` `threat_actors` rows that have
     /// zero `total_origin_200s` and zero remaining `ACTIVE` `HIGH`/`CRITICAL` findings in `threat_findings`.
+    /// Auto-resolves `DETECTION_DEFECT_SUSPECTED` threat findings whose underlying
+    /// detection bug has already been fixed in `CompiledThreatRules` (port-stripped
+    /// `parakith.com` public-edge exclusion and zero-origin `/cdn-cgi/` edge assets).
+    pub fn resolve_stale_detection_defect_findings(&self) -> Result<usize> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let changed = self.conn.execute(
+            "UPDATE threat_findings
+             SET disposition = 'AUTO_SUPPRESSED_FP',
+                 resolved_at = ?1,
+                 resolution_note = 'Auto-resolved: fixed in CompiledThreatRules (port-stripped PublicWeb / zero-origin /cdn-cgi/ exclusion).'
+             WHERE disposition = 'DETECTION_DEFECT_SUSPECTED'
+               AND rule_id = 'STRICT_PRIVATE_NON_US_PROBE'
+               AND (
+                   COALESCE(host, '') LIKE '%parakith.com%'
+                   OR (
+                       summary LIKE '%/cdn-cgi/%'
+                       AND (
+                           summary LIKE '%originStatus=0%'
+                           OR summary LIKE '%originStatus 0%'
+                           OR summary LIKE '%originStatus == 0%'
+                           OR summary LIKE '%0 origin hits%'
+                           OR summary LIKE '%zero requests reached the origin%'
+                           OR COALESCE(evidence_json, '') LIKE '%\"originStatus\":0%'
+                       )
+                   )
+               )",
+            params![now],
+        )?;
+        Ok(changed)
+    }
+
     pub fn reconcile_stale_adjudicated_threat_actors(&self, now_iso: &str) -> Result<usize> {
         let mut stmt = self.conn.prepare(
             "SELECT id, COALESCE(ip_address, id)

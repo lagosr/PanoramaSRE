@@ -3290,6 +3290,11 @@ pub async fn evaluate_otto_steady_state(
         let mut step_idx = 0i64;
         let mut auto_dismissed_count = 0usize;
 
+        // 0. Always deduplicate & resolve stale handoffs and fixed detection-defect findings on every sweep
+        let _ = guard.deduplicate_open_handoff_packets();
+        let _ = guard.resolve_stale_handoff_packets();
+        let _ = guard.resolve_stale_detection_defect_findings();
+
         // 1. Calibrated BuildKit cache hygiene (>= 20 GB reclaimable OR >= 100 GB total)
         if let (Some(reclaim), Some(total)) = (input.buildkit_reclaimable_bytes, input.buildkit_total_bytes) {
             evaluated_checks += 1;
