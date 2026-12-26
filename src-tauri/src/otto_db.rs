@@ -398,6 +398,21 @@ impl Default for OttoWorkstationGuardrails {
 
 pub const OTTO_WORKSTATION_GUARDRAILS_KEY: &str = "otto_workstation_guardrails_v1";
 
+/// Workstation/host-wide actions that represent a single shared target rather than
+/// a per-app instance. Proposals for these actions are deduplicated and auto-dismissed
+/// across all `asset_slug` values (e.g., a chat-staged `spendy` BuildKit prune and a
+/// sweep-staged `buildkit` prune refer to the same local Docker BuildKit cache).
+pub fn is_global_singleton_proposal_action(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "prune_buildkit_cache"
+            | "wsh_apt_dist_upgrade"
+            | "wsh_reboot_host"
+            | "upgrade_cloudflared_tunnel"
+            | "renew_ssl_cert"
+    )
+}
+
 impl SreDatabase {
     pub(crate) fn init_otto_tables(&self) -> Result<()> {
         let conn = self.conn();
@@ -3578,6 +3593,111 @@ impl SreDatabase {
         }
         let _ = self.resolve_stale_handoff_packets();
         Ok(superseded)
+    }
+
+    /// Auto-dismisses open (`PENDING_APPROVAL` or `SHADOW_LOGGED`) proposals for an action when
+    /// live telemetry or external changes show the proposal is no longer relevant.
+    /// Keeps the proposal in history as `SUPERSEDED` with an annotated `verification_result_json`
+    /// reason and writes a `PROPOSAL_AUTO_DISMISSED` audit ledger entry.
+    pub fn auto_dismiss_stale_proposals_for_action(
+        &self,
+        action_id: &str,
+        asset_slug: Option<&str>,
+        reason: &str,
+        reconciled_by: &str,
+    ) -> Result<usize> {
+        self.auto_dismiss_proposals_internal(action_id, asset_slug, None, reason, reconciled_by)
+    }
+
+    /// After a global singleton action succeeds (e.g. `prune_buildkit_cache`, `wsh_apt_dist_upgrade`),
+    /// auto-dismisses any parallel duplicate open proposals with the same `action_id`
+    /// (across any `asset_slug`), keeping `executed_proposal_id` untouched.
+    pub fn auto_dismiss_duplicate_global_proposals_after_execution(
+        &self,
+        action_id: &str,
+        executed_proposal_id: Option<&str>,
+        reason: &str,
+    ) -> Result<usize> {
+        if !is_global_singleton_proposal_action(action_id) {
+            return Ok(0);
+        }
+        self.auto_dismiss_proposals_internal(
+            action_id,
+            None,
+            executed_proposal_id,
+            reason,
+            "post_execution_dedup",
+        )
+    }
+
+    fn auto_dismiss_proposals_internal(
+        &self,
+        action_id: &str,
+        asset_slug: Option<&str>,
+        exclude_proposal_id: Option<&str>,
+        reason: &str,
+        reconciled_by: &str,
+    ) -> Result<usize> {
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT id, asset_slug FROM agent_proposals
+                 WHERE status IN ('PENDING_APPROVAL', 'SHADOW_LOGGED')
+                   AND action_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![action_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let annotation = serde_json::json!({
+            "autoDismissed": true,
+            "dismissReason": reason,
+            "reconciledBy": reconciled_by,
+            "reconciledAt": now,
+        })
+        .to_string();
+
+        let mut dismissed = 0usize;
+        for (pid, slug) in candidates {
+            if let Some(excl) = exclude_proposal_id {
+                if pid == excl {
+                    continue;
+                }
+            }
+            if let Some(target_slug) = asset_slug {
+                if !slug.eq_ignore_ascii_case(target_slug) {
+                    continue;
+                }
+            }
+            let updated = self.conn().execute(
+                "UPDATE agent_proposals
+                 SET status = 'SUPERSEDED',
+                     decided_at = ?1,
+                     verification_result_json = ?2
+                 WHERE id = ?3",
+                params![now, annotation, pid],
+            )?;
+            if updated > 0 {
+                let _ = self.append_otto_audit(
+                    "PROPOSAL_AUTO_DISMISSED",
+                    Some(action_id),
+                    Some(&slug),
+                    "SUPERSEDED",
+                    reason,
+                    None,
+                );
+                dismissed += 1;
+            }
+        }
+        if dismissed > 0 {
+            let _ = self.resolve_stale_handoff_packets();
+        }
+        Ok(dismissed)
     }
 
     pub fn prune_old_otto_traces(&self, retention_days: u64, max_runs: u64) -> Result<usize> {

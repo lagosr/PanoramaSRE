@@ -1850,6 +1850,27 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                       <p className="text-xs text-slate-700 dark:text-slate-300">{p.rcaSummary}</p>
                     )}
 
+                    {(() => {
+                      if (p.status !== 'SUPERSEDED' || !p.verificationResultJson) return null;
+                      try {
+                        const parsed = JSON.parse(p.verificationResultJson) as {
+                          autoDismissed?: boolean;
+                          dismissReason?: string;
+                        };
+                        if (!parsed.autoDismissed || !parsed.dismissReason) return null;
+                        return (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              Auto-dismissed:{' '}
+                            </span>
+                            {parsed.dismissReason.replace(/^Auto-dismissed:\s*/i, '')}
+                          </div>
+                        );
+                      } catch {
+                        return null;
+                      }
+                    })()}
+
                     {/* Expandable Scrubbed Params, Evidence & Verification Outcome */}
                     <div className="pt-1">
                       <button

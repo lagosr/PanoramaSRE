@@ -9913,4 +9913,129 @@ mod tests {
         assert!(compiled.should_ignore_non_us_edge_event("/.well-known/acme-challenge/x", 200, 0));
         assert_eq!(compiled.lookup_cloud_asn("198.51.100.42"), Some(("64496", "Example Cloud", true)));
     }
+
+    #[test]
+    fn test_auto_dismiss_stale_proposals_and_global_action_dedup() {
+        use panorama_sre_lib::otto_db::{
+            is_global_singleton_proposal_action, OttoHandoffPacketRow, OttoProposalRow,
+        };
+
+        assert!(is_global_singleton_proposal_action("prune_buildkit_cache"));
+        assert!(is_global_singleton_proposal_action("wsh_apt_dist_upgrade"));
+        assert!(is_global_singleton_proposal_action("wsh_reboot_host"));
+        assert!(is_global_singleton_proposal_action("upgrade_cloudflared_tunnel"));
+        assert!(is_global_singleton_proposal_action("renew_ssl_cert"));
+        assert!(!is_global_singleton_proposal_action("restart_container"));
+        assert!(!is_global_singleton_proposal_action("stage_worktree_patch"));
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let mk_prop = |id: &str, action_id: &str, asset_slug: &str, status: &str| OttoProposalRow {
+            id: id.to_string(),
+            trace_run_id: None,
+            domain: "HEAL".to_string(),
+            classification: "RELIABILITY".to_string(),
+            asset_slug: asset_slug.to_string(),
+            asset_tier: "TIER1_CHILD_APP".to_string(),
+            action_id: action_id.to_string(),
+            params_json: "{}".to_string(),
+            title: format!("{} ({})", action_id, asset_slug),
+            severity: "MEDIUM".to_string(),
+            confidence: 0.95,
+            rca_summary: "Test proposal".to_string(),
+            evidence_json: "[]".to_string(),
+            diff_preview: None,
+            rollback_plan_json: None,
+            blast_radius_flags_json: "[]".to_string(),
+            status: status.to_string(),
+            snoozed_until: None,
+            created_at: now.clone(),
+            decided_at: None,
+            executed_at: None,
+            verification_result_json: None,
+        };
+
+        // Case 1: Global action with duplicate across different asset_slugs ('spendy' + 'buildkit')
+        db.insert_otto_proposal(&mk_prop("prop-bk-chat", "prune_buildkit_cache", "spendy", "PENDING_APPROVAL")).unwrap();
+        db.insert_otto_proposal(&mk_prop("prop-bk-sweep", "prune_buildkit_cache", "buildkit", "PENDING_APPROVAL")).unwrap();
+        db.insert_otto_proposal(&mk_prop("prop-wsh-os", "wsh_apt_dist_upgrade", "wsh", "PENDING_APPROVAL")).unwrap();
+        db.insert_otto_proposal(&mk_prop("prop-bk-old-rej", "prune_buildkit_cache", "buildkit", "REJECTED")).unwrap();
+
+        db.insert_otto_handoff_packet(&OttoHandoffPacketRow {
+            id: "handoff-bk-chat".to_string(),
+            proposal_id: Some("prop-bk-chat".to_string()),
+            trace_run_id: None,
+            app_slug: "spendy".to_string(),
+            category: "INCIDENT_RCA".to_string(),
+            summary: "Stale BuildKit cache".to_string(),
+            logs_scrubbed: "".to_string(),
+            diff_patch: None,
+            status: "OPEN".to_string(),
+            created_at: now.clone(),
+        }).unwrap();
+
+        let dismissed = db
+            .auto_dismiss_stale_proposals_for_action(
+                "prune_buildkit_cache",
+                None,
+                "Auto-dismissed: live BuildKit cache is below threshold (18.67 GB reclaimable / 19.15 GB total).",
+                "steady_state_sweep",
+            )
+            .unwrap();
+        assert_eq!(dismissed, 2, "must auto-dismiss both spendy and buildkit open proposals");
+
+        for pid in ["prop-bk-chat", "prop-bk-sweep"] {
+            let p = db.get_otto_proposal_by_id(pid).unwrap().unwrap();
+            assert_eq!(p.status, "SUPERSEDED");
+            assert!(p.decided_at.is_some());
+            let v: serde_json::Value = serde_json::from_str(p.verification_result_json.as_deref().unwrap()).unwrap();
+            assert_eq!(v["autoDismissed"], true);
+            assert!(v["dismissReason"].as_str().unwrap().contains("18.67 GB"));
+            assert_eq!(v["reconciledBy"], "steady_state_sweep");
+        }
+
+        // Unrelated open proposal & already-rejected historical proposal must remain untouched
+        assert_eq!(db.get_otto_proposal_by_id("prop-wsh-os").unwrap().unwrap().status, "PENDING_APPROVAL");
+        assert_eq!(db.get_otto_proposal_by_id("prop-bk-old-rej").unwrap().unwrap().status, "REJECTED");
+
+        // Linked handoff must be auto-resolved
+        let handoff = db.list_otto_handoff_packets_filtered(Some("RESOLVED"), None, None, 10).unwrap();
+        assert!(handoff.iter().any(|h| h.id == "handoff-bk-chat"));
+
+        // Audit ledger must record PROPOSAL_AUTO_DISMISSED for both asset slugs
+        assert!(
+            db.count_recent_otto_audit_events("prune_buildkit_cache", "spendy", 1).unwrap() >= 1,
+            "expected audit entry for auto-dismissed spendy BuildKit proposal"
+        );
+        assert!(
+            db.count_recent_otto_audit_events("prune_buildkit_cache", "buildkit", 1).unwrap() >= 1,
+            "expected audit entry for auto-dismissed buildkit proposal"
+        );
+
+        // Case 2: Post-execution duplicate dismissal keeps executed proposal untouched
+        db.insert_otto_proposal(&mk_prop("prop-wsh-dup", "wsh_apt_dist_upgrade", "host-alt", "PENDING_APPROVAL")).unwrap();
+        let dup_dismissed = db
+            .auto_dismiss_duplicate_global_proposals_after_execution(
+                "wsh_apt_dist_upgrade",
+                Some("prop-wsh-os"),
+                "Auto-dismissed: superseded by completed wsh_apt_dist_upgrade execution.",
+            )
+            .unwrap();
+        assert_eq!(dup_dismissed, 1);
+        assert_eq!(db.get_otto_proposal_by_id("prop-wsh-os").unwrap().unwrap().status, "PENDING_APPROVAL");
+        assert_eq!(db.get_otto_proposal_by_id("prop-wsh-dup").unwrap().unwrap().status, "SUPERSEDED");
+
+        // Non-singleton actions must NOT cross-dismiss
+        db.insert_otto_proposal(&mk_prop("prop-rc-1", "restart_container", "spendy", "PENDING_APPROVAL")).unwrap();
+        db.insert_otto_proposal(&mk_prop("prop-rc-2", "restart_container", "water", "PENDING_APPROVAL")).unwrap();
+        let rc_dismissed = db
+            .auto_dismiss_duplicate_global_proposals_after_execution(
+                "restart_container",
+                Some("prop-rc-1"),
+                "should not run",
+            )
+            .unwrap();
+        assert_eq!(rc_dismissed, 0);
+        assert_eq!(db.get_otto_proposal_by_id("prop-rc-2").unwrap().unwrap().status, "PENDING_APPROVAL");
+    }
 }

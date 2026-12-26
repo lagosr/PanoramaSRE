@@ -3249,9 +3249,10 @@ pub async fn evaluate_otto_steady_state(
         let existing_open = guard.list_otto_proposals(120).unwrap_or_default();
 
         let is_snoozed = |action_id: &str, slug: &str| -> bool {
+            let global = crate::otto_db::is_global_singleton_proposal_action(action_id);
             existing_open.iter().any(|p| {
                 p.action_id == action_id
-                    && p.asset_slug.eq_ignore_ascii_case(slug)
+                    && (global || p.asset_slug.eq_ignore_ascii_case(slug))
                     && p.status == "SNOOZED"
                     && p.snoozed_until
                         .as_deref()
@@ -3261,20 +3262,22 @@ pub async fn evaluate_otto_steady_state(
         };
 
         let find_open_unexecuted_proposal_id = |action_id: &str, slug: &str| -> Option<String> {
+            let global = crate::otto_db::is_global_singleton_proposal_action(action_id);
             existing_open
                 .iter()
                 .find(|p| {
                     p.action_id == action_id
-                        && p.asset_slug.eq_ignore_ascii_case(slug)
+                        && (global || p.asset_slug.eq_ignore_ascii_case(slug))
                         && matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
                 })
                 .map(|p| p.id.clone())
         };
 
         let has_open_proposal = |action_id: &str, slug: &str| -> bool {
+            let global = crate::otto_db::is_global_singleton_proposal_action(action_id);
             existing_open.iter().any(|p| {
                 p.action_id == action_id
-                    && p.asset_slug.eq_ignore_ascii_case(slug)
+                    && (global || p.asset_slug.eq_ignore_ascii_case(slug))
                     && (matches!(p.status.as_str(), "PENDING_APPROVAL" | "SHADOW_LOGGED")
                         || (p.status == "SNOOZED"
                             && p.snoozed_until
@@ -3285,6 +3288,7 @@ pub async fn evaluate_otto_steady_state(
         };
 
         let mut step_idx = 0i64;
+        let mut auto_dismissed_count = 0usize;
 
         // 1. Calibrated BuildKit cache hygiene (>= 20 GB reclaimable OR >= 100 GB total)
         if let (Some(reclaim), Some(total)) = (input.buildkit_reclaimable_bytes, input.buildkit_total_bytes) {
@@ -3307,7 +3311,34 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if high && !is_snoozed("prune_buildkit_cache", "buildkit") {
+            if !high {
+                let reason = format!(
+                    "Auto-dismissed: live BuildKit cache is below threshold ({:.2} GB reclaimable / {:.2} GB total; threshold >= 20.0 GB reclaimable or >= 100.0 GB total).",
+                    reclaim as f64 / 1e9,
+                    total as f64 / 1e9
+                );
+                if let Ok(n) = guard.auto_dismiss_stale_proposals_for_action(
+                    "prune_buildkit_cache",
+                    None,
+                    &reason,
+                    "steady_state_sweep",
+                ) {
+                    if n > 0 {
+                        auto_dismissed_count += n;
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            &format!("Auto-dismissed {} stale prune_buildkit_cache proposal(s): {}", n, reason),
+                            "OK",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "prune_buildkit_cache", "dismissed": n, "reason": reason }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                }
+            } else if !is_snoozed("prune_buildkit_cache", "buildkit") {
                 let pol = policies.iter().find(|p| p.action_id == "prune_buildkit_cache");
                 let mode = pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3387,7 +3418,33 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if needs_renew && !is_snoozed("renew_ssl_cert", "pki") {
+            if !needs_renew {
+                let reason = format!(
+                    "Auto-dismissed: SSL fleet minimum expiry is {}d remaining (threshold <{}d).",
+                    min_days, SSL_RENEW_THRESHOLD_DAYS
+                );
+                if let Ok(n) = guard.auto_dismiss_stale_proposals_for_action(
+                    "renew_ssl_cert",
+                    None,
+                    &reason,
+                    "steady_state_sweep",
+                ) {
+                    if n > 0 {
+                        auto_dismissed_count += n;
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            &format!("Auto-dismissed {} stale renew_ssl_cert proposal(s): {}", n, reason),
+                            "OK",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "renew_ssl_cert", "dismissed": n, "reason": reason }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                }
+            } else if !is_snoozed("renew_ssl_cert", "pki") {
                 let pol = policies.iter().find(|p| p.action_id == "renew_ssl_cert");
                 let mode = pol
                     .and_then(|p| AutonomyMode::parse(&p.mode))
@@ -3843,6 +3900,56 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
+            if apt_cnt == 0 && !has_os_upd {
+                let reason = "Auto-dismissed: WSH now reports 0 pending APT packages and no DietPi OS update available (resolved externally or already applied).";
+                if let Ok(n) = guard.auto_dismiss_stale_proposals_for_action(
+                    "wsh_apt_dist_upgrade",
+                    None,
+                    reason,
+                    "steady_state_sweep",
+                ) {
+                    if n > 0 {
+                        auto_dismissed_count += n;
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            &format!("Auto-dismissed {} stale wsh_apt_dist_upgrade proposal(s): {}", n, reason),
+                            "OK",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "wsh_apt_dist_upgrade", "dismissed": n, "reason": reason }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                }
+            }
+
+            if !reboot_req && input.wsh_reboot_required.is_some() {
+                let reason = "Auto-dismissed: WSH no longer reports a pending reboot.";
+                if let Ok(n) = guard.auto_dismiss_stale_proposals_for_action(
+                    "wsh_reboot_host",
+                    None,
+                    reason,
+                    "steady_state_sweep",
+                ) {
+                    if n > 0 {
+                        auto_dismissed_count += n;
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            &format!("Auto-dismissed {} stale wsh_reboot_host proposal(s): {}", n, reason),
+                            "OK",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "wsh_reboot_host", "dismissed": n, "reason": reason }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                }
+            }
+
             if (apt_cnt > 0 || has_os_upd) && !is_snoozed("wsh_apt_dist_upgrade", "wsh") {
                 let wsh_pol = policies.iter().find(|p| p.action_id == "wsh_apt_dist_upgrade");
                 let wsh_mode = wsh_pol
@@ -4167,7 +4274,34 @@ pub async fn evaluate_otto_steady_state(
             );
             step_idx += 1;
 
-            if cf_update_avail && !is_snoozed("upgrade_cloudflared_tunnel", "wsh") {
+            if !cf_update_avail {
+                let reason = format!(
+                    "Auto-dismissed: cloudflared is up to date (running {} / latest {}).",
+                    input.cloudflared_running_version.as_deref().unwrap_or("unknown"),
+                    input.cloudflared_latest_version.as_deref().unwrap_or("unknown"),
+                );
+                if let Ok(n) = guard.auto_dismiss_stale_proposals_for_action(
+                    "upgrade_cloudflared_tunnel",
+                    None,
+                    &reason,
+                    "steady_state_sweep",
+                ) {
+                    if n > 0 {
+                        auto_dismissed_count += n;
+                        let _ = guard.append_otto_trace_step(
+                            &tid,
+                            step_idx,
+                            "STAGE0_GATE",
+                            &format!("Auto-dismissed {} stale upgrade_cloudflared_tunnel proposal(s): {}", n, reason),
+                            "OK",
+                            0,
+                            None,
+                            Some(&json!({ "actionId": "upgrade_cloudflared_tunnel", "dismissed": n, "reason": reason }).to_string()),
+                        );
+                        step_idx += 1;
+                    }
+                }
+            } else if !is_snoozed("upgrade_cloudflared_tunnel", "wsh") {
                 let cf_cool = is_cooldown_active(
                     guard
                         .last_executed_action_at("upgrade_cloudflared_tunnel", "wsh")
@@ -4567,16 +4701,26 @@ pub async fn evaluate_otto_steady_state(
             let _ = guard.delete_setting(SETTING_LAST_DEFERRED_SWEEP_FP);
         }
         let last_deferred_fp = guard.get_setting(SETTING_LAST_DEFERRED_SWEEP_FP).ok().flatten();
-        let summary = format!(
-            "Steady-state sweep completed ({} checks, {} proposals staged, {} L2 actions queued)",
-            evaluated_checks,
-            proposals_created.len(),
-            l2_queue.len()
-        );
+        let summary = if auto_dismissed_count > 0 {
+            format!(
+                "Steady-state sweep completed ({} checks, {} proposals staged, {} auto-dismissed, {} L2 actions queued)",
+                evaluated_checks,
+                proposals_created.len(),
+                auto_dismissed_count,
+                l2_queue.len()
+            )
+        } else {
+            format!(
+                "Steady-state sweep completed ({} checks, {} proposals staged, {} L2 actions queued)",
+                evaluated_checks,
+                proposals_created.len(),
+                l2_queue.len()
+            )
+        };
 
         let effective_tid = match evaluate_deferred_trace_persistence(
             silent_if_clean,
-            proposals_created.is_empty(),
+            proposals_created.is_empty() && auto_dismissed_count == 0,
             l2_queue.is_empty(),
             &deferred_items,
             last_deferred_fp.as_deref(),

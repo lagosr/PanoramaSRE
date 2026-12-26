@@ -2189,6 +2189,18 @@ pub async fn execute_compiled_otto_action(
                 );
             }
 
+            if overall_ok {
+                let dup_reason = format!(
+                    "Auto-dismissed: superseded by completed {} execution ({}).",
+                    action_id, verify_detail
+                );
+                let _ = guard.auto_dismiss_duplicate_global_proposals_after_execution(
+                    action_id,
+                    proposal_id,
+                    &dup_reason,
+                );
+            }
+
             let _ = runtime.set_phase(
                 Some(app),
                 OttoRuntimePhase::Idle,
