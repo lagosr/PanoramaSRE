@@ -484,7 +484,7 @@ describe('Otto AI SRE — Phase 2 Soak Engine, Approval Queue, Pushover & Cross-
       severity: 'warning',
       appName: 'Local Docker BuildKit',
       title: 'Local BuildKit Cache High (42 GB reclaimable)',
-      detail: 'Exceeds 35 GB threshold.',
+      detail: 'Exceeds 20 GB threshold.',
       warnings: ['Prune recommended'],
     };
     const telemetryHtml = renderToStaticMarkup(

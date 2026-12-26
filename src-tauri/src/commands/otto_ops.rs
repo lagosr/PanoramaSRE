@@ -3286,7 +3286,7 @@ pub async fn evaluate_otto_steady_state(
 
         let mut step_idx = 0i64;
 
-        // 1. Calibrated BuildKit cache hygiene (>= 35 GB reclaimable OR >= 100 GB total)
+        // 1. Calibrated BuildKit cache hygiene (>= 20 GB reclaimable OR >= 100 GB total)
         if let (Some(reclaim), Some(total)) = (input.buildkit_reclaimable_bytes, input.buildkit_total_bytes) {
             evaluated_checks += 1;
             let high = is_buildkit_cache_high(reclaim, total);
@@ -3351,7 +3351,7 @@ pub async fn evaluate_otto_steady_state(
                         ),
                         severity: "MEDIUM".to_string(),
                         confidence: 0.96,
-                        rca_summary: "Local Docker BuildKit cache exceeded calibrated suite threshold (>= 35 GB reclaimable or >= 100 GB total). Runs docker buildx prune --all --filter until=72h -f.".to_string(),
+                        rca_summary: "Local Docker BuildKit cache exceeded calibrated suite threshold (>= 20 GB reclaimable or >= 100 GB total). Runs docker buildx prune --all --filter until=72h -f.".to_string(),
                         evidence_json: json!([format!("reclaimable={}B", reclaim), format!("total={}B", total)]).to_string(),
                         diff_preview: None,
                         rollback_plan_json: Some(json!({ "note": "Non-destructive cache prune (>72h unused layers only)" }).to_string()),

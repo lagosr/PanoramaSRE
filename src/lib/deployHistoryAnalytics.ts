@@ -118,7 +118,7 @@ export function isLegacyRun(run: DeployTelemetryRunRecord): boolean {
   return /^0\.[0-3]\./.test(run.engine_version.trim());
 }
 
-export const BUILDKIT_RECLAIMABLE_WARN_BYTES = 35_000_000_000; // 35 GB reclaimable
+export const BUILDKIT_RECLAIMABLE_WARN_BYTES = 20_000_000_000; // 20 GB reclaimable
 export const BUILDKIT_TOTAL_WARN_BYTES = 100_000_000_000; // 100 GB total (7-app shared layer steady state)
 
 export function isBuildKitCacheHigh(dockerDiskUsage?: LocalDockerDiskUsage | null): boolean {

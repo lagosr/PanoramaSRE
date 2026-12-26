@@ -188,7 +188,7 @@ describe('deployHistoryAnalytics', () => {
     });
     expect(clearedByNewRun).toHaveLength(0);
 
-    // Healthy 7-app warm cache steady state (76.4 GB shared total, 21.4 GB reclaimable) triggers zero alerts
+    // Healthy 7-app warm cache steady state (76.4 GB shared total, 15.0 GB reclaimable) triggers zero alerts
     const steadyAlerts = computeActionableTelemetryAlerts({
       apps: [parakithApp],
       runs: [newerSuccessRun],
@@ -200,7 +200,7 @@ describe('deployHistoryAnalytics', () => {
           total_count: 919,
           active_count: 0,
           size_bytes: 76_420_000_000,
-          reclaimable_bytes: 21_440_000_000,
+          reclaimable_bytes: 15_000_000_000,
         },
         captured_at: '2026-11-25T08:00:00Z',
       },
@@ -219,7 +219,7 @@ describe('deployHistoryAnalytics', () => {
           total_count: 1107,
           active_count: 0,
           size_bytes: 109_200_000_000,
-          reclaimable_bytes: 21_440_000_000,
+          reclaimable_bytes: 15_000_000_000,
         },
         captured_at: '2026-11-25T08:00:00Z',
       },
@@ -228,7 +228,7 @@ describe('deployHistoryAnalytics', () => {
     expect(totalHighAlerts[0].kind).toBe('cache_high');
     expect(totalHighAlerts[0].severity).toBe('warning');
 
-    // Reclaimable BuildKit bloat >= 35 GB triggers an actionable warning alert even below 100 GB total
+    // Reclaimable BuildKit bloat >= 20 GB triggers an actionable warning alert even below 100 GB total
     const reclaimHighAlerts = computeActionableTelemetryAlerts({
       apps: [parakithApp],
       runs: [newerSuccessRun],
@@ -237,10 +237,10 @@ describe('deployHistoryAnalytics', () => {
         containers: { total_count: 0, active_count: 0, size_bytes: 0, reclaimable_bytes: 0 },
         volumes: { total_count: 0, active_count: 0, size_bytes: 0, reclaimable_bytes: 0 },
         build_cache: {
-          total_count: 500,
+          total_count: 210,
           active_count: 0,
-          size_bytes: 60_000_000_000,
-          reclaimable_bytes: 36_000_000_000,
+          size_bytes: 21_920_000_000,
+          reclaimable_bytes: 21_450_000_000,
         },
         captured_at: '2026-11-25T08:00:00Z',
       },

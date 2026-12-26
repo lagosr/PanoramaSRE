@@ -1083,7 +1083,7 @@ export const OttoAgentView: React.FC<OttoAgentViewProps> = ({
                 disabled={isEvaluatingSteady}
                 onClick={() => void handleRunSteadyStateSweep()}
                 className="btn-tonal text-xs py-1 px-2.5 flex items-center gap-1.5 whitespace-nowrap flex-shrink-0"
-                title="Evaluate fleet health, BuildKit cache threshold (>=35 GB / >=100 GB), and SSL expiry (<21d) under active policy"
+                title="Evaluate fleet health, BuildKit cache threshold (>=20 GB / >=100 GB), and SSL expiry (<21d) under active policy"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>{isEvaluatingSteady ? 'Evaluating...' : 'Sweep Health & Hygiene'}</span>

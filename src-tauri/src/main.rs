@@ -4006,9 +4006,9 @@ mod tests {
         clean.degraded_apps_in_window = vec![];
         assert_eq!(evaluate_soak_decision(&clean), SoakDecision::HealthyVerified);
 
-        // 7. Calibrated BuildKit cache thresholds (35 GB reclaimable OR 100 GB total) & compiled prune args
-        assert!(!is_buildkit_cache_high(34_999_999_999, 99_999_999_999));
-        assert!(is_buildkit_cache_high(35_000_000_000, 40_000_000_000));
+        // 7. Calibrated BuildKit cache thresholds (20 GB reclaimable OR 100 GB total) & compiled prune args
+        assert!(!is_buildkit_cache_high(19_999_999_999, 99_999_999_999));
+        assert!(is_buildkit_cache_high(20_000_000_000, 21_920_000_000));
         assert!(is_buildkit_cache_high(1_000_000_000, 100_000_000_000));
         assert_eq!(
             compiled_buildkit_prune_args(),

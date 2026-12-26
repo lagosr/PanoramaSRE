@@ -40,7 +40,7 @@ use uuid::Uuid;
 // ============================================================================
 
 pub const DEFAULT_SOAK_DURATION_SECS: i64 = 900; // 15 minutes
-pub const BUILDKIT_RECLAIMABLE_WARN_BYTES: u64 = 35_000_000_000; // 35 GB reclaimable
+pub const BUILDKIT_RECLAIMABLE_WARN_BYTES: u64 = 20_000_000_000; // 20 GB reclaimable
 pub const BUILDKIT_TOTAL_WARN_BYTES: u64 = 100_000_000_000; // 100 GB total
 pub const CASCADE_DEGRADED_APP_THRESHOLD: usize = 2; // >=2 apps degraded in 5m -> shared infra L3
 pub const GLOBAL_L2_MAX_PER_HOUR: i64 = 3;
@@ -1255,7 +1255,7 @@ pub async fn execute_compiled_otto_action(
                 if let Some((reclaim, total)) = before_usage {
                     if !is_buildkit_cache_high(reclaim, total) {
                         let msg = format!(
-                            "Calibrated BuildKit guard skipped L2 prune ({} < 35 GB reclaimable / 100 GB total)",
+                            "Calibrated BuildKit guard skipped L2 prune ({} < 20 GB reclaimable / 100 GB total)",
                             format_buildkit_usage(Some((reclaim, total)))
                         );
                         emit_agent_stream_line(app, &job_id, &msg);
