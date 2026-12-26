@@ -3513,6 +3513,26 @@ impl SreDatabase {
                        AND (summary LIKE '%301%' OR diff_patch LIKE '%301%' OR summary LIKE '%308%' OR diff_patch LIKE '%308%')
                        AND (summary LIKE '%originStatus=0%' OR summary LIKE '%originStatus == 0%' OR diff_patch LIKE '%originStatus == 0%')
                    )
+                   OR (
+                       category = 'DETECTION_DEFECT_SUSPECTED'
+                       AND summary LIKE '%[STRICT_PRIVATE_NON_US_PROBE]%'
+                       AND (
+                           (
+                               summary LIKE '%/cdn-cgi/%'
+                               AND (
+                                   summary LIKE '%originStatus=0%'
+                                   OR summary LIKE '%originStatus 0%'
+                                   OR summary LIKE '%originStatus == 0%'
+                                   OR summary LIKE '%0 origin hits%'
+                                   OR summary LIKE '%zero requests reached the origin%'
+                               )
+                           )
+                           OR (
+                               (summary LIKE '%parakith.com:%' OR summary LIKE '%www.parakith.com:%')
+                               AND summary LIKE '%isolatedPublicEdgeExcludedFromTrack1%'
+                           )
+                       )
+                   )
                )",
             [],
         )?;

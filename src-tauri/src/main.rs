@@ -10038,4 +10038,58 @@ mod tests {
         assert_eq!(rc_dismissed, 0);
         assert_eq!(db.get_otto_proposal_by_id("prop-rc-2").unwrap().unwrap().status, "PENDING_APPROVAL");
     }
+
+    #[test]
+    fn test_resolve_stale_strict_private_non_us_probe_handoffs() {
+        use panorama_sre_lib::otto_db::OttoHandoffPacketRow;
+
+        let db = SreDatabase::new(":memory:").unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let mk_h = |id: &str, category: &str, summary: &str| OttoHandoffPacketRow {
+            id: id.to_string(),
+            proposal_id: None,
+            trace_run_id: None,
+            app_slug: "PanoramaSRE".to_string(),
+            category: category.to_string(),
+            summary: summary.to_string(),
+            logs_scrubbed: "".to_string(),
+            diff_patch: None,
+            status: "OPEN".to_string(),
+            created_at: now.clone(),
+        };
+
+        // Already-fixed: /cdn-cgi/styles/cf.errors.css with 0 origin hits
+        db.insert_otto_handoff_packet(&mk_h(
+            "h-cf-css",
+            "DETECTION_DEFECT_SUSPECTED",
+            "[STRICT_PRIVATE_NON_US_PROBE] Suspected detection bug on wsh.panoramadr.com (136.124.37.38): solely because /cdn-cgi/styles/cf.errors.css returned edgeStatus 200 with originStatus 0.",
+        )).unwrap();
+        // Already-fixed: parakith.com:<port> isolated public edge
+        db.insert_otto_handoff_packet(&mk_h(
+            "h-parakith-port",
+            "DETECTION_DEFECT_SUSPECTED",
+            "[STRICT_PRIVATE_NON_US_PROBE] Suspected detection bug on parakith.com:8080 (45.138.12.41): parakith.com is explicitly excluded from Track 1 (isolatedPublicEdgeExcludedFromTrack1).",
+        )).unwrap();
+        // Must remain OPEN: real origin hit on /cdn-cgi/ or unrelated ORIGIN_BREACH_THROUGH
+        db.insert_otto_handoff_packet(&mk_h(
+            "h-origin-hit",
+            "DETECTION_DEFECT_SUSPECTED",
+            "[STRICT_PRIVATE_NON_US_PROBE] Suspected detection bug on wsh.panoramadr.com: /cdn-cgi/styles/cf.errors.css returned originStatus=200.",
+        )).unwrap();
+        db.insert_otto_handoff_packet(&mk_h(
+            "h-breach",
+            "DETECTION_DEFECT_SUSPECTED",
+            "Uncorrelated inside-perimeter US/LAN alert 'ORIGIN_BREACH_THROUGH' for 192.104.161.141 on wsh.panoramadr.com.",
+        )).unwrap();
+
+        let resolved = db.resolve_stale_handoff_packets().unwrap();
+        assert_eq!(resolved, 2, "expected cf.errors.css (origin 0) and parakith.com:8080 handoffs to auto-resolve");
+
+        let still_open = db.list_otto_handoff_packets_filtered(Some("OPEN"), None, None, 20).unwrap();
+        let open_ids: Vec<&str> = still_open.iter().map(|h| h.id.as_str()).collect();
+        assert!(open_ids.contains(&"h-origin-hit"));
+        assert!(open_ids.contains(&"h-breach"));
+        assert!(!open_ids.contains(&"h-cf-css"));
+        assert!(!open_ids.contains(&"h-parakith-port"));
+    }
 }
