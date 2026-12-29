@@ -10303,4 +10303,270 @@ mod tests {
         let fixed_findings = db.resolve_stale_detection_defect_findings().unwrap();
         assert_eq!(fixed_findings, 2);
     }
+
+    #[test]
+    fn test_gfs_backup_dynamic_schedule_and_grace_gate() {
+        use chrono::TimeZone;
+        use panorama_sre_lib::commands::ledger::{
+            compute_7d_window_with_schedule, evaluate_gfs_backup_actionable_state_at,
+            parse_scheduled_task_xml, resolve_system_backup_schedule, AppBackupDetail,
+            BackupLedgerSummary, BackupScheduleConfig, DayBackupStatus, GfsBackupActionableReason,
+        };
+        use std::collections::HashMap;
+
+        // 1. Parse UTF-8 and UTF-16LE Windows Task Scheduler XML
+        let xml_utf8 = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3">
+  <Settings><WakeToRun>true</WakeToRun></Settings>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-11-22T03:30:00-07:00</StartBoundary>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+    </CalendarTrigger>
+    <LogonTrigger><UserId>USER</UserId></LogonTrigger>
+  </Triggers>
+</Task>"#;
+        let parsed = parse_scheduled_task_xml(xml_utf8.as_bytes()).expect("parse UTF-8 XML");
+        assert_eq!(parsed.hour, 3);
+        assert_eq!(parsed.minute, 30);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.source, "windows_task_scheduler");
+        assert_eq!(parsed.format_hhmm(), "03:30");
+        assert_eq!(parsed.format_12h(), "03:30 AM");
+
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for u in xml_utf8.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let parsed16 = parse_scheduled_task_xml(&utf16).expect("parse UTF-16LE XML");
+        assert_eq!(parsed16, parsed);
+
+        // Disabled task and disabled triggers
+        let xml_disabled = r#"<Task><Settings><Enabled>false</Enabled></Settings><Triggers><CalendarTrigger><StartBoundary>2026-11-22T04:15:00-06:00</StartBoundary></CalendarTrigger></Triggers></Task>"#;
+        let parsed_dis = parse_scheduled_task_xml(xml_disabled.as_bytes()).unwrap();
+        assert_eq!((parsed_dis.hour, parsed_dis.minute, parsed_dis.enabled), (4, 15, false));
+
+        let xml_multi = r#"<Task><Triggers>
+            <CalendarTrigger><Enabled>false</Enabled><StartBoundary>2026-11-22T01:00:00-07:00</StartBoundary></CalendarTrigger>
+            <CalendarTrigger><StartBoundary>2026-11-22T04:45:00-06:00</StartBoundary></CalendarTrigger>
+            <CalendarTrigger><StartBoundary>2026-11-22T02:15:00-07:00</StartBoundary></CalendarTrigger>
+        </Triggers></Task>"#;
+        let parsed_multi = parse_scheduled_task_xml(xml_multi.as_bytes()).unwrap();
+        assert_eq!((parsed_multi.hour, parsed_multi.minute, parsed_multi.enabled), (2, 15, true));
+
+        // 2. Dynamic schedule cutoff + 20m grace (including late-night 23:50 no-wrap)
+        let late = BackupScheduleConfig {
+            hour: 23,
+            minute: 50,
+            enabled: true,
+            source: "windows_task_scheduler".into(),
+        };
+        assert!(!late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 29, 0, 15, 0).unwrap()
+        ));
+        assert!(!late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 29, 23, 58, 0).unwrap()
+        ));
+        assert!(late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 29, 23, 59, 0).unwrap()
+        ));
+
+        // 3. Actionable state gating against dynamic schedule
+        let mut missed_today = BackupLedgerSummary {
+            history_file_exists: true,
+            ledger_source_path: String::new(),
+            total_runs: 1,
+            successful_runs: 1,
+            failed_runs: 0,
+            runs_7d: 6,
+            successful_runs_7d: 6,
+            failed_runs_7d: 0,
+            daily_pips_7d: vec![DayBackupStatus {
+                date: "2026-12-29".into(),
+                day_label: "Tue".into(),
+                status: "NoRun".into(),
+                run_count: 0,
+            }],
+            total_pruned_count: 0,
+            pruned_per_app: HashMap::new(),
+            last_run_timestamp: Some("2026-12-28T09:00:05Z".into()),
+            last_run_status: Some("Success".into()),
+            latest_app_details: vec![],
+            recent_records: vec![],
+            scheduled_time_local: "02:00".into(),
+            schedule_enabled: true,
+            schedule_source: "windows_task_scheduler".into(),
+        };
+
+        let at_00_05 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 0, 5, 0).unwrap();
+        let at_02_19 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 2, 19, 0).unwrap();
+        let at_02_20 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 2, 20, 0).unwrap();
+        assert_eq!(evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_00_05), None);
+        assert_eq!(evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_02_19), None);
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_02_20),
+            Some(GfsBackupActionableReason::MissedToday {
+                date: "2026-12-29".into()
+            })
+        );
+
+        // Moving system schedule to 03:30 shifts cutoff to 03:50
+        missed_today.scheduled_time_local = "03:30".into();
+        let at_02_30 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 2, 30, 0).unwrap();
+        let at_03_49 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 3, 49, 0).unwrap();
+        let at_03_50 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 3, 50, 0).unwrap();
+        assert_eq!(evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_02_30), None);
+        assert_eq!(evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_03_49), None);
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_03_50),
+            Some(GfsBackupActionableReason::MissedToday {
+                date: "2026-12-29".into()
+            })
+        );
+
+        // 7-day window also respects custom 03:30 schedule
+        let sched_0330 = BackupScheduleConfig::from_hhmm("03:30", true, "windows_task_scheduler");
+        let (_, _, failed_before, _) = compute_7d_window_with_schedule(&[], at_02_30, &sched_0330);
+        let (_, _, failed_after, _) = compute_7d_window_with_schedule(&[], at_03_50, &sched_0330);
+        assert_eq!(failed_before, 6); // 6 past days only; today not yet missed
+        assert_eq!(failed_after, 7);  // today now missed at 03:50
+
+        // Disabled task never flags MissedToday
+        let mut disabled_ledger = missed_today.clone();
+        disabled_ledger.schedule_enabled = false;
+        let at_08_00 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 8, 0, 0).unwrap();
+        assert_eq!(evaluate_gfs_backup_actionable_state_at(&disabled_ledger, false, at_08_00), None);
+
+        // Explicit Failed run triggers immediately even at 00:05 AM
+        let mut failed = missed_today.clone();
+        failed.last_run_status = Some("Failed".into());
+        failed.latest_app_details = vec![AppBackupDetail {
+            app_name: "SpendyLedger".into(),
+            status: "Failed".into(),
+            file: None,
+            size_bytes: None,
+            duration_seconds: None,
+            error: Some("timeout".into()),
+        }];
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&failed, false, at_00_05),
+            Some(GfsBackupActionableReason::Failed {
+                failed_apps: vec!["SpendyLedger".into()]
+            })
+        );
+
+        // 4. Live Windows Task Scheduler smoke verification
+        let live_sched = resolve_system_backup_schedule();
+        assert!(live_sched.hour < 24 && live_sched.minute < 60);
+        #[cfg(windows)]
+        if std::path::Path::new("C:\\Windows\\System32\\Tasks\\PanoramaAppsBackupManager").exists() {
+            assert_eq!(live_sched.source, "windows_task_scheduler");
+        }
+    }
+
+    #[test]
+    fn test_gfs_backup_manual_snapshot_dedup_against_recorded_automated_run() {
+        use chrono::TimeZone;
+        use panorama_sre_lib::commands::ledger::{
+            read_backup_ledger_with_in_flight_and_schedule, BackupScheduleConfig,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "panorama-sre-bin-ledger-dedup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let backups_root = tmp.join("backups");
+        let app_dir = backups_root.join("BiomedMaven");
+        let workspace_root = tmp.join("workspace");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+
+        let run_local = chrono::Local.with_ymd_and_hms(2026, 12, 29, 0, 8, 46).unwrap();
+        let run_utc_iso = run_local.with_timezone(&chrono::Utc).to_rfc3339();
+        let recorded_archive = "db-backup_v12_2026-12-29_00-08-47.tar.gz";
+        std::fs::write(app_dir.join(recorded_archive), [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+
+        let history_path = tmp.join("backup_history.json");
+        let history_json = serde_json::json!([{
+            "timestamp": run_utc_iso,
+            "status": "Success",
+            "run_type": "Automated",
+            "apps": {
+                "BiomedMaven": {
+                    "status": "Success",
+                    "file": recorded_archive,
+                    "size_bytes": 4,
+                    "duration_seconds": 2
+                }
+            },
+            "pruning": {}
+        }]);
+        std::fs::write(&history_path, serde_json::to_string(&history_json).unwrap()).unwrap();
+
+        let now_local = chrono::Local.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap();
+        let sched = BackupScheduleConfig::default_fallback();
+        let (summary, in_flight) = read_backup_ledger_with_in_flight_and_schedule(
+            &history_path,
+            &workspace_root,
+            &backups_root,
+            now_local,
+            &sched,
+        )
+        .unwrap();
+        assert!(!in_flight);
+        assert_eq!(summary.recent_records.len(), 1);
+        assert_eq!(summary.recent_records[0].run_type.as_deref(), Some("Automated"));
+        assert_eq!(summary.daily_pips_7d.last().unwrap().run_count, 1);
+
+        // Genuine later manual snapshot IS detected
+        let manual_archive = "db-backup_v12_2026-12-29_04-30-00.tar.gz";
+        std::fs::write(app_dir.join(manual_archive), [0x1f, 0x8b, 0x08, 0x00, 0x01]).unwrap();
+        let (with_manual, _) = read_backup_ledger_with_in_flight_and_schedule(
+            &history_path,
+            &workspace_root,
+            &backups_root,
+            now_local,
+            &sched,
+        )
+        .unwrap();
+        assert_eq!(with_manual.recent_records.len(), 2);
+        assert_eq!(with_manual.recent_records[0].run_type.as_deref(), Some("Manual Snapshot"));
+        assert_eq!(with_manual.daily_pips_7d.last().unwrap().run_count, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_otto_deferred_sweep_audit_classification() {
+        use panorama_sre_lib::commands::otto_ops::format_deferred_sweep_audit;
+
+        let wake_only = vec![("run_gfs_backup".to_string(), "wake_grace".to_string())];
+        let wake_meta = format_deferred_sweep_audit(&wake_only, "02:00–04:00");
+        assert_eq!(wake_meta.event_type, "WAKE_GRACE_DEFERRED");
+        assert_eq!(wake_meta.target_asset, "backup:gfs");
+        assert!(!wake_meta.summary.contains("WSH maintenance window"));
+
+        let cool_only = vec![("run_gfs_backup".to_string(), "cooldown_or_cap:true".to_string())];
+        let cool_meta = format_deferred_sweep_audit(&cool_only, "02:00–04:00");
+        assert_eq!(cool_meta.event_type, "COOLDOWN_DEFERRED");
+        assert_eq!(cool_meta.target_asset, "backup:gfs");
+        assert!(!cool_meta.summary.contains("WSH maintenance window"));
+
+        let maint_only = vec![("wsh_apt_dist_upgrade".to_string(), "3@02:00–04:00".to_string())];
+        let maint_meta = format_deferred_sweep_audit(&maint_only, "02:00–04:00");
+        assert_eq!(maint_meta.event_type, "MAINTENANCE_DEFERRED");
+        assert_eq!(maint_meta.target_asset, "wsh");
+        assert!(maint_meta.summary.contains("02:00–04:00 WSH maintenance window"));
+
+        let mixed = vec![
+            ("run_gfs_backup".to_string(), "wake_grace".to_string()),
+            ("wsh_apt_dist_upgrade".to_string(), "2@02:00–04:00".to_string()),
+        ];
+        let mixed_meta = format_deferred_sweep_audit(&mixed, "02:00–04:00");
+        assert_eq!(mixed_meta.event_type, "MAINTENANCE_DEFERRED");
+        assert_eq!(mixed_meta.target_asset, "wsh");
+        assert!(mixed_meta.summary.contains("02:00–04:00 WSH maintenance window"));
+        assert!(mixed_meta.summary.contains("5m wake grace"));
+    }
 }

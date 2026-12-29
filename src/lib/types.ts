@@ -528,6 +528,9 @@ export interface BackupLedgerSummary {
   last_run_status: string | null;
   latest_app_details: AppBackupDetail[];
   recent_records: BackupRecord[];
+  scheduled_time_local?: string;
+  schedule_enabled?: boolean;
+  schedule_source?: string;
 }
 
 export interface DockerNetworkContainerAttachment {

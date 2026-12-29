@@ -1,5 +1,5 @@
 use crate::commands::ledger::{
-    evaluate_gfs_backup_actionable_state, read_backup_ledger_sync_default,
+    evaluate_gfs_backup_actionable_state, read_backup_ledger_sync_default, BackupScheduleConfig,
     GfsBackupActionableReason,
 };
 use crate::commands::threat_intel_ops::{
@@ -3158,6 +3158,70 @@ pub fn decide_gfs_backup_steady_state_action(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredSweepAuditMetadata {
+    pub event_type: &'static str,
+    pub target_asset: &'static str,
+    pub summary: String,
+}
+
+pub fn format_deferred_sweep_audit(
+    deferred_items: &[(String, String)],
+    maint_window_label: &str,
+) -> DeferredSweepAuditMetadata {
+    let deferred_labels: Vec<String> = deferred_items.iter().map(|(a, _)| a.clone()).collect();
+    let labels_joined = deferred_labels.join(", ");
+    let has_maint_window = deferred_items.iter().any(|(_, d)| d.contains('@'));
+    let has_wake_grace = deferred_items
+        .iter()
+        .any(|(_, d)| d == "wake_grace" || d.starts_with("wake_grace:"));
+    let has_cooldown_or_cap = deferred_items
+        .iter()
+        .any(|(_, d)| d.contains("cooldown_or_cap:"));
+    let all_backup = !deferred_items.is_empty()
+        && deferred_items.iter().all(|(a, _)| a == "run_gfs_backup");
+
+    if has_maint_window {
+        let mut reasons = vec![format!("{} WSH maintenance window", maint_window_label)];
+        if has_wake_grace {
+            reasons.push("5m wake grace".to_string());
+        }
+        if has_cooldown_or_cap {
+            reasons.push("cooldown".to_string());
+        }
+        DeferredSweepAuditMetadata {
+            event_type: "MAINTENANCE_DEFERRED",
+            target_asset: "wsh",
+            summary: format!(
+                "Steady-state sweep: {} L2 action(s) deferred until {} ({})",
+                deferred_items.len(),
+                reasons.join(" / "),
+                labels_joined
+            ),
+        }
+    } else if has_wake_grace {
+        DeferredSweepAuditMetadata {
+            event_type: "WAKE_GRACE_DEFERRED",
+            target_asset: if all_backup { "backup:gfs" } else { "fleet" },
+            summary: format!(
+                "Steady-state sweep: {} L2 action(s) deferred during 5m wake/Task-Scheduler catch-up grace window ({})",
+                deferred_items.len(),
+                labels_joined
+            ),
+        }
+    } else {
+        DeferredSweepAuditMetadata {
+            event_type: "COOLDOWN_DEFERRED",
+            target_asset: if all_backup { "backup:gfs" } else { "fleet" },
+            summary: format!(
+                "Steady-state sweep: {} L2 action(s) deferred due to cooldown or 3/hr L2 velocity cap ({})",
+                deferred_items.len(),
+                labels_joined
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredTracePersistence {
     DeleteNoOp,
     CompleteNormal,
@@ -3531,15 +3595,23 @@ pub async fn evaluate_otto_steady_state(
                                 )
                             },
                         ),
-                        GfsBackupActionableReason::MissedToday { date } => (
-                            false,
-                            "missed_today",
-                            format!("Daily GFS Database Backup Missed ({})", date),
-                            format!(
-                                "Today's scheduled 02:00 AM GFS backup ({}) has not recorded a Success snapshot and no catch-up job completed after the 5m wake grace window.",
-                                date
-                            ),
-                        ),
+                        GfsBackupActionableReason::MissedToday { date } => {
+                            let sched_label = BackupScheduleConfig::from_hhmm(
+                                &backup_ledger.scheduled_time_local,
+                                backup_ledger.schedule_enabled,
+                                &backup_ledger.schedule_source,
+                            )
+                            .format_12h();
+                            (
+                                false,
+                                "missed_today",
+                                format!("Daily GFS Database Backup Missed ({})", date),
+                                format!(
+                                    "Today's scheduled {} GFS backup ({}) has not recorded a Success snapshot and no catch-up job completed after the 5m wake grace window.",
+                                    sched_label, date
+                                ),
+                            )
+                        }
                     };
 
                     let elapsed_grace_secs = if is_failed_run {
@@ -3595,7 +3667,7 @@ pub async fn evaluate_otto_steady_state(
                                 let remaining = (300 - elapsed_grace_secs).max(0);
                                 deferred_items.push((
                                     "run_gfs_backup".to_string(),
-                                    format!("wake_grace:{}", remaining),
+                                    "wake_grace".to_string(),
                                 ));
                                 let _ = guard.append_otto_trace_step(
                                     &tid,
@@ -4744,16 +4816,8 @@ pub async fn evaluate_otto_steady_state(
                 String::new()
             }
             DeferredTracePersistence::CompleteDeferred { fingerprint } => {
-                let deferred_labels: Vec<String> = deferred_items
-                    .iter()
-                    .map(|(a, _)| a.clone())
-                    .collect();
-                let deferred_summary = format!(
-                    "Steady-state sweep: {} L2 action(s) deferred until {} WSH maintenance window / cooldown ({})",
-                    deferred_items.len(),
-                    maint_window_label,
-                    deferred_labels.join(", ")
-                );
+                let audit_meta =
+                    format_deferred_sweep_audit(&deferred_items, &maint_window_label);
                 let _ = guard.complete_otto_trace_run(
                     &tid,
                     "DEFERRED",
@@ -4763,16 +4827,16 @@ pub async fn evaluate_otto_steady_state(
                     0,
                     0,
                     started.elapsed().as_millis() as i64,
-                    &deferred_summary,
+                    &audit_meta.summary,
                     None,
                 );
                 let _ = guard.set_setting(SETTING_LAST_DEFERRED_SWEEP_FP, &fingerprint);
                 let _ = guard.append_otto_audit(
-                    "MAINTENANCE_DEFERRED",
+                    audit_meta.event_type,
                     deferred_items.first().map(|(a, _)| a.as_str()),
-                    Some("wsh"),
+                    Some(audit_meta.target_asset),
                     "DEFERRED",
-                    &deferred_summary,
+                    &audit_meta.summary,
                     Some(&tid),
                 );
                 tid
@@ -7899,5 +7963,38 @@ mod tests {
             ),
             GfsBackupDispatchDecision::SkipObserve
         );
+    }
+
+    #[test]
+    fn format_deferred_sweep_audit_separates_wake_grace_from_wsh_maintenance() {
+        let wake_only = vec![("run_gfs_backup".to_string(), "wake_grace".to_string())];
+        let wake_meta = format_deferred_sweep_audit(&wake_only, "02:00–04:00");
+        assert_eq!(wake_meta.event_type, "WAKE_GRACE_DEFERRED");
+        assert_eq!(wake_meta.target_asset, "backup:gfs");
+        assert!(!wake_meta.summary.contains("WSH maintenance window"));
+        assert!(wake_meta.summary.contains("wake"));
+        assert!(wake_meta.summary.contains("run_gfs_backup"));
+
+        let cool_only = vec![("run_gfs_backup".to_string(), "cooldown_or_cap:true".to_string())];
+        let cool_meta = format_deferred_sweep_audit(&cool_only, "02:00–04:00");
+        assert_eq!(cool_meta.event_type, "COOLDOWN_DEFERRED");
+        assert_eq!(cool_meta.target_asset, "backup:gfs");
+        assert!(!cool_meta.summary.contains("WSH maintenance window"));
+
+        let maint_only = vec![("wsh_apt_dist_upgrade".to_string(), "3@02:00–04:00".to_string())];
+        let maint_meta = format_deferred_sweep_audit(&maint_only, "02:00–04:00");
+        assert_eq!(maint_meta.event_type, "MAINTENANCE_DEFERRED");
+        assert_eq!(maint_meta.target_asset, "wsh");
+        assert!(maint_meta.summary.contains("02:00–04:00 WSH maintenance window"));
+
+        let mixed = vec![
+            ("run_gfs_backup".to_string(), "wake_grace".to_string()),
+            ("wsh_apt_dist_upgrade".to_string(), "2@02:00–04:00".to_string()),
+        ];
+        let mixed_meta = format_deferred_sweep_audit(&mixed, "02:00–04:00");
+        assert_eq!(mixed_meta.event_type, "MAINTENANCE_DEFERRED");
+        assert_eq!(mixed_meta.target_asset, "wsh");
+        assert!(mixed_meta.summary.contains("02:00–04:00 WSH maintenance window"));
+        assert!(mixed_meta.summary.contains("wake grace"));
     }
 }

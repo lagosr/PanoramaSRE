@@ -4,9 +4,297 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const DEFAULT_WORKSPACE_ROOT: &str = "C:\\Users\\rodrigo\\Documents\\AG Projects";
 const DEFAULT_BACKUPS_ROOT: &str = "D:\\Google\\My Drive\\HomeApplicationData\\DatabaseBackups";
+pub const BACKUP_SCHEDULED_TASK_NAME: &str = "PanoramaAppsBackupManager";
+pub const DEFAULT_BACKUP_SCHEDULE_HOUR: u32 = 2;
+pub const DEFAULT_BACKUP_SCHEDULE_MINUTE: u32 = 0;
+pub const BACKUP_SCHEDULE_GRACE_MINUTES: u32 = 20;
+const SCHEDULE_CACHE_TTL_SECS: u64 = 300;
+
+fn default_scheduled_time_local() -> String {
+    format!(
+        "{:02}:{:02}",
+        DEFAULT_BACKUP_SCHEDULE_HOUR, DEFAULT_BACKUP_SCHEDULE_MINUTE
+    )
+}
+
+fn default_schedule_enabled() -> bool {
+    true
+}
+
+fn default_schedule_source() -> String {
+    "default_fallback".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupScheduleConfig {
+    pub hour: u32,
+    pub minute: u32,
+    pub enabled: bool,
+    pub source: String,
+}
+
+impl BackupScheduleConfig {
+    pub fn default_fallback() -> Self {
+        Self {
+            hour: DEFAULT_BACKUP_SCHEDULE_HOUR,
+            minute: DEFAULT_BACKUP_SCHEDULE_MINUTE,
+            enabled: true,
+            source: "default_fallback".to_string(),
+        }
+    }
+
+    pub fn from_hhmm(hhmm: &str, enabled: bool, source: &str) -> Self {
+        let mut parts = hhmm.trim().split(':');
+        if let (Some(h_str), Some(m_str)) = (parts.next(), parts.next()) {
+            if let (Ok(h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) {
+                if h < 24 && m < 60 {
+                    return Self {
+                        hour: h,
+                        minute: m,
+                        enabled,
+                        source: if source.trim().is_empty() {
+                            "default_fallback".to_string()
+                        } else {
+                            source.to_string()
+                        },
+                    };
+                }
+            }
+        }
+        Self {
+            hour: DEFAULT_BACKUP_SCHEDULE_HOUR,
+            minute: DEFAULT_BACKUP_SCHEDULE_MINUTE,
+            enabled,
+            source: if source.trim().is_empty() {
+                "default_fallback".to_string()
+            } else {
+                source.to_string()
+            },
+        }
+    }
+
+    pub fn format_hhmm(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+
+    pub fn format_12h(&self) -> String {
+        let (hour12, suffix) = match self.hour {
+            0 => (12, "AM"),
+            1..=11 => (self.hour, "AM"),
+            12 => (12, "PM"),
+            _ => (self.hour - 12, "PM"),
+        };
+        format!("{:02}:{:02} {}", hour12, self.minute, suffix)
+    }
+
+    /// Returns true once `now_local` has reached `scheduled_time + BACKUP_SCHEDULE_GRACE_MINUTES`
+    /// (clamped to 23:59 so late-night schedules never wrap past midnight).
+    /// Returns false when the scheduled task is explicitly disabled.
+    pub fn is_schedule_passed_with_grace(&self, now_local: chrono::DateTime<chrono::Local>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let now_mins = now_local.hour() * 60 + now_local.minute();
+        let cutoff_mins = (self.hour * 60 + self.minute + BACKUP_SCHEDULE_GRACE_MINUTES)
+            .min(23 * 60 + 59);
+        now_mins >= cutoff_mins
+    }
+}
+
+fn decode_xml_bytes(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if raw.len() >= 4 && raw.len() % 2 == 0 && raw[1] == 0 && raw[3] == 0 {
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(raw)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
+fn extract_xml_tag_body<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open_pat = format!("<{}", tag);
+    let close_pat = format!("</{}>", tag);
+    let lower = xml.to_ascii_lowercase();
+    let start_idx = lower.find(&open_pat.to_ascii_lowercase())?;
+    let after_open = &xml[start_idx + open_pat.len()..];
+    let gt_offset = after_open.find('>')?;
+    let body_start = start_idx + open_pat.len() + gt_offset + 1;
+    let body_tail_lower = &lower[body_start..];
+    let end_offset = body_tail_lower.find(&close_pat.to_ascii_lowercase())?;
+    Some(&xml[body_start..body_start + end_offset])
+}
+
+fn parse_start_boundary_hhmm(boundary: &str) -> Option<(u32, u32)> {
+    let trimmed = boundary.trim();
+    let t_idx = trimmed.find('T').or_else(|| trimmed.find('t'))?;
+    let time_part = &trimmed[t_idx + 1..];
+    if time_part.len() < 5 || !time_part.as_bytes()[2].eq(&b':') {
+        return None;
+    }
+    let hour = time_part[0..2].parse::<u32>().ok()?;
+    let minute = time_part[3..5].parse::<u32>().ok()?;
+    if hour < 24 && minute < 60 {
+        Some((hour, minute))
+    } else {
+        None
+    }
+}
+
+/// Parses Windows Task Scheduler XML (UTF-16LE or UTF-8) for `\PanoramaAppsBackupManager`
+/// and extracts its daily `<CalendarTrigger>` wall-clock `HH:MM` and enabled state.
+pub fn parse_scheduled_task_xml(raw: &[u8]) -> Option<BackupScheduleConfig> {
+    let xml = decode_xml_bytes(raw);
+    if !xml.to_ascii_lowercase().contains("<task") {
+        return None;
+    }
+
+    let task_enabled = extract_xml_tag_body(&xml, "Settings")
+        .and_then(|s| extract_xml_tag_body(s, "Enabled"))
+        .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
+    let lower = xml.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut earliest_enabled: Option<(u32, u32)> = None;
+    let mut earliest_any: Option<(u32, u32)> = None;
+
+    while let Some(rel_start) = lower[cursor..].find("<calendartrigger") {
+        let block_start = cursor + rel_start;
+        let Some(gt_rel) = xml[block_start..].find('>') else {
+            break;
+        };
+        let body_start = block_start + gt_rel + 1;
+        let Some(end_rel) = lower[body_start..].find("</calendartrigger>") else {
+            break;
+        };
+        let block = &xml[body_start..body_start + end_rel];
+        cursor = body_start + end_rel + "</calendartrigger>".len();
+
+        let trigger_enabled = extract_xml_tag_body(block, "Enabled")
+            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
+        if let Some(boundary) = extract_xml_tag_body(block, "StartBoundary") {
+            if let Some((h, m)) = parse_start_boundary_hhmm(boundary) {
+                earliest_any = Some(match earliest_any {
+                    Some(prev) if prev <= (h, m) => prev,
+                    _ => (h, m),
+                });
+                if trigger_enabled {
+                    earliest_enabled = Some(match earliest_enabled {
+                        Some(prev) if prev <= (h, m) => prev,
+                        _ => (h, m),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some((hour, minute)) = earliest_enabled {
+        return Some(BackupScheduleConfig {
+            hour,
+            minute,
+            enabled: task_enabled,
+            source: "windows_task_scheduler".to_string(),
+        });
+    }
+    if let Some((hour, minute)) = earliest_any {
+        return Some(BackupScheduleConfig {
+            hour,
+            minute,
+            enabled: false,
+            source: "windows_task_scheduler".to_string(),
+        });
+    }
+    if !task_enabled {
+        return Some(BackupScheduleConfig {
+            hour: DEFAULT_BACKUP_SCHEDULE_HOUR,
+            minute: DEFAULT_BACKUP_SCHEDULE_MINUTE,
+            enabled: false,
+            source: "windows_task_scheduler".to_string(),
+        });
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_backup_schedule_live() -> Option<BackupScheduleConfig> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let mut cmd = Command::new("schtasks.exe");
+    cmd.args(["/Query", "/TN", BACKUP_SCHEDULED_TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW);
+
+    if let Ok(output) = cmd.output() {
+        if output.status.success() {
+            if let Some(cfg) = parse_scheduled_task_xml(&output.stdout) {
+                return Some(cfg);
+            }
+        }
+    }
+
+    let task_file = Path::new("C:\\Windows\\System32\\Tasks").join(BACKUP_SCHEDULED_TASK_NAME);
+    if let Ok(bytes) = fs::read(&task_file) {
+        if let Some(cfg) = parse_scheduled_task_xml(&bytes) {
+            return Some(cfg);
+        }
+    }
+
+    None
+}
+
+/// Resolves the live nightly GFS backup schedule from Windows Task Scheduler
+/// (`\PanoramaAppsBackupManager`), cached for 5 minutes so schedule updates take
+/// effect automatically without restarting PanoramaSRE.
+pub fn resolve_system_backup_schedule() -> BackupScheduleConfig {
+    static SCHEDULE_CACHE: OnceLock<Mutex<Option<(Instant, BackupScheduleConfig)>>> =
+        OnceLock::new();
+    let cache = SCHEDULE_CACHE.get_or_init(|| Mutex::new(None));
+
+    if let Ok(guard) = cache.lock() {
+        if let Some((fetched_at, ref cfg)) = *guard {
+            if fetched_at.elapsed() < Duration::from_secs(SCHEDULE_CACHE_TTL_SECS) {
+                return cfg.clone();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let resolved =
+        query_windows_backup_schedule_live().unwrap_or_else(BackupScheduleConfig::default_fallback);
+
+    #[cfg(not(windows))]
+    let resolved = BackupScheduleConfig::default_fallback();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), resolved.clone()));
+    }
+    resolved
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppBackupDetail {
@@ -55,6 +343,12 @@ pub struct BackupLedgerSummary {
     pub last_run_status: Option<String>,
     pub latest_app_details: Vec<AppBackupDetail>,
     pub recent_records: Vec<BackupRecord>,
+    #[serde(default = "default_scheduled_time_local")]
+    pub scheduled_time_local: String,
+    #[serde(default = "default_schedule_enabled")]
+    pub schedule_enabled: bool,
+    #[serde(default = "default_schedule_source")]
+    pub schedule_source: String,
 }
 
 fn is_safe_app_segment(app_name: &str) -> bool {
@@ -180,6 +474,7 @@ fn is_valid_gzip_archive(path: &Path) -> bool {
 fn find_newer_manual_snapshot(
     app_name: &str,
     since_utc: chrono::DateTime<chrono::Utc>,
+    known_file: Option<&str>,
     workspace_root: &Path,
     backups_root: &Path,
 ) -> Option<(String, u64, chrono::DateTime<chrono::Utc>)> {
@@ -197,6 +492,11 @@ fn find_newer_manual_snapshot(
         };
         if !file_name.starts_with("db-backup_") || !file_name.ends_with(".tar.gz") {
             continue;
+        }
+        if let Some(known) = known_file {
+            if file_name.eq_ignore_ascii_case(known.trim()) {
+                continue;
+            }
         }
         if !is_valid_gzip_archive(&path) {
             continue;
@@ -235,11 +535,21 @@ pub enum GfsBackupActionableReason {
 }
 
 /// Evaluates whether the daily GFS backup requires remediation or autonomous execution.
-/// Never triggers while `BackupManager.ps1` is already running (`in_flight == true`), and
-/// never backfills historical missed days when today's snapshot is already `Success`.
+/// Never triggers while `BackupManager.ps1` is already running (`in_flight == true`),
+/// never backfills historical missed days when today's snapshot is already `Success`,
+/// and never declares `MissedToday` before the system scheduled backup time + 20m grace
+/// (or when the scheduled task is disabled). Real `Failed` runs remain immediate.
 pub fn evaluate_gfs_backup_actionable_state(
     ledger: &BackupLedgerSummary,
     in_flight: bool,
+) -> Option<GfsBackupActionableReason> {
+    evaluate_gfs_backup_actionable_state_at(ledger, in_flight, chrono::Local::now())
+}
+
+pub fn evaluate_gfs_backup_actionable_state_at(
+    ledger: &BackupLedgerSummary,
+    in_flight: bool,
+    now_local: chrono::DateTime<chrono::Local>,
 ) -> Option<GfsBackupActionableReason> {
     if in_flight {
         return None;
@@ -257,6 +567,17 @@ pub fn evaluate_gfs_backup_actionable_state(
             .map(|a| a.app_name.clone())
             .collect();
         return Some(GfsBackupActionableReason::Failed { failed_apps });
+    }
+    if !ledger.schedule_enabled {
+        return None;
+    }
+    let schedule = BackupScheduleConfig::from_hhmm(
+        &ledger.scheduled_time_local,
+        ledger.schedule_enabled,
+        &ledger.schedule_source,
+    );
+    if !schedule.is_schedule_passed_with_grace(now_local) {
+        return None;
     }
     if let Some(today_pip) = ledger.daily_pips_7d.last() {
         if !today_pip.status.trim().eq_ignore_ascii_case("success") {
@@ -306,6 +627,7 @@ pub async fn read_backup_ledger(custom_path: Option<String>) -> Result<BackupLed
         let path_str = match resolved_path {
             Some(p) => p,
             None => {
+                let schedule = resolve_system_backup_schedule();
                 return Ok(BackupLedgerSummary {
                     history_file_exists: false,
                     ledger_source_path: "C:\\Users\\rodrigo\\Documents\\AG Projects\\PanoramaDrSuite\\tools\\backup-manager\\backup_history.json".to_string(),
@@ -322,6 +644,9 @@ pub async fn read_backup_ledger(custom_path: Option<String>) -> Result<BackupLed
                     last_run_status: None,
                     latest_app_details: vec![],
                     recent_records: vec![],
+                    scheduled_time_local: schedule.format_hhmm(),
+                    schedule_enabled: schedule.enabled,
+                    schedule_source: schedule.source,
                 });
             }
         };
@@ -358,6 +683,23 @@ pub fn read_backup_ledger_with_in_flight_from_paths(
     backups_root: &Path,
     now_local: chrono::DateTime<chrono::Local>,
 ) -> Result<(BackupLedgerSummary, bool), String> {
+    let schedule = resolve_system_backup_schedule();
+    read_backup_ledger_with_in_flight_and_schedule(
+        history_path,
+        workspace_root,
+        backups_root,
+        now_local,
+        &schedule,
+    )
+}
+
+pub fn read_backup_ledger_with_in_flight_and_schedule(
+    history_path: &Path,
+    workspace_root: &Path,
+    backups_root: &Path,
+    now_local: chrono::DateTime<chrono::Local>,
+    schedule: &BackupScheduleConfig,
+) -> Result<(BackupLedgerSummary, bool), String> {
     if !history_path.exists() {
         return Ok((
             BackupLedgerSummary {
@@ -376,6 +718,9 @@ pub fn read_backup_ledger_with_in_flight_from_paths(
                 last_run_status: None,
                 latest_app_details: vec![],
                 recent_records: vec![],
+                scheduled_time_local: schedule.format_hhmm(),
+                schedule_enabled: schedule.enabled,
+                schedule_source: schedule.source.clone(),
             },
             false,
         ));
@@ -576,6 +921,7 @@ pub fn read_backup_ledger_with_in_flight_from_paths(
                 if let Some((file_name, size_bytes, archive_utc)) = find_newer_manual_snapshot(
                     &detail.app_name,
                     last_run_utc,
+                    detail.file.as_deref(),
                     workspace_root,
                     backups_root,
                 ) {
@@ -826,7 +1172,7 @@ pub fn read_backup_ledger_with_in_flight_from_paths(
 
     // Calculate 7-day rolling window & daily status pips
     let (runs_7d, successful_runs_7d, failed_runs_7d, daily_pips_7d) =
-        compute_7d_window(&effective_records, now_local);
+        compute_7d_window_with_schedule(&effective_records, now_local, schedule);
 
     Ok((
         BackupLedgerSummary {
@@ -845,6 +1191,9 @@ pub fn read_backup_ledger_with_in_flight_from_paths(
             last_run_status: effective_last_run_status,
             latest_app_details,
             recent_records: parsed,
+            scheduled_time_local: schedule.format_hhmm(),
+            schedule_enabled: schedule.enabled,
+            schedule_source: schedule.source.clone(),
         },
         in_flight_active,
     ))
@@ -862,11 +1211,19 @@ pub fn record_local_date_str(ts: &str) -> String {
 /// Compute the 7-day rolling reliability window and daily status pips.
 /// For each local day, uses the chronologically latest non-`Manual Prune` record so
 /// same-day retries or reconciled manual snapshots clear earlier failures cleanly.
-/// Missed daily runs (`NoRun` on any past day, or today at/after the 02:00 AM window)
+/// Missed daily runs (`NoRun` on any past day, or today at/after the scheduled time + 20m grace)
 /// are counted as failures in `failed_runs_7d` and `runs_7d`.
 pub fn compute_7d_window(
     records: &[serde_json::Value],
     now_local: chrono::DateTime<chrono::Local>,
+) -> (usize, usize, usize, Vec<DayBackupStatus>) {
+    compute_7d_window_with_schedule(records, now_local, &BackupScheduleConfig::default_fallback())
+}
+
+pub fn compute_7d_window_with_schedule(
+    records: &[serde_json::Value],
+    now_local: chrono::DateTime<chrono::Local>,
+    schedule: &BackupScheduleConfig,
 ) -> (usize, usize, usize, Vec<DayBackupStatus>) {
     let today = now_local.date_naive();
     let mut daily_pips_7d: Vec<DayBackupStatus> = Vec::new();
@@ -911,9 +1268,12 @@ pub fn compute_7d_window(
             }
         }
 
-        // 20-minute grace window after 02:00 AM so laptop wake / backup startup doesn't trigger false missed-run alerts
-        let is_expected_schedule_passed =
-            day_offset > 0 || now_local.hour() > 2 || (now_local.hour() == 2 && now_local.minute() >= 20);
+        // 20-minute grace window after the actual scheduled backup time so laptop wake / backup startup doesn't trigger false missed-run alerts
+        let is_expected_schedule_passed = if !schedule.enabled {
+            false
+        } else {
+            day_offset > 0 || schedule.is_schedule_passed_with_grace(now_local)
+        };
 
         let day_status = match latest_for_day {
             Some((_, _, _, true)) => "Success".to_string(),
@@ -1018,6 +1378,9 @@ mod tests {
             last_run_status: Some("Success".into()),
             latest_app_details: vec![],
             recent_records: vec![],
+            scheduled_time_local: "02:00".into(),
+            schedule_enabled: true,
+            schedule_source: "windows_task_scheduler".into(),
         };
 
         // Past missed day when today is Success must NOT trigger backup backfill
@@ -1043,15 +1406,224 @@ mod tests {
         // Never double-trigger while BackupManager.ps1 is in-flight
         assert_eq!(evaluate_gfs_backup_actionable_state(&failed, true), None);
 
-        // Today pip is NoRun -> MissedToday
+        // Today pip is NoRun -> MissedToday ONLY at/after scheduled time + 20m grace
         let mut missed_today = healthy.clone();
         missed_today.daily_pips_7d.last_mut().unwrap().status = "NoRun".into();
         missed_today.daily_pips_7d.last_mut().unwrap().run_count = 0;
+
+        // Before 02:20 AM (e.g. 00:05 AM and 02:19 AM) must NOT trigger MissedToday
+        let at_midnight_05 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 0, 5, 0)
+            .unwrap();
+        let at_02_19 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 2, 19, 0)
+            .unwrap();
+        let at_02_20 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 2, 20, 0)
+            .unwrap();
+
         assert_eq!(
-            evaluate_gfs_backup_actionable_state(&missed_today, false),
+            evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_midnight_05),
+            None
+        );
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_02_19),
+            None
+        );
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&missed_today, false, at_02_20),
             Some(GfsBackupActionableReason::MissedToday {
                 date: "2026-12-13".into()
             })
         );
+
+        // Real Failed run must STILL trigger immediately even at 00:05 AM
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&failed, false, at_midnight_05),
+            Some(GfsBackupActionableReason::Failed {
+                failed_apps: vec!["SpendyLedger".into()]
+            })
+        );
+
+        // Custom schedule (03:30) must wait until 03:50 AM
+        let mut custom_sched = missed_today.clone();
+        custom_sched.scheduled_time_local = "03:30".into();
+        let at_02_30 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 2, 30, 0)
+            .unwrap();
+        let at_03_49 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 3, 49, 0)
+            .unwrap();
+        let at_03_50 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 3, 50, 0)
+            .unwrap();
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&custom_sched, false, at_02_30),
+            None
+        );
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&custom_sched, false, at_03_49),
+            None
+        );
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&custom_sched, false, at_03_50),
+            Some(GfsBackupActionableReason::MissedToday {
+                date: "2026-12-13".into()
+            })
+        );
+
+        // Disabled scheduled task must NOT trigger MissedToday even at 08:00 AM
+        let mut disabled_sched = missed_today.clone();
+        disabled_sched.schedule_enabled = false;
+        let at_08_00 = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 8, 0, 0)
+            .unwrap();
+        assert_eq!(
+            evaluate_gfs_backup_actionable_state_at(&disabled_sched, false, at_08_00),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_scheduled_task_xml_variants() {
+        let xml_utf8 = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3">
+  <Settings><WakeToRun>true</WakeToRun></Settings>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-11-22T03:30:00-07:00</StartBoundary>
+      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+    </CalendarTrigger>
+    <LogonTrigger><UserId>USER</UserId></LogonTrigger>
+  </Triggers>
+</Task>"#;
+        let parsed = parse_scheduled_task_xml(xml_utf8.as_bytes()).expect("should parse UTF-8 XML");
+        assert_eq!(parsed.hour, 3);
+        assert_eq!(parsed.minute, 30);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.source, "windows_task_scheduler");
+
+        // UTF-16LE with BOM (native schtasks.exe /XML output)
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in xml_utf8.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed_utf16 = parse_scheduled_task_xml(&utf16_bytes).expect("should parse UTF-16LE XML");
+        assert_eq!(parsed_utf16.hour, 3);
+        assert_eq!(parsed_utf16.minute, 30);
+        assert!(parsed_utf16.enabled);
+
+        // Task-level <Settings><Enabled>false</Enabled>
+        let xml_disabled = r#"<Task><Settings><Enabled>false</Enabled></Settings><Triggers><CalendarTrigger><StartBoundary>2026-11-22T04:15:00-06:00</StartBoundary></CalendarTrigger></Triggers></Task>"#;
+        let parsed_disabled = parse_scheduled_task_xml(xml_disabled.as_bytes()).expect("should parse disabled task");
+        assert_eq!(parsed_disabled.hour, 4);
+        assert_eq!(parsed_disabled.minute, 15);
+        assert!(!parsed_disabled.enabled);
+
+        // Trigger-level <Enabled>false</Enabled> skipped in favor of enabled trigger
+        let xml_multi = r#"<Task><Triggers>
+            <CalendarTrigger><Enabled>false</Enabled><StartBoundary>2026-11-22T01:00:00-07:00</StartBoundary></CalendarTrigger>
+            <CalendarTrigger><StartBoundary>2026-11-22T04:45:00-06:00</StartBoundary></CalendarTrigger>
+            <CalendarTrigger><StartBoundary>2026-11-22T02:15:00-07:00</StartBoundary></CalendarTrigger>
+        </Triggers></Task>"#;
+        let parsed_multi = parse_scheduled_task_xml(xml_multi.as_bytes()).expect("should pick earliest enabled trigger");
+        assert_eq!(parsed_multi.hour, 2);
+        assert_eq!(parsed_multi.minute, 15);
+        assert!(parsed_multi.enabled);
+
+        // Late-night schedule (23:50) grace does not wrap around midnight
+        let late = BackupScheduleConfig {
+            hour: 23,
+            minute: 50,
+            enabled: true,
+            source: "windows_task_scheduler".into(),
+        };
+        assert!(!late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 13, 0, 15, 0).unwrap()
+        ));
+        assert!(!late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 13, 23, 58, 0).unwrap()
+        ));
+        assert!(late.is_schedule_passed_with_grace(
+            chrono::Local.with_ymd_and_hms(2026, 12, 13, 23, 59, 0).unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_manual_snapshot_does_not_duplicate_recorded_automated_run() {
+        let tmp = std::env::temp_dir().join(format!(
+            "panorama-sre-ledger-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let backups_root = tmp.join("backups");
+        let app_dir = backups_root.join("BiomedMaven");
+        let workspace_root = tmp.join("workspace");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&workspace_root).unwrap();
+
+        let run_local = chrono::Local
+            .with_ymd_and_hms(2026, 12, 29, 0, 8, 46)
+            .unwrap();
+        let run_utc_iso = run_local.with_timezone(&chrono::Utc).to_rfc3339();
+        let recorded_archive = "db-backup_v12_2026-12-29_00-08-47.tar.gz";
+        // Valid gzip magic bytes
+        fs::write(app_dir.join(recorded_archive), [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+
+        let history_path = tmp.join("backup_history.json");
+        let history_json = serde_json::json!([
+            {
+                "timestamp": run_utc_iso,
+                "status": "Success",
+                "run_type": "Automated",
+                "apps": {
+                    "BiomedMaven": {
+                        "status": "Success",
+                        "file": recorded_archive,
+                        "size_bytes": 4,
+                        "duration_seconds": 2
+                    }
+                },
+                "pruning": {}
+            }
+        ]);
+        fs::write(&history_path, serde_json::to_string(&history_json).unwrap()).unwrap();
+
+        let now_local = chrono::Local
+            .with_ymd_and_hms(2026, 12, 29, 5, 0, 0)
+            .unwrap();
+        let sched = BackupScheduleConfig::default_fallback();
+        let (summary, in_flight) = read_backup_ledger_with_in_flight_and_schedule(
+            &history_path,
+            &workspace_root,
+            &backups_root,
+            now_local,
+            &sched,
+        )
+        .unwrap();
+        assert!(!in_flight);
+        assert_eq!(summary.recent_records.len(), 1);
+        assert_eq!(summary.recent_records[0].run_type.as_deref(), Some("Automated"));
+        assert_eq!(summary.daily_pips_7d.last().unwrap().run_count, 1);
+
+        // Now add a genuinely separate manual snapshot later that day -> SHOULD be detected
+        let manual_archive = "db-backup_v12_2026-12-29_04-30-00.tar.gz";
+        fs::write(app_dir.join(manual_archive), [0x1f, 0x8b, 0x08, 0x00, 0x01]).unwrap();
+        let (summary_with_manual, _) = read_backup_ledger_with_in_flight_and_schedule(
+            &history_path,
+            &workspace_root,
+            &backups_root,
+            now_local,
+            &sched,
+        )
+        .unwrap();
+        assert_eq!(summary_with_manual.recent_records.len(), 2);
+        assert_eq!(
+            summary_with_manual.recent_records[0].run_type.as_deref(),
+            Some("Manual Snapshot")
+        );
+        assert_eq!(summary_with_manual.daily_pips_7d.last().unwrap().run_count, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
